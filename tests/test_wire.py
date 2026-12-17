@@ -204,6 +204,20 @@ def test_plugin_and_client_batch_blocklists_match():
     assert {"run_model", "create_processing_model"} <= BATCH_BLOCKED_COMMANDS
 
 
+def test_plugin_and_client_batch_and_tick_budgets_match():
+    """Shared batch limits and per-tick drain budgets must stay synchronized."""
+    import qgis_mcp.protocol as client_protocol
+
+    assert wire.MAX_BATCH_COMMANDS == client_protocol.MAX_BATCH_COMMANDS
+    assert wire.BATCH_TIME_BUDGET == client_protocol.BATCH_TIME_BUDGET
+    assert wire.MAX_FRAMES_PER_TICK == client_protocol.MAX_FRAMES_PER_TICK
+    assert wire.TICK_TIME_BUDGET == client_protocol.TICK_TIME_BUDGET
+    assert 0 < wire.BATCH_TIME_BUDGET < client_protocol.TIMEOUT_LONG
+    assert wire.MAX_BATCH_COMMANDS >= 20
+    assert wire.MAX_FRAMES_PER_TICK >= 1
+    assert wire.TICK_TIME_BUDGET > 0
+
+
 def test_plugin_and_client_high_risk_algorithm_classifiers_match():
     """Both sides must classify the exact same algorithms and batch entries as high-risk."""
     import qgis_mcp.protocol as client_protocol

@@ -563,3 +563,96 @@ class TestSettingKeyParams:
             params={"key": "qgis/sketching/sketching_enabled"},
         )
         assert ok.type == "get_setting"
+
+
+class TestValidateBatchCommands:
+    """Tests for shared validate_batch_commands helper and COMMAND_PARAM_MODELS."""
+
+    def test_rejects_non_list(self):
+        from qgis_mcp.validation import validate_batch_commands
+
+        for bad in ("ping", {"type": "ping"}, 123, None):
+            with pytest.raises(ToolError, match="must be a list"):
+                validate_batch_commands(bad)
+
+    def test_rejects_oversized_batch(self):
+        from qgis_mcp.protocol import MAX_BATCH_COMMANDS
+        from qgis_mcp.validation import validate_batch_commands
+
+        oversized = [{"type": "ping"} for _ in range(MAX_BATCH_COMMANDS + 1)]
+        with pytest.raises(ToolError, match=f"maximum of {MAX_BATCH_COMMANDS}"):
+            validate_batch_commands(oversized)
+
+        exact = [{"type": "ping"} for _ in range(MAX_BATCH_COMMANDS)]
+        assert len(validate_batch_commands(exact)) == MAX_BATCH_COMMANDS
+
+    def test_rejects_unhashable_type_and_reserved_keys_without_type_error(self):
+        from qgis_mcp.validation import validate_batch_commands
+
+        for bad_cmd in (
+            {"type": ["ping"], "params": {}},
+            {"type": {"nested": "dict"}, "params": {}},
+            {"type": 123, "params": {}},
+            {"type": "ping", "model_cls": "override"},
+            {"type": "ping", "self": "override"},
+        ):
+            with pytest.raises(ToolError):
+                validate_batch_commands([bad_cmd])
+
+    def test_validates_per_tool_pydantic_models(self):
+        from qgis_mcp.validation import COMMAND_PARAM_MODELS, validate_batch_commands
+
+        assert {
+            "render_map",
+            "export_layout",
+            "get_layer_features",
+            "execute_processing",
+        } <= set(COMMAND_PARAM_MODELS)
+
+        # Out-of-range render_map width
+        with pytest.raises(ToolError, match="render_map"):
+            validate_batch_commands([{"type": "render_map", "params": {"width": 99999}}])
+
+        # Out-of-range export_layout dpi
+        with pytest.raises(ToolError, match="export_layout"):
+            validate_batch_commands(
+                [
+                    {
+                        "type": "export_layout",
+                        "params": {"layout_name": "Map1", "path": "/tmp/a.pdf", "dpi": 5},
+                    }
+                ]
+            )
+
+        # Out-of-range get_layer_features limit
+        with pytest.raises(ToolError, match="get_layer_features"):
+            validate_batch_commands(
+                [{"type": "get_layer_features", "params": {"layer_id": "L1", "limit": 200}}]
+            )
+
+        # Out-of-range execute_processing timeout
+        with pytest.raises(ToolError, match="execute_processing"):
+            validate_batch_commands(
+                [
+                    {
+                        "type": "execute_processing",
+                        "params": {"algorithm": "native:buffer", "parameters": {}, "timeout": 0},
+                    }
+                ]
+            )
+
+        # set_canvas_scale rejects scale=0 but allows rotation-only
+        with pytest.raises(ToolError, match="set_canvas_scale"):
+            validate_batch_commands([{"type": "set_canvas_scale", "params": {"scale": 0}}])
+        assert validate_batch_commands([{"type": "set_canvas_scale", "params": {"rotation": 45}}])
+
+        # Valid batched calls pass
+        valid = [
+            {"type": "render_map", "params": {"width": 800, "height": 600, "path": "/tmp/m.png"}},
+            {
+                "type": "export_layout",
+                "params": {"layout_name": "Map1", "path": "/tmp/m.pdf", "dpi": 150},
+            },
+            {"type": "get_layer_features", "params": {"layer_id": "L1", "limit": 25}},
+        ]
+        assert validate_batch_commands(valid) == valid

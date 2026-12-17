@@ -1826,3 +1826,41 @@ async def test_batch_commands_rejects_high_risk_processing_and_models(mock_conne
     with pytest.raises(ToolError, match="not allowed in batch"):
         await srv.batch_commands(make_ctx(), [cmd])
     mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_batch_commands_uses_timeout_long(mock_connection):
+    mock_connection.returns([{"status": "success", "result": {"pong": True}}])
+
+    await srv.batch_commands(make_ctx(), commands=[{"type": "ping", "params": {}}])
+
+    mock_connection.send_command.assert_called_once_with(
+        "batch",
+        {"commands": [{"type": "ping", "params": {}}]},
+        timeout=60,
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_commands_enforces_limit_type_safety_and_param_models(mock_connection):
+    from qgis_mcp.protocol import MAX_BATCH_COMMANDS
+
+    # Oversized batch
+    with pytest.raises(ToolError, match=f"maximum of {MAX_BATCH_COMMANDS}"):
+        await srv.batch_commands(make_ctx(), [{"type": "ping"}] * (MAX_BATCH_COMMANDS + 1))
+
+    # Unhashable type and reserved keys raise ToolError (not TypeError)
+    for bad in (
+        {"type": ["ping"]},
+        {"type": "ping", "model_cls": "x"},
+        {"type": "ping", "self": "x"},
+        {"type": "render_map", "params": {"width": 0}},
+        {
+            "type": "export_layout",
+            "params": {"layout_name": "Map1", "path": "/tmp/a.pdf", "dpi": 5000},
+        },
+    ):
+        with pytest.raises(ToolError):
+            await srv.batch_commands(make_ctx(), [bad])
+
+    mock_connection.send_command.assert_not_called()

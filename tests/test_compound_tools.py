@@ -547,3 +547,40 @@ async def test_compound_processing_destructive_gate_and_batch_block():
         with pytest.raises(ToolError, match="not allowed in batch"):
             await batch_fn(ctx=ctx, action="execute", params={"commands": [cmd]})
     assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_compound_batch_enforces_limits_and_shared_param_validation():
+    from qgis_mcp.protocol import MAX_BATCH_COMMANDS
+
+    send = AsyncMock(return_value=[])
+    confirm = AsyncMock(return_value=True)
+    mcp = FastMCP("compound-batch-validation-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=confirm)
+    ctx = make_ctx()
+    batch_fn = mcp._tool_manager.get_tool("batch").fn
+
+    with pytest.raises(ToolError, match=f"maximum of {MAX_BATCH_COMMANDS}"):
+        await batch_fn(
+            ctx=ctx,
+            action="execute",
+            params={"commands": [{"type": "ping"}] * (MAX_BATCH_COMMANDS + 1)},
+        )
+
+    for bad_commands in (
+        "not-a-list",
+        [{"type": ["ping"]}],
+        [{"type": "ping", "model_cls": "x"}],
+        [{"type": "ping", "self": "x"}],
+        [{"type": "render_map", "params": {"width": 10001}}],
+        [
+            {
+                "type": "export_layout",
+                "params": {"layout_name": "Map1", "path": "/tmp/a.pdf", "dpi": 1},
+            }
+        ],
+    ):
+        with pytest.raises(ToolError):
+            await batch_fn(ctx=ctx, action="execute", params={"commands": bad_commands})
+
+    send.assert_not_called()

@@ -33,12 +33,12 @@ from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
     AddRasterLayerParams,
     AddVectorLayerParams,
-    BatchCommandItem,
     FeatureQueryParams,
     LayerPaginationParams,
     PostgreSQLConnectionParams,
     RenderMapParams,
     SettingKeyParams,
+    validate_batch_commands,
     validate_params,
 )
 
@@ -1267,23 +1267,7 @@ class CompoundToolset:
             return await _dispatch("code", code_actions, ctx, action, params)
 
         async def batch_execute(ctx, kwargs):
-            commands = kwargs["commands"]
-            for cmd in commands:
-                if not isinstance(cmd, dict):
-                    raise ToolError(f"Each command must be an object, got {type(cmd).__name__}")
-                validate_params(BatchCommandItem, **cmd)
-                cmd_type = cmd.get("type", "")
-                if cmd_type in BATCH_BLOCKED_COMMANDS:
-                    raise ToolError(
-                        f"Command {cmd_type!r} is not allowed in batch, "
-                        "call it individually so confirmation can be requested"
-                    )
-                if is_high_risk_processing_command(cmd_type, cmd.get("params")):
-                    alg = (cmd.get("params") or {}).get("algorithm", "")
-                    raise ToolError(
-                        f"High-risk processing algorithm {alg!r} in {cmd_type!r} is not allowed "
-                        "in batch, call it individually so confirmation can be requested"
-                    )
+            commands = validate_batch_commands(kwargs["commands"])
             return await self._send("batch", {"commands": commands}, timeout=TIMEOUT_LONG)
 
         batch_actions: dict[str, _Action] = {"execute": batch_execute}

@@ -7,9 +7,21 @@ catching invalid inputs early with clear ToolError messages.
 import re
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
-from qgis_mcp.helpers import ToolError
+from qgis_mcp.helpers import (
+    BATCH_BLOCKED_COMMANDS,
+    MAX_BATCH_COMMANDS,
+    ToolError,
+    is_high_risk_processing_command,
+)
 
 
 def validate_params[T: BaseModel](model_cls: type[T], **data: Any) -> T:
@@ -383,6 +395,8 @@ class SettingKeyParams(BaseModel):
 class BatchCommandItem(BaseModel):
     """Validation for a single command item inside batch_commands."""
 
+    model_config = ConfigDict(extra="forbid")
+
     type: str = Field(min_length=1, description="QGIS command name")
     params: dict[str, Any] = Field(default_factory=dict, description="Command arguments")
 
@@ -423,3 +437,81 @@ class RemoveLayoutItemParams(BaseModel):
 
     layout_name: str = Field(min_length=1, description="Print layout name")
     item_id: str = Field(min_length=1, description="Layout item UUID or ID")
+
+
+COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
+    "add_layout_grid": LayoutGridParams,
+    "add_raster_layer": AddRasterLayerParams,
+    "add_vector_layer": AddVectorLayerParams,
+    "create_memory_layer": MemoryLayerParams,
+    "create_postgresql_connection": PostgreSQLConnectionParams,
+    "execute_processing": ProcessingParams,
+    "execute_processing_batch": ProcessingParams,
+    "export_layout": LayoutExportParams,
+    "field_calculator": FieldCalculatorParams,
+    "get_3d_screenshot": Screenshot3DParams,
+    "get_layer_features": FeatureQueryParams,
+    "get_layers": LayerPaginationParams,
+    "get_message_log": MessageLogParams,
+    "get_setting": SettingKeyParams,
+    "redo_edits": UndoRedoParams,
+    "remove_layout_item": RemoveLayoutItemParams,
+    "render_map": RenderMapParams,
+    "set_canvas_extent": CanvasExtentParams,
+    "set_canvas_scale": CanvasScaleParams,
+    "set_layer_style": LayerStyleParams,
+    "set_setting": SettingKeyParams,
+    "transform_coordinates": TransformCoordinatesParams,
+    "undo_edits": UndoRedoParams,
+    "update_layout_item": UpdateLayoutItemParams,
+}
+
+
+def validate_batch_commands(
+    commands: Any,
+    *,
+    blocked_commands: frozenset[str] | set[str] = BATCH_BLOCKED_COMMANDS,
+    max_commands: int = MAX_BATCH_COMMANDS,
+) -> list[dict[str, Any]]:
+    """Validate a batch command list before sending it to QGIS.
+
+    Enforces list shape, ``MAX_BATCH_COMMANDS``, safe ``str`` checks before
+    blocklist membership, ``BatchCommandItem.model_validate`` (avoiding
+    ``**cmd`` unpacking collisions on reserved keys), high-risk processing
+    checks, and per-command Pydantic parameter validation via
+    ``COMMAND_PARAM_MODELS``.
+    """
+    if not isinstance(commands, list):
+        raise ToolError(f"commands must be a list, got {type(commands).__name__}")
+    if len(commands) > max_commands:
+        raise ToolError(f"Batch exceeds maximum of {max_commands} commands (got {len(commands)})")
+    for idx, cmd in enumerate(commands):
+        if not isinstance(cmd, dict):
+            raise ToolError(f"Each command must be an object, got {type(cmd).__name__}")
+        cmd_type = cmd.get("type")
+        if isinstance(cmd_type, str) and cmd_type in blocked_commands:
+            raise ToolError(
+                f"Command {cmd_type!r} is not allowed in batch, "
+                "call it individually so confirmation can be requested"
+            )
+        try:
+            item = BatchCommandItem.model_validate(cmd)
+        except ValidationError as exc:
+            raise ToolError(f"Invalid command at index {idx}: {exc}") from exc
+        if is_high_risk_processing_command(item.type, item.params):
+            alg = item.params.get("algorithm", "")
+            raise ToolError(
+                f"High-risk processing algorithm {alg!r} in {item.type!r} is not allowed "
+                "in batch, call it individually so confirmation can be requested"
+            )
+        param_model = COMMAND_PARAM_MODELS.get(item.type)
+        if param_model is not None and not (
+            item.type == "set_canvas_scale" and item.params.get("scale") is None
+        ):
+            try:
+                param_model.model_validate(item.params)
+            except ValidationError as exc:
+                raise ToolError(
+                    f"Invalid parameters for {item.type!r} at index {idx}: {exc}"
+                ) from exc
+    return commands

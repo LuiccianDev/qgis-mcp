@@ -20,13 +20,14 @@ import secrets
 import shutil
 import socket
 import sys
+import time
 import traceback
 from collections import deque
 from typing import ClassVar
 
 from qgis.core import QgsApplication, QgsMessageLog, QgsProject
 from qgis.PyQt import QtCore as _QtCore
-from qgis.PyQt.QtCore import QObject, QTimer
+from qgis.PyQt.QtCore import QCoreApplication, QObject, QTimer
 
 from .compat import MSG_CRITICAL, MSG_INFO, MSG_WARNING, SOCKET_READ, SOCKET_WRITE
 from .constants import (
@@ -56,9 +57,13 @@ from .registry import COMMANDS, command
 from .token_store import read_token
 from .wire import (
     BATCH_BLOCKED_COMMANDS,
+    BATCH_TIME_BUDGET,
     HEADER_STRUCT,
+    MAX_BATCH_COMMANDS,
+    MAX_FRAMES_PER_TICK,
     MAX_MESSAGE_SIZE,
     RECV_CHUNK_SIZE,
+    TICK_TIME_BUDGET,
     UNRECORDED_COMMANDS,
     OutboundBuffer,
     OutboundOverflow,
@@ -130,6 +135,13 @@ class QgisMCPServer(
 
     # Commands kept for export_session; the oldest are dropped past this.
     MAX_JOURNAL: ClassVar[int] = 1000
+
+    # Bounded batch execution & per-tick socket drain budgets.
+    MAX_BATCH_COMMANDS: ClassVar[int] = MAX_BATCH_COMMANDS
+    BATCH_TIME_BUDGET: ClassVar[float] = BATCH_TIME_BUDGET
+    MAX_FRAMES_PER_TICK: ClassVar[int] = MAX_FRAMES_PER_TICK
+    TICK_TIME_BUDGET: ClassVar[float] = TICK_TIME_BUDGET
+    _BATCH_PUMP_INTERVAL: ClassVar[float] = 0.05  # seconds, matches _ResponsiveFeedback
 
     def __init__(
         self,
@@ -652,15 +664,18 @@ class QgisMCPServer(
         for client_sock in list(self.outbound):
             self._flush_client_outbound(client_sock)
 
-    def _read_frames(self, client_sock, data):
+    def _read_frames(self, client_sock, data=b""):
         """Yield each complete message payload in this client's buffer.
 
-        Consumes through an offset and trims once, rather than reslicing the
-        buffer per message: a 10 MB request arriving in 64 KB chunks would
-        otherwise copy everything received so far on every chunk.
+        When *data* is empty, drains frames already buffered from an earlier
+        tick without reading from the socket. Consumes through an offset and
+        trims once, rather than reslicing the buffer per message: a 10 MB
+        request arriving in 64 KB chunks would otherwise copy everything
+        received so far on every chunk.
         """
         buf = self.clients[client_sock]
-        buf.extend(data)
+        if data:
+            buf.extend(data)
         if len(buf) > MAX_MESSAGE_SIZE:
             raise ValueError("Buffer exceeded 10 MB limit")
         start = 0
@@ -673,11 +688,12 @@ class QgisMCPServer(
                 msg_end = body + msg_len
                 if len(buf) < msg_end:
                     break  # Incomplete message
-                yield bytes(buf[body:msg_end])
+                frame_bytes = bytes(buf[body:msg_end])
+                # Advance before yielding so breaking out early (tick budget or
+                # auth lockout) trims the yielded frame and never replays it.
                 start = msg_end
+                yield frame_bytes
         finally:
-            # Also on the caller's break (auth lockout) and on the raises
-            # above, so a consumed message is never dispatched twice.
             del buf[:start]
 
     def _handle_request(self, client_sock, msg_bytes):
@@ -749,18 +765,23 @@ class QgisMCPServer(
         if self._listen_notifier is not None and len(self.clients) >= self.MAX_CLIENTS:
             self._listen_notifier.setEnabled(False)
 
-    def _service_client_read(self, client_sock):
-        """Drain inbound frames from *client_sock* and handle socket errors."""
+    def _service_client_read(self, client_sock, max_frames=None, deadline=None):
+        """Drain inbound frames from *client_sock* and handle socket errors.
+
+        Returns ``(frames_dispatched, budget_hit)``.
+        """
         try:
-            self._drain_client(client_sock)
+            return self._drain_client(client_sock, max_frames=max_frames, deadline=deadline)
         except BlockingIOError:
-            pass
+            return 0, False
         except OutboundOverflow as e:
             # The peer stopped reading while we kept producing. Nothing
             # can be delivered, so drop it rather than grow without bound.
             self._disconnect_client(client_sock, f"Client not reading: {e!s}", MSG_WARNING)
+            return 0, False
         except Exception as e:
             self._disconnect_client(client_sock, f"Error with client: {e!s}", MSG_WARNING)
+            return 0, False
 
     def _on_accept_ready(self, _fd=None):
         """QSocketNotifier Read callback for the listening socket."""
@@ -778,7 +799,9 @@ class QgisMCPServer(
         if self._in_dispatch:
             self._deferred_io = True
             return
-        self._service_client_read(client_sock)
+        _, budget_hit = self._service_client_read(client_sock)
+        if budget_hit and self._use_notifiers and self.running:
+            self._schedule_deferred_drain()
 
     def _on_client_writable(self, client_sock, _fd=None):
         """QSocketNotifier Write callback for a connected client socket."""
@@ -788,6 +811,35 @@ class QgisMCPServer(
             self._deferred_io = True
             return
         self._flush_client_outbound(client_sock)
+
+    def _drain_clients_fairly(self):
+        """Service connected clients round-robin within per-tick frame and time budgets.
+
+        Returns True when work remains because MAX_FRAMES_PER_TICK or
+        TICK_TIME_BUDGET was reached.
+        """
+        tick_deadline = time.monotonic() + self.TICK_TIME_BUDGET
+        frames_dispatched = 0
+        pending_clients = list(self.clients)
+        while pending_clients and self.running:
+            next_round = []
+            for client_sock in pending_clients:
+                if not self.running:
+                    return False
+                if client_sock not in self.clients:
+                    continue
+                if frames_dispatched >= self.MAX_FRAMES_PER_TICK or (
+                    frames_dispatched > 0 and time.monotonic() >= tick_deadline
+                ):
+                    return True
+                dispatched, has_more = self._service_client_read(
+                    client_sock, max_frames=1, deadline=tick_deadline
+                )
+                frames_dispatched += dispatched
+                if has_more and client_sock in self.clients:
+                    next_round.append(client_sock)
+            pending_clients = next_round
+        return False
 
     def process_server(self):
         """Process server operations (called by fallback timer, deferred drain, or tests)."""
@@ -807,11 +859,9 @@ class QgisMCPServer(
             self._flush_outbound()
             self._accept_clients()
 
-            # Process each connected client
-            for client_sock in list(self.clients):
-                if not self.running:
-                    break
-                self._service_client_read(client_sock)
+            budget_hit = self._drain_clients_fairly()
+            if budget_hit and self._use_notifiers and self.running:
+                self._schedule_deferred_drain()
 
         except Exception as e:
             QgsMessageLog.logMessage(f"Server error: {e!s}", self.LOG_TAG, MSG_CRITICAL)
@@ -820,21 +870,60 @@ class QgisMCPServer(
     # tick, bounded so one chatty client cannot starve the event loop.
     MAX_READS_PER_TICK = 256
 
-    def _drain_client(self, client_sock):
-        """Read what the client has queued, up to MAX_READS_PER_TICK chunks."""
+    def _dispatch_frames(self, client_sock, data, dispatched, max_frames, deadline):
+        """Dispatch complete frames from *client_sock*'s buffer up to the tick budget.
+
+        Returns ``(dispatched, stop_reason)`` where *stop_reason* is ``None``
+        when all buffered frames were consumed, ``"budget"`` when *max_frames*
+        or *deadline* was reached, or ``"disconnected"`` when the client closed.
+        """
+        for msg_bytes in self._read_frames(client_sock, data):
+            if not self._handle_request(client_sock, msg_bytes):
+                return dispatched, "disconnected"
+            dispatched += 1
+            if client_sock not in self.clients:
+                return dispatched, "disconnected"
+            if dispatched >= max_frames or time.monotonic() >= deadline:
+                return dispatched, "budget"
+        return dispatched, None
+
+    def _drain_client(self, client_sock, max_frames=None, deadline=None):
+        """Drain buffered frames first, then read up to MAX_READS_PER_TICK chunks.
+
+        Returns ``(frames_dispatched, budget_hit)`` where *budget_hit* is True
+        when draining stopped due to *max_frames*, *deadline*, or chunk cap
+        rather than exhausting available data.
+        """
+        if max_frames is None:
+            max_frames = self.MAX_FRAMES_PER_TICK
+        if deadline is None:
+            deadline = time.monotonic() + self.TICK_TIME_BUDGET
+        dispatched = 0
+
+        # Drain already-buffered frames before reading new chunks from the socket.
+        if self.clients.get(client_sock):
+            dispatched, stop = self._dispatch_frames(
+                client_sock, b"", dispatched, max_frames, deadline
+            )
+            if stop is not None:
+                return dispatched, stop == "budget"
+
         for _ in range(self.MAX_READS_PER_TICK):
+            if dispatched > 0 and time.monotonic() >= deadline:
+                return dispatched, True
             try:
                 data = client_sock.recv(RECV_CHUNK_SIZE)
             except BlockingIOError:
-                return
+                return dispatched, False
             if not data:
                 self._disconnect_client(client_sock)
-                return
-            for msg_bytes in self._read_frames(client_sock, data):
-                if not self._handle_request(client_sock, msg_bytes):
-                    return
-            if client_sock not in self.clients:
-                return
+                return dispatched, False
+            dispatched, stop = self._dispatch_frames(
+                client_sock, data, dispatched, max_frames, deadline
+            )
+            if stop is not None:
+                return dispatched, stop == "budget"
+        return dispatched, True
 
     def execute_command(self, command):
         """Execute a command.
@@ -1058,6 +1147,44 @@ class QgisMCPServer(
             (lid, layer.name()) for lid, layer in project.mapLayers().items() if lid not in before
         ]
 
+    def _execute_batch_entry(self, cmd):
+        """Validate and dispatch a single entry inside ``batch``."""
+        if not isinstance(cmd, dict):
+            return {"status": "error", "message": "Batch entry must be an object"}
+        cmd_type = cmd.get("type")
+        if not isinstance(cmd_type, str):
+            return {
+                "status": "error",
+                "message": f"Batch entry 'type' must be a string, got {type(cmd_type).__name__}",
+            }
+        if cmd_type in BATCH_BLOCKED_COMMANDS:
+            QgsMessageLog.logMessage(
+                f"Refused {cmd_type!r} inside batch", self.LOG_TAG, MSG_WARNING
+            )
+            return {
+                "status": "error",
+                "message": (
+                    f"Command {cmd_type!r} is not allowed in batch - "
+                    "call it individually so confirmation can be requested"
+                ),
+            }
+        cmd_params = cmd.get("params", {})
+        if is_high_risk_processing_command(cmd_type, cmd_params):
+            alg = cmd_params.get("algorithm", "") if isinstance(cmd_params, dict) else ""
+            QgsMessageLog.logMessage(
+                f"Refused high-risk algorithm {alg!r} in {cmd_type!r} inside batch",
+                self.LOG_TAG,
+                MSG_WARNING,
+            )
+            return {
+                "status": "error",
+                "message": (
+                    f"High-risk processing algorithm {alg!r} in {cmd_type!r} is not "
+                    "allowed in batch - call it individually so confirmation can be requested"
+                ),
+            }
+        return self._dispatch({"type": cmd_type, "params": cmd_params})
+
     @command
     def batch(self, commands, **kwargs):
         """Execute multiple commands in sequence, return array of results.
@@ -1066,46 +1193,38 @@ class QgisMCPServer(
         socket is reachable by any local process, so a guard that lives solely
         on the client side is advisory. Rejecting one command does not abort the
         batch - the refusal is reported in that command's slot.
+
+        Bounded by ``MAX_BATCH_COMMANDS`` and ``BATCH_TIME_BUDGET``; pumps Qt's
+        event loop every 50 ms (while ``_in_dispatch`` blocks re-entrant
+        dispatch) so live QGIS stays responsive.
         """
         if not isinstance(commands, list):
             raise CommandError("commands must be a list")
+        if len(commands) > self.MAX_BATCH_COMMANDS:
+            raise CommandError(
+                f"Batch exceeds maximum of {self.MAX_BATCH_COMMANDS} commands (got {len(commands)})"
+            )
+        budget = self.BATCH_TIME_BUDGET
+        started = time.monotonic()
+        deadline = started + budget
+        last_pump = started
         results = []
-        for cmd in commands:
-            if not isinstance(cmd, dict):
-                results.append({"status": "error", "message": "Batch entry must be an object"})
-                continue
-            cmd_type = cmd.get("type")
-            if cmd_type in BATCH_BLOCKED_COMMANDS:
-                QgsMessageLog.logMessage(
-                    f"Refused {cmd_type!r} inside batch", self.LOG_TAG, MSG_WARNING
-                )
-                results.append(
-                    {
-                        "status": "error",
-                        "message": (
-                            f"Command {cmd_type!r} is not allowed in batch - "
-                            "call it individually so confirmation can be requested"
-                        ),
-                    }
-                )
-                continue
-            cmd_params = cmd.get("params", {})
-            if is_high_risk_processing_command(cmd_type, cmd_params):
-                alg = cmd_params.get("algorithm", "") if isinstance(cmd_params, dict) else ""
-                QgsMessageLog.logMessage(
-                    f"Refused high-risk algorithm {alg!r} in {cmd_type!r} inside batch",
-                    self.LOG_TAG,
-                    MSG_WARNING,
-                )
-                results.append(
-                    {
-                        "status": "error",
-                        "message": (
-                            f"High-risk processing algorithm {alg!r} in {cmd_type!r} is not "
-                            "allowed in batch - call it individually so confirmation can be requested"
-                        ),
-                    }
-                )
-                continue
-            results.append(self._dispatch({"type": cmd_type, "params": cmd_params}))
+        for idx, cmd in enumerate(commands):
+            now = time.monotonic()
+            if now >= deadline:
+                for _ in range(len(commands) - idx):
+                    results.append(
+                        {
+                            "status": "error",
+                            "timed_out": True,
+                            "message": (
+                                f"Batch time budget ({budget:g}s) exceeded; command was not executed"
+                            ),
+                        }
+                    )
+                break
+            if now - last_pump >= self._BATCH_PUMP_INTERVAL:
+                last_pump = now
+                QCoreApplication.processEvents()
+            results.append(self._execute_batch_entry(cmd))
         return results
