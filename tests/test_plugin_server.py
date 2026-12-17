@@ -129,11 +129,39 @@ def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, 
             {"type": "create_processing_model", "params": {"name": "m", "steps": []}},
             {
                 "type": "execute_processing",
+                "params": {"algorithm": "gdal:translate", "parameters": {"OUTPUT": "memory:"}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "grass7:db.execute", "parameters": {"sql": "SELECT 1"}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "grass:db.execute", "parameters": {"sql": "SELECT 1"}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "saga:rastercalculator", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "sagang:rastercalculator", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "otb:BandMath", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "pdal:info", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
                 "params": {"algorithm": "native:buffer", "parameters": {"OUTPUT": "memory:"}},
             },
             {
                 "type": "execute_processing",
-                "params": {"algorithm": "gdal:translate", "parameters": {"OUTPUT": "memory:"}},
+                "params": {"algorithm": "native:clip", "parameters": {"OUTPUT": "memory:"}},
             },
         ]
     )
@@ -145,10 +173,17 @@ def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, 
         "error",
         "error",
         "error",
+        "error",
+        "error",
+        "error",
+        "error",
+        "error",
+        "error",
+        "error",
         "success",
         "success",
     ]
-    assert [c["params"]["algorithm"] for c in dispatched] == ["native:buffer", "gdal:translate"]
+    assert [c["params"]["algorithm"] for c in dispatched] == ["native:buffer", "native:clip"]
 
 
 def test_unserializable_result_is_answered_not_dropped(server, peer):
@@ -1429,3 +1464,175 @@ def test_notifier_mode_schedules_deferred_drain_when_tick_budget_hit(
             c1.close()
     finally:
         srv.stop()
+
+
+@pytest.mark.parametrize(
+    ("cmd_type", "params"),
+    [
+        ("list_connection_tables", {"provider": "postgres", "connection": "pg"}),
+        ("add_layer_from_connection", {"provider": "postgres", "connection": "pg", "table": "t"}),
+        (
+            "import_layer_to_connection",
+            {"layer_id": "l1", "provider": "postgres", "connection": "pg", "table": "t"},
+        ),
+        ("execute_connection_sql", {"provider": "postgres", "connection": "pg", "sql": "SELECT 1"}),
+        ("add_vector_layer", {"path": "/tmp/a.gpkg"}),
+        ("add_raster_layer", {"path": "/tmp/a.tif"}),
+        ("add_web_layer", {"url": "https://tiles.example.test/{z}/{x}/{y}.png", "service": "xyz"}),
+        ("load_project", {"path": "/tmp/p.qgz"}),
+        ("restore_checkpoint", {"checkpoint_id": "cp1"}),
+    ],
+)
+def test_dispatch_installs_quiet_credentials_and_restores_on_success_and_error(
+    server, server_module, monkeypatch, cmd_type, params
+):
+    """Every dispatched command runs under _QuietCredentials and restores the GUI instance."""
+    import functools
+
+    import qgis_listener.credentials as creds_mod
+
+    seen = []
+    orig = getattr(server, cmd_type)
+
+    @functools.wraps(orig)
+    def ok_handler(*_args, **_kwargs):
+        seen.append(creds_mod.QgsCredentials.instance())
+        return {"ok": True}
+
+    monkeypatch.setattr(server, cmd_type, ok_handler)
+    server._signatures.pop(cmd_type, None)
+
+    resp = server._dispatch({"type": cmd_type, "params": params})
+    assert resp["status"] == "success"
+    assert len(seen) == 1
+    assert isinstance(seen[0], creds_mod._QuietCredentials)
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+    @functools.wraps(orig)
+    def failing_handler(*_args, **_kwargs):
+        seen.append(creds_mod.QgsCredentials.instance())
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server, cmd_type, failing_handler)
+    server._signatures.pop(cmd_type, None)
+    err_resp = server._dispatch({"type": cmd_type, "params": params})
+    assert err_resp["status"] == "error" and err_resp["internal"] is True
+    assert isinstance(seen[1], creds_mod._QuietCredentials)
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+def test_nested_batch_dispatch_restores_gui_credentials_only_after_outermost_exits(
+    server, server_module, monkeypatch
+):
+    """Nested _dispatch calls inside batch share _QuietCredentials and isolate refusal hints."""
+    import qgis_listener.credentials as creds_mod
+
+    seen_instances = []
+    call_index = {"n": 0}
+
+    def step_handler(step, **_kwargs):
+        active = creds_mod.QgsCredentials.instance()
+        seen_instances.append(active)
+        call_index["n"] += 1
+        if step == "ok":
+            return {"step": "ok"}
+        if step == "auth_fail":
+            active.request("postgres", "", "", "Expired password")
+            raise server_module.CommandError("Connection refused")
+        raise server_module.CommandError("Table missing")
+
+    monkeypatch.setattr(server, "ping", step_handler)
+    server._signatures.pop("ping", None)
+
+    resp = server._dispatch(
+        {
+            "type": "batch",
+            "params": {
+                "commands": [
+                    {"type": "ping", "params": {"step": "ok"}},
+                    {"type": "ping", "params": {"step": "auth_fail"}},
+                    {"type": "ping", "params": {"step": "plain_fail"}},
+                ]
+            },
+        }
+    )
+
+    assert resp["status"] == "success"
+    results = resp["result"]
+    assert results[0] == {"status": "success", "result": {"step": "ok"}}
+    assert results[1]["status"] == "error"
+    assert "credential prompt was suppressed" in results[1]["message"]
+    assert results[2]["status"] == "error"
+    assert results[2]["message"] == "Table missing"
+    assert "prompt was suppressed" not in results[2]["message"]
+
+    # All three nested dispatches ran under the exact same _QuietCredentials instance.
+    assert len(seen_instances) == 3
+    assert all(isinstance(inst, creds_mod._QuietCredentials) for inst in seen_instances)
+    assert seen_instances[0] is seen_instances[1] is seen_instances[2]
+    # The original GUI credentials handler is restored once the outermost batch exits.
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+def test_dispatch_annotates_master_password_and_avoids_duplicate_probe_hint(
+    server, server_module, monkeypatch
+):
+    """Master password refusals are reported cleanly and probe hints are not duplicated."""
+    import qgis_listener.credentials as creds_mod
+
+    def master_locked(path, **_kwargs):
+        creds_mod.QgsCredentials.instance().requestMasterPassword("")
+        raise server_module.CommandError(f"Failed to load project: {path}")
+
+    monkeypatch.setattr(server, "load_project", master_locked)
+    server._signatures.pop("load_project", None)
+
+    resp = server._dispatch({"type": "load_project", "params": {"path": "/tmp/p.qgz"}})
+    assert resp["status"] == "error"
+    assert "internal" not in resp
+    assert "master password prompt was suppressed" in resp["message"]
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+    def double_annotated(**_kwargs):
+        with creds_mod.suppress_credentials() as inner:
+            creds_mod.QgsCredentials.instance().request("pg", "", "")
+            raise server_module.CommandError(inner.annotate_error("Connect failed"))
+
+    monkeypatch.setattr(server, "ping", double_annotated)
+    server._signatures.pop("ping", None)
+
+    resp2 = server._dispatch({"type": "ping", "params": {}})
+    assert resp2["status"] == "error"
+    assert resp2["message"].count("credential prompt was suppressed") == 1
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+def test_dispatch_returns_non_internal_error_for_provider_connection_exception(
+    server, plugin_handlers, monkeypatch
+):
+    """Provider connection errors in list_connection_tables and add_layer_from_connection are user errors."""
+    from unittest.mock import MagicMock
+
+    conn_mod = plugin_handlers.connections
+    conn = MagicMock()
+    conn.capabilities.return_value = conn_mod.CONN_CAP_SQL_LAYERS
+    conn.tables.side_effect = conn_mod.QgsProviderConnectionException("auth expired")
+    conn.tableUri.side_effect = conn_mod.QgsProviderConnectionException("auth expired")
+    monkeypatch.setattr(server, "_connection", lambda *_: conn)
+
+    resp1 = server._dispatch(
+        {"type": "list_connection_tables", "params": {"provider": "postgres", "connection": "pg"}}
+    )
+    assert resp1["status"] == "error"
+    assert "internal" not in resp1
+    assert "auth expired" in resp1["message"]
+
+    resp2 = server._dispatch(
+        {
+            "type": "add_layer_from_connection",
+            "params": {"provider": "postgres", "connection": "pg", "table": "roads"},
+        }
+    )
+    assert resp2["status"] == "error"
+    assert "internal" not in resp2
+    assert "auth expired" in resp2["message"]

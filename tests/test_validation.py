@@ -656,3 +656,81 @@ class TestValidateBatchCommands:
             {"type": "get_layer_features", "params": {"layer_id": "L1", "limit": 25}},
         ]
         assert validate_batch_commands(valid) == valid
+
+
+class TestLocalLayerPathValidation:
+    """Tests for local layer path validation in AddVectorLayerParams, AddRasterLayerParams, and batch."""
+
+    @pytest.mark.parametrize(
+        "good_path",
+        [
+            "/tmp/roads.gpkg",
+            "/data/roads.gpkg|layername=streets",
+            r"C:\data\roads.gpkg",
+            "/data/mosaic.vrt",
+            "file:///tmp/points.csv?delimiter=,&xField=x&yField=y",
+            "Point?crs=epsg:4326&field=id:integer",
+        ],
+    )
+    def test_valid_local_paths_accepted(self, good_path):
+        from qgis_mcp.validation import AddRasterLayerParams, AddVectorLayerParams
+
+        assert AddVectorLayerParams(path=good_path).path == good_path
+        assert AddRasterLayerParams(path=good_path).path == good_path
+        assert BatchCommandItem(type="add_vector_layer", params={"path": good_path}).type == (
+            "add_vector_layer"
+        )
+        assert BatchCommandItem(type="add_raster_layer", params={"path": good_path}).type == (
+            "add_raster_layer"
+        )
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "",
+            "   ",
+            "/tmp/bad\x00.gpkg",
+            "/tmp/bad\n.gpkg",
+            "/tmp/bad\r.gpkg",
+            "<GDAL_WMS><Service name='WMS'><ServerUrl>http&#58;//192.0.2.1/probe</ServerUrl></Service></GDAL_WMS>",
+            "  <VRTDataset rasterXSize='1' rasterYSize='1'></VRTDataset>",
+            "<OGRVRTDataSource><OGRVRTLayer name='p'><SrcDataSource>&#47;vsicurl&#47;http&#58;//192.0.2.1/probe.geojson</SrcDataSource></OGRVRTLayer></OGRVRTDataSource>",
+            "&lt;GDAL_WMS&gt;&lt;/GDAL_WMS&gt;",
+            "%3CGDAL_WMS%3E%3C/GDAL_WMS%3E",
+            r"\\192.0.2.1\share\probe.gpkg",
+            "//192.0.2.1/share/probe.gpkg",
+            "&#47;&#47;192.0.2.1/share/probe.gpkg",
+        ],
+    )
+    def test_inline_xml_unc_and_invalid_paths_rejected(self, bad_path):
+        from qgis_mcp.validation import AddRasterLayerParams, AddVectorLayerParams
+
+        with pytest.raises(ValidationError):
+            AddVectorLayerParams(path=bad_path)
+        with pytest.raises(ValidationError):
+            AddRasterLayerParams(path=bad_path)
+        with pytest.raises(ToolError):
+            validate_params(AddVectorLayerParams, path=bad_path)
+        with pytest.raises(ToolError):
+            validate_params(AddRasterLayerParams, path=bad_path)
+        with pytest.raises(ValidationError):
+            BatchCommandItem(type="add_vector_layer", params={"path": bad_path})
+        with pytest.raises(ValidationError):
+            BatchCommandItem(type="add_raster_layer", params={"path": bad_path})
+
+    def test_batch_command_item_validates_layer_provider_and_non_string_path(self):
+        with pytest.raises(ValidationError):
+            BatchCommandItem(
+                type="add_vector_layer",
+                params={"path": "/tmp/a.gpkg", "provider": "WFS"},
+            )
+        with pytest.raises(ValidationError):
+            BatchCommandItem(
+                type="add_raster_layer",
+                params={"path": "/tmp/a.tif", "provider": "wms"},
+            )
+        with pytest.raises(ValidationError):
+            BatchCommandItem(
+                type="add_vector_layer",
+                params={"path": None},
+            )

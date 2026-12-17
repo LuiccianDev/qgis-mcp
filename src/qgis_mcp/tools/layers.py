@@ -55,8 +55,8 @@ class LayerToolset(BaseToolset):
             name: str | None = None,
             instance: str | None = None,
         ) -> list:
-            validated = self.validate(AddVectorLayerParams, provider=provider)
-            params = {"path": path, "provider": validated.provider}
+            validated = self.validate(AddVectorLayerParams, path=path, provider=provider)
+            params = {"path": validated.path, "provider": validated.provider}
             if name:
                 params["name"] = name
             result = await _send("add_vector_layer", params, instance=instance)
@@ -73,8 +73,8 @@ class LayerToolset(BaseToolset):
             name: str | None = None,
             instance: str | None = None,
         ) -> list:
-            validated = self.validate(AddRasterLayerParams, provider=provider)
-            params = {"path": path, "provider": validated.provider}
+            validated = self.validate(AddRasterLayerParams, path=path, provider=provider)
+            params = {"path": validated.path, "provider": validated.provider}
             if name:
                 params["name"] = name
             result = await _send("add_raster_layer", params, instance=instance)

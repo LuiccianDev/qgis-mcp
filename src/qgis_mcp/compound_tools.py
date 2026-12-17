@@ -316,19 +316,25 @@ class CompoundToolset:
 
     def _layer_mutation_actions(self) -> dict[str, _Action]:
         async def layer_add_vector(ctx, kwargs):
+            raw_path = kwargs["path"]
             validated = validate_params(
-                AddVectorLayerParams, provider=kwargs.get("provider", "ogr")
+                AddVectorLayerParams,
+                path=raw_path if raw_path is not None else "",
+                provider=kwargs.get("provider", "ogr"),
             )
-            payload = {"path": kwargs["path"], "provider": validated.provider}
+            payload = {"path": validated.path, "provider": validated.provider}
             if "name" in kwargs:
                 payload["name"] = kwargs["name"]
             return make_layer_response(await self._send("add_vector_layer", payload))
 
         async def layer_add_raster(ctx, kwargs):
+            raw_path = kwargs["path"]
             validated = validate_params(
-                AddRasterLayerParams, provider=kwargs.get("provider", "gdal")
+                AddRasterLayerParams,
+                path=raw_path if raw_path is not None else "",
+                provider=kwargs.get("provider", "gdal"),
             )
-            payload = {"path": kwargs["path"], "provider": validated.provider}
+            payload = {"path": validated.path, "provider": validated.provider}
             if "name" in kwargs:
                 payload["name"] = kwargs["name"]
             return make_layer_response(await self._send("add_raster_layer", payload))
