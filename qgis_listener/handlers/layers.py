@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 from typing import ClassVar
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from qgis.core import (
     QgsLayerTreeGroup,
@@ -60,8 +60,85 @@ def _to_bool(value):
 class LayerHandlers:
     """Adding, removing, inspecting and configuring map layers."""
 
+    _LOCAL_VECTOR_PROVIDERS: ClassVar[frozenset] = frozenset(
+        ("ogr", "delimitedtext", "memory", "gpx", "spatialite")
+    )
+    _LOCAL_RASTER_PROVIDERS: ClassVar[frozenset] = frozenset(("gdal",))
+    _MAX_UNQUOTE_PASSES: ClassVar[int] = 5
+    _AUTHCFG_RE: ClassVar[re.Pattern] = re.compile(r"(?:^|[^a-z0-9_])authcfg\s*=", re.IGNORECASE)
+    _URI_SCHEME_RE: ClassVar[re.Pattern] = re.compile(
+        r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE
+    )
+    _REMOTE_VSI_RE: ClassVar[re.Pattern] = re.compile(
+        r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|$)",
+        re.IGNORECASE,
+    )
+    _REMOTE_DRIVER_PREFIX_RE: ClassVar[re.Pattern] = re.compile(
+        r"^\s*(?:pg|wfs|wms|wcs|oci|mysql|mssql)\s*:", re.IGNORECASE
+    )
+
+    @classmethod
+    def _iter_unquoted(cls, value):
+        """Yield *value* and up to ``_MAX_UNQUOTE_PASSES`` percent-decoded forms."""
+        current = value
+        yield current
+        for _ in range(cls._MAX_UNQUOTE_PASSES):
+            decoded = unquote(current)
+            if decoded == current:
+                break
+            current = decoded
+            yield current
+
+    @classmethod
+    def _reject_authcfg(cls, value, label):
+        """Reject raw or percent-encoded ``authcfg=`` provider parameters."""
+        for candidate in cls._iter_unquoted(value):
+            if cls._AUTHCFG_RE.search(candidate):
+                raise CommandError(f"{label} must not inject authcfg provider parameters")
+
+    @classmethod
+    def _validate_local_provider(cls, provider, allowed, kind):
+        """Validate and normalize *provider* against a local-provider allowlist."""
+        if not isinstance(provider, str) or not provider.strip():
+            raise CommandError(f"Invalid {kind} provider: {provider!r}")
+        normalized = provider.strip().lower()
+        if normalized not in allowed:
+            allowed_list = ", ".join(sorted(allowed))
+            raise CommandError(
+                f"Provider {provider!r} is not allowed for {kind} layers "
+                f"(allowed local providers: {allowed_list}). "
+                "Use add_web_layer for web services or add_layer_from_connection for databases."
+            )
+        return normalized
+
+    @classmethod
+    def _validate_local_source(cls, path):
+        """Validate that a local layer *path* does not inject authcfg or remote URIs."""
+        if (
+            not isinstance(path, str)
+            or not path.strip()
+            or any(c in path for c in ("\r", "\n", "\x00"))
+        ):
+            raise CommandError("Invalid layer path")
+        cls._reject_authcfg(path, "Layer source")
+        for candidate in cls._iter_unquoted(path):
+            for scheme in cls._URI_SCHEME_RE.findall(candidate):
+                if scheme.lower() != "file":
+                    raise CommandError(
+                        f"Remote URI scheme '{scheme}://' is not allowed for local layers. "
+                        "Use add_web_layer for web services or add_layer_from_connection for databases."
+                    )
+            if cls._REMOTE_VSI_RE.search(candidate) or cls._REMOTE_DRIVER_PREFIX_RE.match(
+                candidate
+            ):
+                raise CommandError(
+                    "Remote data sources are not allowed for local layers. "
+                    "Use add_web_layer for web services or add_layer_from_connection for databases."
+                )
+
     def _add_layer(self, path, name, provider, layer_class, kind):
         """Load *path* with *layer_class*, add it to the project and log it."""
+        self._validate_local_source(path)
         layer = layer_class(path, name or os.path.basename(path), provider)
         if not layer.isValid():
             raise CommandError(f"Layer is not valid: {path}{self._load_error(layer)}")
@@ -88,7 +165,10 @@ class LayerHandlers:
 
     @command
     def add_vector_layer(self, path, name=None, provider="ogr", **kwargs):
-        layer = self._add_layer(path, name, provider, QgsVectorLayer, "Vector")
+        normalized_provider = self._validate_local_provider(
+            provider, self._LOCAL_VECTOR_PROVIDERS, "vector"
+        )
+        layer = self._add_layer(path, name, normalized_provider, QgsVectorLayer, "Vector")
         return self._with_crs(
             layer,
             {
@@ -101,7 +181,10 @@ class LayerHandlers:
 
     @command
     def add_raster_layer(self, path, name=None, provider="gdal", **kwargs):
-        layer = self._add_layer(path, name, provider, QgsRasterLayer, "Raster")
+        normalized_provider = self._validate_local_provider(
+            provider, self._LOCAL_RASTER_PROVIDERS, "raster"
+        )
+        layer = self._add_layer(path, name, normalized_provider, QgsRasterLayer, "Raster")
         return self._with_crs(
             layer,
             {
@@ -606,8 +689,7 @@ class LayerHandlers:
             or any(c in url for c in ("\r", "\n", "\x00"))
         ):
             raise CommandError("Invalid web layer URL")
-        if re.search(r"(^|[&\s?'\"])authcfg\s*=", url, re.IGNORECASE):
-            raise CommandError("Web layer URL must not inject authcfg provider parameters")
+        cls._reject_authcfg(url, "Web layer URL")
         if service == "xyz":
             cls._validate_http_url(url)
             if "&" in url:

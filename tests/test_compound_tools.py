@@ -448,3 +448,35 @@ async def test_compound_settings_and_batch_reject_sensitive_keys():
     )
     assert res["value"] == "true"
     send.assert_awaited_once_with("get_setting", {"key": "qgis/sketching/sketching_enabled"})
+
+
+@pytest.mark.asyncio
+async def test_compound_layer_add_rejects_disallowed_providers():
+    send = AsyncMock(return_value={"id": "L1", "name": "x", "type": "vector"})
+    mcp = FastMCP("compound-provider-allowlist-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+    ctx = MagicMock(info=AsyncMock(), report_progress=AsyncMock())
+
+    for action, bad_params in (
+        ("add_vector", {"path": "/tmp/a.gpkg", "provider": "WFS"}),
+        ("add_vector", {"path": "/tmp/a.gpkg", "provider": "postgres"}),
+        ("add_raster", {"path": "/tmp/a.tif", "provider": "wms"}),
+    ):
+        with pytest.raises(ToolError):
+            await mcp._tool_manager.get_tool("layer").fn(ctx=ctx, action=action, params=bad_params)
+    send.assert_not_called()
+
+    await mcp._tool_manager.get_tool("layer").fn(
+        ctx=ctx, action="add_vector", params={"path": "/tmp/a.gpkg", "provider": "OGR"}
+    )
+    await mcp._tool_manager.get_tool("layer").fn(
+        ctx=ctx, action="add_raster", params={"path": "/tmp/a.tif", "provider": "GDAL"}
+    )
+    assert send.call_args_list[0].args == (
+        "add_vector_layer",
+        {"path": "/tmp/a.gpkg", "provider": "ogr"},
+    )
+    assert send.call_args_list[1].args == (
+        "add_raster_layer",
+        {"path": "/tmp/a.tif", "provider": "gdal"},
+    )

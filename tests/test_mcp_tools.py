@@ -1647,6 +1647,12 @@ async def test_pydantic_tool_validation_raises_tool_error(mock_connection):
         await srv.set_layer_style(make_ctx(), layer_id="L1", style_type="single", opacity=2.0)
     with pytest.raises(ToolError):
         await srv.undo_edits(make_ctx(), layer_id="L1", steps=0)
+    with pytest.raises(ToolError):
+        await srv.add_vector_layer(make_ctx(), path="/tmp/a.gpkg", provider="WFS")
+    with pytest.raises(ToolError):
+        await srv.add_vector_layer(make_ctx(), path="/tmp/a.gpkg", provider="postgres")
+    with pytest.raises(ToolError):
+        await srv.add_raster_layer(make_ctx(), path="/tmp/a.tif", provider="wms")
     mock_connection.send_command.assert_not_called()
 
 
