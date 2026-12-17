@@ -781,6 +781,13 @@ def test_add_web_layer_allows_public_hostname_and_local_opt_in_still_blocks_meta
         "file:///etc/passwd",
         "data:image/svg+xml,<svg/>",
         "//169.254.169.254/latest/meta-data/marker",
+        r"\\192.0.2.1\share\logo.svg",
+        r"\\?\UNC\192.0.2.1\share\logo.svg",
+        r"\\.\pipe\test",
+        r"\/192.0.2.1\share\logo.svg",
+        r"/\192.0.2.1\share\logo.svg",
+        r"  \\192.0.2.1\share\logo.svg",
+        r"\\?\C:\logo.svg",
     ],
 )
 def test_add_layout_picture_rejects_remote_urls(server, plugin_handlers, monkeypatch, bad_path):
