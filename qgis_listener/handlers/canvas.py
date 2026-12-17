@@ -8,6 +8,7 @@ import tempfile
 
 from qgis.core import (
     QgsCoordinateTransform,
+    QgsCsException,
     QgsLayoutExporter,
     QgsLayoutPoint,
     QgsLayoutSize,
@@ -44,6 +45,10 @@ class CanvasHandlers:
 
     @command
     def set_canvas_extent(self, xmin, ymin, xmax, ymax, crs=None, **kwargs):
+        xmin = self._finite_float(xmin, "xmin")
+        ymin = self._finite_float(ymin, "ymin")
+        xmax = self._finite_float(xmax, "xmax")
+        ymax = self._finite_float(ymax, "ymax")
         canvas = self._canvas()
         rect = QgsRectangle(xmin, ymin, xmax, ymax)
         dst_crs = canvas.mapSettings().destinationCrs()
@@ -55,8 +60,11 @@ class CanvasHandlers:
             src_crs = self._parse_crs(crs)
             if src_crs != dst_crs:
                 transform = QgsCoordinateTransform(src_crs, dst_crs, QgsProject.instance())
-                crossing = transform.transformBoundingBox(rect, handle180Crossover=True)
-                rect = transform.transformBoundingBox(rect)
+                try:
+                    crossing = transform.transformBoundingBox(rect, handle180Crossover=True)
+                    rect = transform.transformBoundingBox(rect)
+                except QgsCsException as exc:
+                    raise CommandError(f"Coordinate transformation failed: {exc}") from exc
                 if crossing.xMinimum() > crossing.xMaximum():
                     # One canvas extent cannot wrap; it spans the long way round.
                     response["warning"] = (
@@ -289,6 +297,39 @@ class CanvasHandlers:
             "open_3d_views": len(views),
         }
 
+    @classmethod
+    def _transform_point(cls, xform, point):
+        """Validate and transform a single point, converting QgsCsException to CommandError."""
+        x, y = cls._parse_xy(point, "point")
+        try:
+            pt = xform.transform(QgsPointXY(x, y))
+        except QgsCsException as exc:
+            raise CommandError(f"Coordinate transformation failed: {exc}") from exc
+        return {"x": pt.x(), "y": pt.y()}
+
+    @classmethod
+    def _transform_bbox(cls, xform, bbox):
+        """Validate and transform a bbox dict, converting QgsCsException to CommandError."""
+        bbox_keys = ("xmin", "ymin", "xmax", "ymax")
+        cls._check_item_keys(bbox, bbox_keys, required=bbox_keys, label="bbox")
+        rect = QgsRectangle(
+            cls._finite_float(bbox["xmin"], "bbox.xmin"),
+            cls._finite_float(bbox["ymin"], "bbox.ymin"),
+            cls._finite_float(bbox["xmax"], "bbox.xmax"),
+            cls._finite_float(bbox["ymax"], "bbox.ymax"),
+        )
+        # Without the crossover handling a box spanning 180 deg came back
+        # spanning the other ~350 deg of longitude. With it, a crossing box
+        # comes back with xmin > xmax, which is flagged rather than hidden.
+        try:
+            transformed_rect = xform.transformBoundingBox(rect, handle180Crossover=True)
+        except QgsCsException as exc:
+            raise CommandError(f"Coordinate transformation failed: {exc}") from exc
+        return (
+            cls._extent_dict(transformed_rect),
+            transformed_rect.xMinimum() > transformed_rect.xMaximum(),
+        )
+
     @command
     def transform_coordinates(
         self, source_crs, target_crs, point=None, points=None, bbox=None, **kwargs
@@ -301,30 +342,15 @@ class CanvasHandlers:
         result = {"source_crs": source_crs, "target_crs": target_crs}
 
         if point is not None:
-            x, y = self._parse_xy(point, "point")
-            pt = xform.transform(QgsPointXY(x, y))
-            result["point"] = {"x": pt.x(), "y": pt.y()}
+            result["point"] = self._transform_point(xform, point)
 
         if points is not None:
             if not isinstance(points, list):
                 raise CommandError("points must be a list")
-            transformed = []
-            for p in points:
-                x, y = self._parse_xy(p, "point")
-                pt = xform.transform(QgsPointXY(x, y))
-                transformed.append({"x": pt.x(), "y": pt.y()})
-            result["points"] = transformed
+            result["points"] = [self._transform_point(xform, p) for p in points]
 
-        if bbox:
-            rect = QgsRectangle(bbox["xmin"], bbox["ymin"], bbox["xmax"], bbox["ymax"])
-            # Without the crossover handling a box spanning 180 deg came back
-            # spanning the other ~350 deg of longitude. With it, a crossing box
-            # comes back with xmin > xmax, which is flagged rather than hidden.
-            transformed_rect = xform.transformBoundingBox(rect, handle180Crossover=True)
-            result["bbox"] = self._extent_dict(transformed_rect)
-            result["crosses_antimeridian"] = (
-                transformed_rect.xMinimum() > transformed_rect.xMaximum()
-            )
+        if bbox is not None:
+            result["bbox"], result["crosses_antimeridian"] = self._transform_bbox(xform, bbox)
 
         return result
 
@@ -343,8 +369,12 @@ class CanvasHandlers:
         """Set map canvas scale and/or rotation."""
         canvas = self._canvas()
         if scale is not None:
+            scale = self._finite_float(scale, "scale")
+            if scale <= 0:
+                raise CommandError("scale must be positive")
             canvas.zoomScale(scale)
         if rotation is not None:
+            rotation = self._finite_float(rotation, "rotation")
             canvas.setRotation(rotation)
         canvas.refresh()
         return {

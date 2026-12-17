@@ -72,8 +72,8 @@ class StyleHandlers:
         "graduated": "_style_graduated",
     }
 
-    @staticmethod
-    def _apply_symbol_overrides(symbol, color=None, size=None):
+    @classmethod
+    def _apply_symbol_overrides(cls, symbol, color=None, size=None):
         """Apply optional color and marker size / line width to a QgsSymbol."""
         if color is not None:
             qcolor = QColor(color)
@@ -81,7 +81,7 @@ class StyleHandlers:
                 raise CommandError(f"Invalid color: {color!r}")
             symbol.setColor(qcolor)
         if size is not None:
-            size = float(size)
+            size = cls._finite_float(size, "size")
             if size <= 0:
                 raise CommandError("size must be positive")
             if hasattr(symbol, "setSize"):
@@ -106,12 +106,21 @@ class StyleHandlers:
                 renderer.updateCategorySymbol(idx, sym)
 
     @staticmethod
-    def _style_single(layer, field, classes, color_ramp):
-        return QgsSingleSymbolRenderer(QgsSymbol.defaultSymbol(layer.geometryType()))
+    def _default_symbol(layer):
+        """Return the default symbol for *layer*, or raise if the layer has no geometry."""
+        symbol = QgsSymbol.defaultSymbol(layer.geometryType())
+        if symbol is None:
+            raise CommandError(f"Layer '{layer.name()}' has no geometry and cannot be styled")
+        return symbol
+
+    @classmethod
+    def _style_single(cls, layer, field, classes, color_ramp):
+        return QgsSingleSymbolRenderer(cls._default_symbol(layer))
 
     @classmethod
     def _style_categorized(cls, layer, field, classes, color_ramp):
         idx = cls._field_index(layer, field, "categorized")
+        cls._default_symbol(layer)
         unique_values = sorted(
             layer.uniqueValues(idx), key=lambda x: str(x) if x is not None else ""
         )
@@ -120,7 +129,7 @@ class StyleHandlers:
         categories = []
         n = max(len(unique_values) - 1, 1)
         for i, value in enumerate(unique_values):
-            symbol = QgsSymbol.defaultSymbol(layer.geometryType())
+            symbol = cls._default_symbol(layer)
             symbol.setColor(ramp.color(i / n))
             label = str(value) if value is not None else "NULL"
             categories.append(QgsRendererCategory(value, symbol, label))
@@ -130,7 +139,7 @@ class StyleHandlers:
     def _style_graduated(cls, layer, field, classes, color_ramp):
         cls._field_index(layer, field, "graduated")
         renderer = QgsGraduatedSymbolRenderer(field)
-        renderer.setSourceSymbol(QgsSymbol.defaultSymbol(layer.geometryType()).clone())
+        renderer.setSourceSymbol(cls._default_symbol(layer).clone())
         renderer.setSourceColorRamp(cls._color_ramp(color_ramp))
         renderer.setClassificationMethod(QgsClassificationEqualInterval())
         renderer.updateClasses(layer, classes)
@@ -149,7 +158,7 @@ class StyleHandlers:
         size=None,
         **kwargs,
     ):
-        opacity = float(opacity)
+        opacity = self._finite_float(opacity, "opacity")
         if not 0.0 <= opacity <= 1.0:
             raise CommandError("opacity must be between 0.0 and 1.0")
         layer = self._get_vector_layer(layer_id)

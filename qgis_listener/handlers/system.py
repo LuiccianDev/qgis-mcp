@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import math
 import os
 import re
 import sys
@@ -227,8 +228,17 @@ class SystemHandlers:
 
     @command
     def execute_code(self, code, timeout=None, **kwargs):
+        if not isinstance(code, str):
+            raise CommandError("code must be a string")
+        if timeout is None:
+            budget = self._CODE_TIMEOUT
+        else:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                raise CommandError("timeout must be a positive finite number")
+            budget = float(timeout)
+            if not math.isfinite(budget) or budget <= 0:
+                raise CommandError("timeout must be a positive finite number")
         QgsMessageLog.logMessage(f"Executing code ({len(code)} chars)", self.LOG_TAG, MSG_INFO)
-        budget = self._CODE_TIMEOUT if timeout is None else float(timeout)
         started = time.monotonic()
         stdout_capture = io.StringIO()
         stderr_capture = io.StringIO()
@@ -274,6 +284,9 @@ class SystemHandlers:
             )
         except Exception as e:
             return output(executed=False, error=str(e), traceback=traceback.format_exc())
+        except BaseException as e:
+            err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            return output(executed=False, error=err_msg, traceback=traceback.format_exc())
         finally:
             sys.stdout = original_stdout
             sys.stderr = original_stderr

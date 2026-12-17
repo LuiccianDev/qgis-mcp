@@ -1,5 +1,7 @@
 """Handlers for the project: load/save, CRS, variables, bookmarks, map themes."""
 
+import os
+
 from qgis.core import (
     QgsExpressionContextUtils,
     QgsMessageLog,
@@ -16,6 +18,23 @@ def _project_error(project):
     """QGIS's reason for the last failed read/write, as a message suffix."""
     error = project.error()
     return f": {error}" if error else ""
+
+
+def _validate_new_project_path(path):
+    """Ensure *path* is a valid non-empty string with an existing writable parent directory."""
+    if (
+        not isinstance(path, str)
+        or not path.strip()
+        or any(c in path for c in ("\r", "\n", "\x00"))
+    ):
+        raise CommandError("Project path must be a non-empty string")
+    if os.path.isdir(path):
+        raise CommandError(f"Project path is a directory: {path}")
+    parent = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(parent):
+        raise CommandError(f"Parent directory does not exist: {parent}")
+    if not os.access(parent, os.W_OK):
+        raise CommandError(f"Parent directory is not writable: {parent}")
 
 
 class ProjectHandlers:
@@ -66,7 +85,7 @@ class ProjectHandlers:
         project = QgsProject.instance()
         ok, unavailable = self._read_project(path)
         if ok:
-            self.iface.mapCanvas().refresh()
+            self._canvas().refresh()
             QgsMessageLog.logMessage(f"Project loaded: {path}", self.LOG_TAG, MSG_INFO)
             response = {"loaded": path, "layer_count": len(project.mapLayers())}
             if unavailable:
@@ -77,15 +96,20 @@ class ProjectHandlers:
 
     @command
     def create_new_project(self, path, **kwargs):
+        _validate_new_project_path(path)
+        iface = getattr(self, "iface", None)
+        if iface is None:
+            raise CommandError("QGIS interface is not available")
+        canvas = self._canvas()
         # File > New, not project.clear(): clear() skips the defaults File > New
         # applies, leaving no CRS and ellipsoid NONE so every later measurement
         # was planimetric. It also only ran for a saved project, so an unsaved
         # one's layers carried over into the "empty" project.
-        if not self.iface.newProject(False):
+        if not iface.newProject(False):
             raise CommandError("QGIS did not create a new project")
         project = QgsProject.instance()
         project.setFileName(path)
-        self.iface.mapCanvas().refresh()
+        canvas.refresh()
         if project.write():
             QgsMessageLog.logMessage(f"Project created: {path}", self.LOG_TAG, MSG_INFO)
             return {

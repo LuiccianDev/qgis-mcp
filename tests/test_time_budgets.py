@@ -72,6 +72,42 @@ def test_execute_code_errors_still_carry_elapsed(system):
     assert "elapsed" in result
 
 
+@pytest.mark.parametrize("bad_code", [None, 123, ["print(1)"], {}])
+def test_execute_code_rejects_non_string_code(plugin_handlers, system, bad_code):
+    with pytest.raises(plugin_handlers.base.CommandError, match="code must be a string"):
+        system.execute_code(bad_code)
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [True, False, 0, -1, -0.5, float("nan"), float("inf"), float("-inf"), "5", []],
+)
+def test_execute_code_rejects_invalid_timeout(plugin_handlers, system, bad_timeout):
+    with pytest.raises(plugin_handlers.base.CommandError, match="timeout"):
+        system.execute_code("x = 1", timeout=bad_timeout)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("print('out'); import sys; sys.exit(2)", "SystemExit: 2"),
+        ("print('out'); raise KeyboardInterrupt()", "KeyboardInterrupt"),
+    ],
+)
+def test_execute_code_catches_base_exception_and_restores_hooks(system, code, expected):
+    before_stdout, before_stderr, before_trace = sys.stdout, sys.stderr, sys.gettrace()
+
+    result = system.execute_code(code)
+
+    assert result["executed"] is False
+    assert result["error"] == expected
+    assert result["stdout"] == "out\n"
+    assert "elapsed" in result
+    assert sys.stdout is before_stdout
+    assert sys.stderr is before_stderr
+    assert sys.gettrace() is before_trace
+
+
 @pytest.fixture
 def processing(plugin_handlers, monkeypatch):
     class Server(plugin_handlers.processing.ProcessingHandlers):

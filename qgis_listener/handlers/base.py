@@ -213,6 +213,19 @@ class HandlerBase:
         return canvas
 
     @staticmethod
+    def _finite_float(value, label="value"):
+        """Parse *value* as a finite float, rejecting booleans and non-finite numbers."""
+        if isinstance(value, bool):
+            raise CommandError(f"Invalid {label}: expected a number, got bool")
+        try:
+            num = float(value)
+        except (TypeError, ValueError) as exc:
+            raise CommandError(f"Invalid {label}: {value!r}") from exc
+        if not math.isfinite(num):
+            raise CommandError(f"Invalid {label}: must be finite, got {value!r}")
+        return num
+
+    @staticmethod
     def _parse_xy(pt, label="point"):
         """Extract finite ``(x, y)`` floats from ``[x, y]`` or ``{'x': x, 'y': y}``."""
         try:
@@ -302,7 +315,11 @@ class HandlerBase:
     def _refresh_layer_symbology(self, layer):
         """Repaint *layer* and refresh its legend node in the layer tree view."""
         layer.triggerRepaint()
-        self.iface.layerTreeView().refreshLayerSymbology(layer.id())
+        iface = getattr(self, "iface", None)
+        if iface is not None:
+            tree_view = iface.layerTreeView()
+            if tree_view is not None:
+                tree_view.refreshLayerSymbology(layer.id())
 
     @staticmethod
     def _check_filter_expression(layer, expression):

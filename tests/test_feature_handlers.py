@@ -373,7 +373,7 @@ def project_server(plugin_handlers, monkeypatch):
     qgs_project = MagicMock(**{"instance.return_value": project})
     monkeypatch.setattr(plugin_handlers.project, "QgsProject", qgs_project)
 
-    class Server(plugin_handlers.project.ProjectHandlers):
+    class Server(plugin_handlers.project.ProjectHandlers, plugin_handlers.base.HandlerBase):
         LOG_TAG = "test"
         iface = MagicMock()
 
@@ -905,4 +905,213 @@ def test_add_features_calls_trigger_repaint(server, layer, plugin_handlers, monk
 
     result = server.add_features("lid", [{"attributes": {"a": 1}}])
     assert result["added"] == 1
+    layer.triggerRepaint.assert_called_once()
+
+
+# --- handler hardening: project, features, layers, style ---------------------
+
+
+@pytest.mark.parametrize("bad_path", ["", "   ", None, 123, "bad\x00path.qgz"])
+def test_create_new_project_rejects_invalid_path_before_clearing(
+    plugin_handlers, project_server, bad_path
+):
+    server, project = project_server
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="non-empty string"):
+        server.create_new_project(bad_path)
+
+    server.iface.newProject.assert_not_called()
+    project.write.assert_not_called()
+
+
+def test_create_new_project_rejects_missing_parent_dir_before_clearing(
+    plugin_handlers, project_server, tmp_path
+):
+    server, project = project_server
+    missing = str(tmp_path / "does-not-exist" / "p.qgz")
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Parent directory does not exist"):
+        server.create_new_project(missing)
+
+    server.iface.newProject.assert_not_called()
+    project.write.assert_not_called()
+
+
+def test_create_new_project_rejects_unwritable_parent_dir_before_clearing(
+    plugin_handlers, project_server, tmp_path
+):
+    server, project = project_server
+    readonly_dir = tmp_path / "readonly"
+    readonly_dir.mkdir()
+    readonly_dir.chmod(0o555)
+    try:
+        with pytest.raises(
+            plugin_handlers.base.CommandError, match="Parent directory is not writable"
+        ):
+            server.create_new_project(str(readonly_dir / "p.qgz"))
+    finally:
+        readonly_dir.chmod(0o755)
+
+    server.iface.newProject.assert_not_called()
+    project.write.assert_not_called()
+
+
+def test_create_new_project_rejects_missing_iface(plugin_handlers, project_server, tmp_path):
+    server, project = project_server
+    server.iface = None
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="interface is not available"):
+        server.create_new_project(str(tmp_path / "p.qgz"))
+
+    project.write.assert_not_called()
+
+
+def test_load_project_uses_canvas_guard_when_iface_is_none(plugin_handlers, project_server):
+    server, _ = project_server
+    server.iface = None
+    server._read_project = lambda path: (True, [])
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Map canvas is not available"):
+        server.load_project("/tmp/p.qgz")
+
+
+def test_field_calculator_creates_new_field_inside_edit_session(calculator):
+    server, layer = calculator
+    layer.fields.return_value.indexOf.side_effect = [-1, 3]
+    layer.addAttribute.return_value = True
+
+    result = server.field_calculator("lid", "calc_val", "1", field_type="double")
+
+    assert result["created"] is True
+    assert result["updated"] == 3
+    layer.startEditing.assert_called_once()
+    layer.addAttribute.assert_called_once()
+    layer.dataProvider.return_value.addAttributes.assert_not_called()
+
+
+def test_field_calculator_leaves_no_orphaned_field_when_start_editing_fails(
+    calculator, plugin_handlers
+):
+    server, layer = calculator
+    layer.fields.return_value.indexOf.return_value = -1
+    layer.startEditing.return_value = False
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Could not start editing"):
+        server.field_calculator("lid", "new_col", "1")
+
+    layer.addAttribute.assert_not_called()
+    layer.dataProvider.return_value.addAttributes.assert_not_called()
+
+
+def test_field_calculator_rolls_back_newly_added_field_on_commit_failure(
+    calculator, plugin_handlers
+):
+    server, layer = calculator
+    layer.fields.return_value.indexOf.side_effect = [-1, 3]
+    layer.addAttribute.return_value = True
+    layer.commitChanges.return_value = False
+    layer.commitErrors.return_value = ["disk full"]
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Commit failed"):
+        server.field_calculator("lid", "new_col", "1")
+
+    layer.addAttribute.assert_called_once()
+    layer.dataProvider.return_value.addAttributes.assert_not_called()
+    layer.rollBack.assert_called_once()
+
+
+@pytest.mark.parametrize("bad_type", [None, 123, True])
+def test_field_calculator_rejects_non_string_field_type(calculator, plugin_handlers, bad_type):
+    server, layer = calculator
+    layer.fields.return_value.indexOf.return_value = -1
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Unknown field_type"):
+        server.field_calculator("lid", "new_col", "1", field_type=bad_type)
+
+    layer.startEditing.assert_not_called()
+
+
+def test_update_feature_geometry_rejects_non_string_wkt(adder, plugin_handlers):
+    server, layer, _ = adder
+    layer.getFeature.return_value.isValid.return_value = True
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="invalid geometry_wkt"):
+        server.update_feature_geometry("lid", [{"fid": 1, "geometry_wkt": 123}])
+
+
+def test_update_feature_geometry_rejects_mismatched_geometry_type(adder, plugin_handlers):
+    server, layer, _ = adder
+    layer.getFeature.return_value.isValid.return_value = True
+    layer.geometryType.return_value = "point"
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="polygon geometry on a point"):
+        server.update_feature_geometry(
+            "lid", [{"fid": 1, "geometry_wkt": "POLYGON((0 0,1 0,1 1,0 0))"}]
+        )
+
+    layer.dataProvider.return_value.changeGeometryValues.assert_not_called()
+
+
+def test_update_feature_geometry_returns_geometry_warnings(adder):
+    server, layer, geom = adder
+    layer.getFeature.return_value.isValid.return_value = True
+    layer.dataProvider.return_value.changeGeometryValues.return_value = True
+    geom.isGeosValid.return_value = False
+    layer.wkbType.return_value = "z"
+    geom.wkbType.return_value = "2d"
+
+    result = server.update_feature_geometry(
+        "lid", [{"fid": 1, "geometry_wkt": "POLYGON((0 0,10 10,10 0,0 10,0 0))"}]
+    )
+
+    assert result["updated"] == 1
+    assert len(result["warnings"]) == 2
+    assert "invalid geometry" in result["warnings"][0]
+    assert "2D geometry" in result["warnings"][1]
+
+
+@pytest.mark.parametrize("bad_ids", [[], None, "layer1", 42, [""], [123]])
+def test_set_layer_order_rejects_invalid_or_empty_layer_ids(
+    layers_server, plugin_handlers, bad_ids
+):
+    server, _ = layers_server
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="layer_ids"):
+        server.set_layer_order(bad_ids)
+
+
+@pytest.mark.parametrize("style_type", ["single", "categorized", "graduated"])
+def test_set_layer_style_rejects_geometryless_layer(plugin_handlers, monkeypatch, style_type):
+    base, style = plugin_handlers.base, plugin_handlers.style
+    layer = MagicMock()
+    layer.name.return_value = "attr_table"
+    layer.type.return_value = base.LAYER_VECTOR
+    layer.fields.return_value.indexOf.return_value = 0
+    layer.uniqueValues.return_value = ["a", "b"]
+    monkeypatch.setattr(
+        base,
+        "QgsProject",
+        MagicMock(**{"instance.return_value.mapLayer.return_value": layer}),
+    )
+    monkeypatch.setattr(
+        style,
+        "QgsSymbol",
+        MagicMock(**{"defaultSymbol.return_value": None}),
+    )
+
+    class Server(style.StyleHandlers, base.HandlerBase):
+        iface = MagicMock()
+
+    with pytest.raises(base.CommandError, match="has no geometry"):
+        Server().set_layer_style("lid", style_type, field="col")
+
+    layer.setRenderer.assert_not_called()
+
+
+def test_refresh_layer_symbology_survives_none_iface(plugin_handlers):
+    class Server(plugin_handlers.base.HandlerBase):
+        iface = None
+
+    layer = MagicMock()
+    Server()._refresh_layer_symbology(layer)
     layer.triggerRepaint.assert_called_once()

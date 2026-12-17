@@ -255,14 +255,17 @@ class FeatureHandlers:
                     )
                 f.setAttribute(idx, value)
             wkt = feat_data.get("geometry_wkt")
-            if wkt:
-                geom = QgsGeometry.fromWkt(wkt)
-                if geom.isNull():
+            if wkt is not None:
+                if not isinstance(wkt, str):
                     raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
-                warnings.extend(self._geometry_warnings(i, geom, layer))
-                if to_layer is not None:
-                    geom.transform(to_layer)
-                f.setGeometry(geom)
+                if wkt:
+                    geom = QgsGeometry.fromWkt(wkt)
+                    if geom.isNull():
+                        raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
+                    warnings.extend(self._geometry_warnings(i, geom, layer))
+                    if to_layer is not None:
+                        geom.transform(to_layer)
+                    f.setGeometry(geom)
             qgs_features.append(f)
 
         # An open edit session owns the layer: writing straight to the provider
@@ -490,6 +493,7 @@ class FeatureHandlers:
         if not isinstance(updates, list):
             raise CommandError("updates must be a list")
         layer = self._get_vector_layer(layer_id)
+        warnings = []
         geom_map = {}
         for i, upd in enumerate(updates):
             self._check_item_keys(
@@ -501,9 +505,13 @@ class FeatureHandlers:
             fid = upd["fid"]
             if not layer.getFeature(fid).isValid():
                 raise CommandError(f"Update {i}: no feature with fid {fid} in layer")
-            geom = QgsGeometry.fromWkt(upd["geometry_wkt"])
+            wkt = upd["geometry_wkt"]
+            if not isinstance(wkt, str) or not wkt.strip():
+                raise CommandError(f"Update {i}: invalid geometry_wkt: {wkt!r}")
+            geom = QgsGeometry.fromWkt(wkt)
             if geom.isNull():
-                raise CommandError(f"Update {i}: invalid geometry_wkt: {upd['geometry_wkt']!r}")
+                raise CommandError(f"Update {i}: invalid geometry_wkt: {wkt!r}")
+            warnings.extend(self._geometry_warnings(i, geom, layer))
             geom_map[fid] = geom
 
         if geom_map:
@@ -522,7 +530,10 @@ class FeatureHandlers:
                 )
             layer.updateExtents()
             layer.triggerRepaint()
-        return {"updated": len(geom_map), "buffered": layer.isEditable()}
+        response = {"updated": len(geom_map), "buffered": layer.isEditable()}
+        if warnings:
+            response["warnings"] = warnings
+        return response
 
     @command
     def select_features(self, layer_id, expression=None, fids=None, **kwargs):
@@ -614,21 +625,20 @@ class FeatureHandlers:
             measurement["planimetric_units"] = QgsUnitTypes.encodeUnit(layer.crs().mapUnits())
         return measurement
 
-    def _ensure_calc_field(self, layer, field_name, field_type, length, precision):
-        """Return ``(field_index, created)``, adding the field to *layer* if absent."""
+    def _prepare_calc_field(self, layer, field_name, field_type, length, precision):
+        """Validate target field inputs before editing; return ``(idx, new_field)``."""
+        if not isinstance(field_name, str) or not field_name.strip():
+            raise CommandError("field_name must be a non-empty string")
         idx = layer.fields().indexOf(field_name)
         if idx >= 0:
-            return idx, False
+            return idx, None
+        if not isinstance(field_type, str):
+            raise CommandError(
+                f"Unknown field_type: {field_type!r}. Use one of {sorted(_FIELD_TYPE_MAP)}"
+            )
         canonical_type = self._pick(_FIELD_TYPE_MAP, field_type.lower(), "field_type")
-        self._provider_mutate(
-            layer,
-            lambda dp: dp.addAttributes(
-                [make_field(field_name, canonical_type, field_type, length, precision)]
-            ),
-            f"Failed to add field: {field_name}",
-            update_fields=True,
-        )
-        return layer.fields().indexOf(field_name), True
+        new_field = make_field(field_name, canonical_type, field_type, length or 0, precision or 0)
+        return -1, new_field
 
     @command
     def field_calculator(
@@ -643,24 +653,33 @@ class FeatureHandlers:
     ):
         """Add (if missing) and populate a field from a QGIS expression, in-place."""
         layer = self._get_vector_layer(layer_id)
-        # Everything that can refuse the call runs before the schema changes:
-        # a bad expression or an open session used to fail after the new
-        # field had been added, leaving it behind empty.
+        # Everything that can refuse the call runs before starting an edit
+        # session or changing the schema.
         if layer.isEditable():
             raise CommandError(
                 f"'{layer.name()}' has an open edit session; commit_edits or rollback_edits first"
             )
         self._check_filter_expression(layer, expression)
-        idx, created = self._ensure_calc_field(layer, field_name, field_type, length, precision)
-
-        expr = QgsExpression(expression)
-        ctx = QgsExpressionContext()
-        ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
-        expr.prepare(ctx)
+        idx, new_field = self._prepare_calc_field(layer, field_name, field_type, length, precision)
+        created = new_field is not None
 
         if not layer.startEditing():
             raise CommandError("Could not start editing layer")
         try:
+            if new_field is not None:
+                # Create the missing field inside the edit session so rollBack()
+                # removes it automatically if evaluation or commitChanges() fails.
+                if not layer.addAttribute(new_field):
+                    raise CommandError(f"Failed to add field: {field_name}")
+                idx = layer.fields().indexOf(field_name)
+                if idx < 0:
+                    raise CommandError(f"Failed to add field: {field_name}")
+
+            expr = QgsExpression(expression)
+            ctx = QgsExpressionContext()
+            ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
+            expr.prepare(ctx)
+
             updated = 0
             failed = 0
             first_error = None
