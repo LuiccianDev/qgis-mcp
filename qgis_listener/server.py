@@ -15,6 +15,7 @@ import inspect
 import itertools
 import json
 import math
+import re
 import secrets
 import shutil
 import socket
@@ -999,6 +1000,38 @@ class QgisMCPServer(
             )
             return {"status": "error", "message": str(e), "internal": True}
 
+    _SENSITIVE_SETTING_KEY_RE = re.compile(
+        r"password|passwd|pwd|secret|token|apikey|api_key|auth|credential",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _sanitize_journal_value(cls, value):
+        """Recursively redact URI credentials inside journaled parameter values."""
+        if isinstance(value, str):
+            return cls._redact_uri(value)
+        if isinstance(value, dict):
+            return {k: cls._sanitize_journal_value(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [cls._sanitize_journal_value(v) for v in value]
+        if isinstance(value, tuple):
+            return tuple(cls._sanitize_journal_value(v) for v in value)
+        return value
+
+    @classmethod
+    def _sanitize_journal_params(cls, cmd_type, params):
+        """Scrub credentials from *params* before storing them in the journal."""
+        sanitized = cls._sanitize_journal_value(params)
+        if cmd_type == "set_setting" and isinstance(sanitized, dict):
+            key = sanitized.get("key")
+            if (
+                isinstance(key, str)
+                and "value" in sanitized
+                and cls._SENSITIVE_SETTING_KEY_RE.search(key)
+            ):
+                sanitized["value"] = "***"
+        return sanitized
+
     def _record(self, cmd_type, params, creates=()):
         """Journal a command that succeeded, for export_session to replay.
 
@@ -1012,7 +1045,7 @@ class QgisMCPServer(
             {
                 "seq": next(self._journal_seq),
                 "command": cmd_type,
-                "params": params,
+                "params": self._sanitize_journal_params(cmd_type, params),
                 "creates": list(creates),
             }
         )
