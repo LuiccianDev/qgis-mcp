@@ -244,6 +244,10 @@ class LayerPaginationParams(BaseModel):
 
     limit: int = Field(default=50, ge=1, le=500, description="Max layers to return (1-500)")
     offset: int = Field(default=0, ge=0, description="Number of layers to skip")
+    include_counts: bool = Field(
+        default=True,
+        description="Include feature_count for vector layers (set False to skip slow provider counts)",
+    )
 
 
 LOCAL_VECTOR_PROVIDERS: frozenset[str] = frozenset(
@@ -605,6 +609,7 @@ class RasterStyleParams(BaseModel):
     azimuth: float = Field(default=315.0, ge=0.0, le=360.0, allow_inf_nan=False)
     altitude: float = Field(default=45.0, ge=0.0, le=90.0, allow_inf_nan=False)
     z_factor: float = Field(default=1.0, gt=0.0, le=1000.0, allow_inf_nan=False)
+    exact_stats: bool = Field(default=False, description="Use full-resolution raster statistics")
 
     @field_validator("style_type")
     @classmethod

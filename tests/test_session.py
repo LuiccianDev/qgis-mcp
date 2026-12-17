@@ -5,7 +5,11 @@ journaled, what a restore rewinds, what a finished job reports - not QGIS itself
 """
 
 import ast
+import copy
+import json
 import sys
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -46,17 +50,113 @@ def test_failed_commands_and_scripts_that_raised_are_not_journaled(server, plugi
     assert server._journal[0]["params"] == {"code": "x = 1"}
 
 
-def test_journal_keeps_the_parameters_as_sent_not_as_the_handler_left_them(server):
-    def rewrite(key, value, **kwargs):
-        value["path"] = object()  # what runAndLoadResults does to its outputs
-        return {}
+def test_journal_keeps_the_parameters_as_sent_not_as_the_handler_left_them(server, monkeypatch):
+    def fake_run_and_load(algorithm, parameters, feedback=None, context=None):
+        # processing.runAndLoadResults rewrites output paths in place into
+        # QgsProcessingOutputLayerDefinition objects.
+        parameters["OUTPUT"] = object()
+        return {"OUTPUT": "/o.gpkg"}
 
-    server.set_project_variable = rewrite
-    server._dispatch(
-        {"type": "set_project_variable", "params": {"key": "k", "value": {"path": "/o"}}}
+    fake_processing = MagicMock(runAndLoadResults=fake_run_and_load)
+    monkeypatch.setitem(sys.modules, "processing", fake_processing)
+    monkeypatch.setattr(server, "_output_files_before", lambda alg, params: {})
+    monkeypatch.setattr(server, "_output_failure", lambda alg, declared, stale, fb: None)
+
+    params = {
+        "algorithm": "native:buffer",
+        "parameters": {"INPUT": "roads", "OUTPUT": "/o.gpkg"},
+        "load_results": True,
+    }
+    response = server._dispatch({"type": "execute_processing", "params": params})
+
+    assert response["status"] == "success", response
+    assert params["parameters"] == {"INPUT": "roads", "OUTPUT": "/o.gpkg"}
+    assert server._journal[0]["params"]["parameters"] == {"INPUT": "roads", "OUTPUT": "/o.gpkg"}
+
+
+def test_dispatch_does_not_deepcopy_recorded_params(server, monkeypatch):
+    monkeypatch.setattr(
+        server, "add_features", lambda layer_id, features, **kwargs: {"added": len(features)}
     )
+    payload = {
+        "layer_id": "roads_1",
+        "features": [{"geometry": {"type": "Point", "coordinates": [0.0, 0.0]}, "attributes": {}}],
+    }
 
-    assert server._journal[0]["params"]["value"] == {"path": "/o"}
+    with patch.object(
+        copy, "deepcopy", side_effect=AssertionError("copy.deepcopy must not be called")
+    ):
+        response = server._dispatch({"type": "add_features", "params": payload})
+
+    assert response["status"] == "success"
+    assert server._journal[0]["command"] == "add_features"
+    assert server._journal[0]["params"] == payload
+
+
+def test_journal_evicts_oldest_entries_when_byte_cap_exceeded(server, monkeypatch):
+    monkeypatch.setattr(server, "MAX_JOURNAL_BYTES", 1500)
+    server._record("set_project_variable", {"key": "k1", "value": "a" * 500})
+    server._record("set_project_variable", {"key": "k2", "value": "b" * 500})
+    server._record("set_project_variable", {"key": "k3", "value": "c" * 500})
+
+    keys = [entry["params"]["key"] for entry in server._journal]
+    assert keys == ["k3"]
+    assert server._journal_bytes == sum(entry["bytes"] for entry in server._journal)
+    assert server._journal_bytes <= server.MAX_JOURNAL_BYTES
+    assert server._journal_truncated is True
+
+    exported = server.export_session()
+    assert exported["truncated"] is True
+    assert str(server.MAX_JOURNAL) in exported["note"]
+    assert "1500 bytes" in exported["note"]
+
+
+def test_journal_drops_oversized_single_entry_and_clears_older_entries(server, monkeypatch):
+    monkeypatch.setattr(server, "MAX_JOURNAL_BYTES", 1000)
+    server._record("set_project_variable", {"key": "small", "value": "ok"})
+    assert len(server._journal) == 1
+    assert server._journal_bytes > 0
+
+    server._record("set_project_variable", {"key": "huge", "value": "x" * 2000})
+
+    assert list(server._journal) == []
+    assert server._journal_bytes == 0
+    assert server._journal_truncated is True
+
+
+def test_journal_count_eviction_updates_bytes_and_sets_truncated(server, monkeypatch):
+    monkeypatch.setattr(server, "MAX_JOURNAL", 2)
+    server._record("set_project_variable", {"key": "k1", "value": "v1"})
+    server._record("set_project_variable", {"key": "k2", "value": "v2"})
+    server._record("set_project_variable", {"key": "k3", "value": "v3"})
+
+    assert [entry["params"]["key"] for entry in server._journal] == ["k2", "k3"]
+    assert server._journal_bytes == sum(entry["bytes"] for entry in server._journal)
+    assert server._journal_truncated is True
+
+    exported = server.export_session()
+    assert exported["truncated"] is True
+    assert "32 MiB" in exported["note"]
+
+
+def test_checkpoint_restore_and_export_clear_update_journal_bytes(server):
+    server.iface = MagicMock()
+    server._record("set_project_variable", {"key": "a", "value": "first"})
+    bytes_at_cp = server._journal_bytes
+    checkpoint = server.create_checkpoint(name="cp_bytes")
+
+    server._record("set_project_variable", {"key": "b", "value": "second" * 50})
+    server._record("set_project_variable", {"key": "c", "value": "third" * 50})
+    assert server._journal_bytes > bytes_at_cp
+
+    server.restore_checkpoint(checkpoint["id"])
+    assert [e["params"]["key"] for e in server._journal] == ["a"]
+    assert server._journal_bytes == bytes_at_cp
+
+    server.export_session(clear=True)
+    assert list(server._journal) == []
+    assert server._journal_bytes == 0
+    server.stop()
 
 
 def test_batch_journals_each_command_not_the_batch(server):
@@ -800,6 +900,205 @@ def test_add_web_layer_allows_public_hostname_and_local_opt_in_still_blocks_meta
     ):
         with pytest.raises(plugin_handlers.layers.CommandError):
             server.add_web_layer(url=blocked, service="wms")
+
+
+def test_add_web_layer_dns_timeout_fails_closed_on_daemon_thread(
+    server, plugin_handlers, monkeypatch
+):
+    release = threading.Event()
+    worker_info = {}
+
+    def hanging_getaddrinfo(host, port, **kw):
+        t = threading.current_thread()
+        worker_info["daemon"] = t.daemon
+        worker_info["is_main"] = t is threading.main_thread()
+        release.wait(timeout=5.0)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 0.12)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_PUMP_INTERVAL", 0.02)
+    monkeypatch.setattr(
+        plugin_handlers.base.HandlerBase, "_dns_slots", threading.BoundedSemaphore(2)
+    )
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", hanging_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(plugin_handlers.layers.CommandError, match="timed out") as exc_info:
+            server.add_web_layer(
+                url="https://slow.example.test/tiles?api_key=supersecret", service="xyz"
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        assert "supersecret" not in str(exc_info.value)
+        assert worker_info == {"daemon": True, "is_main": False}
+    finally:
+        release.set()
+
+
+def test_add_web_layer_pumps_qt_events_without_nested_dispatch(
+    server, plugin_handlers, monkeypatch
+):
+    main_thread = threading.current_thread()
+    pump_threads = []
+    nested_executed = []
+
+    def slow_getaddrinfo(host, port, **kw):
+        time.sleep(0.15)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    def fake_process_events():
+        pump_threads.append(threading.current_thread())
+        assert server._in_dispatch is True
+        # Simulate Qt timer firing process_server while a DNS lookup is in flight.
+        server.process_server()
+
+    fake_layer = MagicMock()
+    fake_layer.isValid.return_value = True
+    fake_layer.id.return_value = "web_pump"
+    fake_layer.name.return_value = "Public Tiles"
+    fake_layer.type.return_value = plugin_handlers.layers.LAYER_RASTER
+    fake_layer.crs.return_value.authid.return_value = "EPSG:3857"
+
+    _, provider, default_name, prefix = server._WEB_SERVICES["xyz"]
+    monkeypatch.setitem(
+        server._WEB_SERVICES, "xyz", (lambda *a, **kw: fake_layer, provider, default_name, prefix)
+    )
+    monkeypatch.setattr(
+        plugin_handlers.layers,
+        "QgsProject",
+        MagicMock(**{"instance.return_value": MagicMock()}),
+    )
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 1.0)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_PUMP_INTERVAL", 0.02)
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", slow_getaddrinfo)
+    monkeypatch.setattr(
+        plugin_handlers.base,
+        "QCoreApplication",
+        MagicMock(processEvents=fake_process_events),
+    )
+    monkeypatch.setattr(server, "_accept_clients", lambda: nested_executed.append("accept"))
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    fake_sock = MagicMock()
+    server.running = True
+    server.clients = [fake_sock]
+    responses = []
+    monkeypatch.setattr(server, "_send_response", lambda sock, resp: responses.append(resp))
+
+    msg = json.dumps(
+        {
+            "type": "add_web_layer",
+            "params": {"url": "https://tiles.example.test/{z}/{x}/{y}.png", "service": "xyz"},
+        }
+    ).encode("utf-8")
+    assert server._handle_request(fake_sock, msg) is True
+    assert responses and responses[0]["status"] == "success"
+    assert len(pump_threads) >= 2
+    assert all(t is main_thread for t in pump_threads)
+    assert nested_executed == []
+    assert server._in_dispatch is False
+
+
+def test_validate_web_source_deduplicates_host_and_port_pairs(server, plugin_handlers, monkeypatch):
+    calls = []
+
+    def tracking_getaddrinfo(host, port, **kw):
+        calls.append((host, port))
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", tracking_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    uri = (
+        "layers=a"
+        "&url=https://gis.example.test/wms"
+        "&url=https://GIS.EXAMPLE.TEST:443/wms2"
+        "&url=https://gis.example.test/wms3"
+        "&url=https://gis.example.test:8443/wms4"
+    )
+    server._validate_web_source("wms", uri)
+
+    assert calls == [("gis.example.test", 443), ("gis.example.test", 8443)]
+
+
+def test_validate_web_source_rejects_excessive_distinct_hosts_immediately(
+    server, plugin_handlers, monkeypatch
+):
+    calls = []
+
+    def tracking_getaddrinfo(host, port, **kw):
+        calls.append((host, port))
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", tracking_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    uri = "&".join(f"url=https://h{i}.example.test/wms" for i in range(1, 6))
+    with pytest.raises(plugin_handlers.layers.CommandError, match="too many distinct hosts"):
+        server._validate_web_source("wms", uri)
+
+    assert calls == []
+
+
+def test_validate_web_source_enforces_shared_total_dns_budget(server, plugin_handlers, monkeypatch):
+    calls = []
+
+    def slow_getaddrinfo(host, port, **kw):
+        calls.append(host)
+        time.sleep(0.12)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 0.5)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TOTAL_BUDGET", 0.2)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_PUMP_INTERVAL", 0.02)
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", slow_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    uri = (
+        "url=https://h1.example.test/wms"
+        "&url=https://h2.example.test/wms"
+        "&url=https://h3.example.test/wms"
+    )
+    started = time.monotonic()
+    with pytest.raises(plugin_handlers.layers.CommandError, match=r"timed out|budget exceeded"):
+        server._validate_web_source("wms", uri)
+    assert time.monotonic() - started < 0.8
+    assert len(calls) < 3
+
+
+def test_validate_http_url_fails_closed_when_dns_worker_slots_exhausted(
+    server, plugin_handlers, monkeypatch
+):
+    release = threading.Event()
+    calls = []
+
+    def hanging_getaddrinfo(host, port, **kw):
+        calls.append(host)
+        release.wait(timeout=5.0)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 0.06)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_PUMP_INTERVAL", 0.02)
+    monkeypatch.setattr(
+        plugin_handlers.base.HandlerBase, "_dns_slots", threading.BoundedSemaphore(1)
+    )
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", hanging_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    try:
+        with pytest.raises(plugin_handlers.layers.CommandError, match="timed out"):
+            server._validate_http_url("https://hung1.example.test/tiles")
+
+        # Worker slot is still held by the lingering lookup; second lookup must fail immediately.
+        started = time.monotonic()
+        with pytest.raises(plugin_handlers.layers.CommandError, match="Too many pending DNS"):
+            server._validate_http_url("https://hung2.example.test/tiles")
+        assert time.monotonic() - started < 0.05
+        assert calls == ["hung1.example.test"]
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize(

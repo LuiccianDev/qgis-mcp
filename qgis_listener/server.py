@@ -10,7 +10,6 @@ unavailable): no thread touches the PyQGIS API, which is not thread-safe.
 """
 
 import contextlib
-import copy
 import inspect
 import itertools
 import json
@@ -129,8 +128,9 @@ class QgisMCPServer(
     # dropped, so a guessing peer has to pay for a new connection each time.
     MAX_AUTH_FAILURES: ClassVar[int] = 5
 
-    # Commands kept for export_session; the oldest are dropped past this.
+    # Commands kept for export_session; the oldest are dropped past either limit.
     MAX_JOURNAL: ClassVar[int] = 1000
+    MAX_JOURNAL_BYTES: ClassVar[int] = 32 * 1024 * 1024  # 32 MiB
 
     def __init__(
         self,
@@ -187,7 +187,8 @@ class QgisMCPServer(
         self._jobs = {}
         self._job_ids = itertools.count(1)
         # Every command that changed something, for export_session (_record).
-        self._journal = deque(maxlen=self.MAX_JOURNAL)
+        self._journal = deque()
+        self._journal_bytes = 0
         self._journal_seq = itertools.count(1)
         self._journal_truncated = False
         # Project snapshots by id (SessionHandlers), written under one temp dir.
@@ -975,11 +976,8 @@ class QgisMCPServer(
             if bad_params is not None:
                 return bad_params
 
-            # Copied before the call: handlers may rewrite what they are given
-            # (runAndLoadResults turns output paths into layer definitions).
             record = cmd_type not in UNRECORDED_COMMANDS
             if record:
-                recorded = copy.deepcopy(params)
                 layers_before = set(QgsProject.instance().mapLayers())
                 mark = self._journal[-1]["seq"] if self._journal else 0
 
@@ -997,7 +995,7 @@ class QgisMCPServer(
                             if entry["seq"] <= mark:
                                 break
                             layers_before.update(lid for lid, _ in entry["creates"])
-                        self._record(cmd_type, recorded, self._layers_added_since(layers_before))
+                        self._record(cmd_type, params, self._layers_added_since(layers_before))
                     return {"status": "success", "result": result}
                 except CommandError as e:
                     # Expected failure the caller can act on - message only, no
@@ -1059,6 +1057,31 @@ class QgisMCPServer(
                 sanitized["value"] = "***"
         return sanitized
 
+    @staticmethod
+    def _estimate_journal_bytes(value):
+        """Approximate retained memory size in bytes for a journal payload."""
+        total = 0
+        stack = [value]
+        while stack:
+            item = stack.pop()
+            item_type = type(item)
+            if item_type is str:
+                total += 49 + len(item)
+            elif item_type is dict:
+                total += 232 + 24 * len(item)
+                stack.extend(item.keys())
+                stack.extend(item.values())
+            elif item_type is list or item_type is tuple:
+                total += 56 + 8 * len(item)
+                stack.extend(item)
+            elif item_type is int or item_type is float:
+                total += 28
+            elif item is None or item_type is bool:
+                total += 16
+            else:
+                total += sys.getsizeof(item)
+        return total
+
     def _record(self, cmd_type, params, creates=()):
         """Journal a command that succeeded, for export_session to replay.
 
@@ -1066,16 +1089,35 @@ class QgisMCPServer(
         generated anew on every run, so the replay maps them onto the ones it
         gets by name.
         """
-        if len(self._journal) == self._journal.maxlen:
+        sanitized = self._sanitize_journal_params(cmd_type, params)
+        creates_list = list(creates)
+        entry_bytes = self._estimate_journal_bytes((cmd_type, sanitized, creates_list))
+        seq = next(self._journal_seq)
+
+        if self.MAX_JOURNAL <= 0 or entry_bytes > self.MAX_JOURNAL_BYTES:
+            self._journal.clear()
+            self._journal_bytes = 0
             self._journal_truncated = True
+            return
+
+        while self._journal and (
+            len(self._journal) >= self.MAX_JOURNAL
+            or self._journal_bytes + entry_bytes > self.MAX_JOURNAL_BYTES
+        ):
+            evicted = self._journal.popleft()
+            self._journal_bytes = max(0, self._journal_bytes - evicted.get("bytes", 0))
+            self._journal_truncated = True
+
         self._journal.append(
             {
-                "seq": next(self._journal_seq),
+                "seq": seq,
                 "command": cmd_type,
-                "params": self._sanitize_journal_params(cmd_type, params),
-                "creates": list(creates),
+                "params": sanitized,
+                "creates": creates_list,
+                "bytes": entry_bytes,
             }
         )
+        self._journal_bytes += entry_bytes
 
     @staticmethod
     def _layers_added_since(before):
