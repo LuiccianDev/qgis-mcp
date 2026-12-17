@@ -41,8 +41,9 @@ jobs:
       - name: Verify tag matches project version and changelog
         id: state
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
           uv run --no-project python scripts/release.py --check --expect-tag "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -70,10 +71,12 @@ jobs:
         run: uv sync --frozen
 
       - name: Lint & security checks
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
         run: |
           uv run --no-sync ruff check qgis_listener/ src/ tests/ install.py scripts/
           uv run --no-sync ruff format --check qgis_listener/ src/ tests/ install.py scripts/
-          uv run --no-sync python scripts/release.py --check --expect-tag "${{ needs.verify-tag.outputs.tag }}"
+          uv run --no-sync python scripts/release.py --check --expect-tag "$TAG"
 
       - name: Run unit test suite
         run: |
@@ -144,7 +147,9 @@ jobs:
           path: dist/
 
       - name: Extract release notes from CHANGELOG
-        run: uv run --no-project python scripts/release.py --extract-notes "${{ needs.verify-tag.outputs.tag }}" --output release_body.md
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: uv run --no-project python scripts/release.py --extract-notes "$TAG" --output release_body.md
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
@@ -158,8 +163,8 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
         run: |
-          TAG="${{ needs.verify-tag.outputs.tag }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists. Updating assets..."
             gh release upload "$TAG" dist/* --clobber

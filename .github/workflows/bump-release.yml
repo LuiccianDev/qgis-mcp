@@ -60,9 +60,11 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           TARGET=$(uv run --no-sync python -c '
-          import os, tomllib
+          import os, re, sys, tomllib
           explicit = os.environ["INPUT_VERSION"].strip().lstrip("v")
           if explicit:
+              if not re.fullmatch(r"\d+\.\d+\.\d+", explicit):
+                  sys.exit(f"Invalid semantic version {explicit!r}; expected X.Y.Z")
               print(explicit)
           else:
               with open("pyproject.toml", "rb") as f:
@@ -81,11 +83,13 @@ jobs:
 
       - name: Bump version files & verify
         shell: bash
+        env:
+          TARGET: ${{ steps.version.outputs.target }}
         run: |
-          uv run --no-sync python scripts/release.py --set-version "${{ steps.version.outputs.target }}"
+          uv run --no-sync python scripts/release.py --set-version "$TARGET"
           uv lock
           uv run --no-sync python scripts/release.py --check
-          uv run --no-sync python scripts/release.py --extract-notes "v${{ steps.version.outputs.target }}" --output pr_body.md
+          uv run --no-sync python scripts/release.py --extract-notes "v$TARGET" --output pr_body.md
           uv run --no-sync ruff check qgis_listener/ src/ tests/ install.py scripts/
           uv run --no-sync ruff format --check qgis_listener/ src/ tests/ install.py scripts/
           uv run --no-sync pytest tests/ \
@@ -99,13 +103,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+          TARGET: ${{ steps.version.outputs.target }}
+          BRANCH_NAME: ${{ steps.version.outputs.branch }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          BRANCH_NAME="${{ steps.version.outputs.branch }}"
           git checkout -B "$BRANCH_NAME"
           git add pyproject.toml qgis_listener/metadata.txt CHANGELOG.md uv.lock
-          git commit -m "chore(release): v${{ steps.version.outputs.target }}"
+          git commit -m "chore(release): v$TARGET"
           git push origin "$BRANCH_NAME" --force
           {
             cat pr_body.md
@@ -114,14 +119,14 @@ jobs:
             echo "After merging this PR to \`master\`, create and push the release tag:"
             echo "\`\`\`bash"
             echo "git checkout master && git pull"
-            echo "git tag -a v${{ steps.version.outputs.target }} -m \"Release v${{ steps.version.outputs.target }}\""
-            echo "git push origin v${{ steps.version.outputs.target }}"
+            echo "git tag -a v$TARGET -m \"Release v$TARGET\""
+            echo "git push origin v$TARGET"
             echo "\`\`\`"
           } > full_pr_body.md
           gh pr create \
             --head "$BRANCH_NAME" \
             --base master \
-            --title "chore(release): v${{ steps.version.outputs.target }}" \
+            --title "chore(release): v$TARGET" \
             --body-file full_pr_body.md || echo "Pull request already exists or updated"
 
   ci:

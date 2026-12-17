@@ -52,7 +52,9 @@ jobs:
           cache-dependency-glob: "uv.lock"
 
       - name: Verify tag matches package version
-        run: uv run --no-project python scripts/release.py --check --expect-tag "${{ inputs.tag }}"
+        env:
+          TAG: ${{ inputs.tag }}
+        run: uv run --no-project python scripts/release.py --check --expect-tag "$TAG"
 
       - name: Build sdist and wheel
         run: uv build
