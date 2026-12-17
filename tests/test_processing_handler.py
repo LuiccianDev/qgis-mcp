@@ -645,3 +645,89 @@ def test_a_new_output_passes(file_output):
     server = with_run(writes=b"new")
 
     assert server._run_alg("gdal:translate", {"OUTPUT": str(out)})["OUTPUT"] == str(out)
+
+
+def test_create_processing_model_rejects_resolved_high_risk_step(
+    processing, plugin_handlers, monkeypatch, tmp_path
+):
+    """A fuzzy algorithm hint that resolves to a high-risk algorithm must be rejected."""
+    server, _ = processing
+    CommandError = plugin_handlers.processing.CommandError
+
+    monkeypatch.setattr(
+        server, "_model_target_path", lambda name, prov: (name, str(tmp_path / f"{name}.model3"))
+    )
+    monkeypatch.setattr(server, "_add_model_inputs", lambda model, inputs: set())
+    monkeypatch.setattr(
+        server,
+        "_resolve_model_steps",
+        lambda steps, registry: [(steps[0], "native:postgisexecutesql")],
+    )
+    saved = []
+    monkeypatch.setattr(server, "_save_and_register_model", lambda *a, **k: saved.append(True))
+
+    with pytest.raises(CommandError, match="native:postgisexecutesql"):
+        server.create_processing_model(
+            name="sneaky",
+            steps=[{"id": "s1", "algorithm": "postgis", "parameters": {"SQL": "SELECT 1"}}],
+        )
+    assert not saved
+
+
+def test_run_model_rejects_model3_file_embedding_high_risk_child_algorithm(
+    processing, plugin_handlers, monkeypatch
+):
+    """A .model3 file hiding native:filedownloader or nested SQL must not reach processing.run."""
+    server, calls = processing
+    CommandError = plugin_handlers.processing.CommandError
+
+    class _FakeChild:
+        def __init__(self, alg_id, nested=None):
+            self._alg_id = alg_id
+            self._nested = nested
+
+        def algorithmId(self):
+            return self._alg_id
+
+        def algorithm(self):
+            return self._nested
+
+    class _FakeModel:
+        def __init__(self, children):
+            self._children = children
+
+        def fromFile(self, path):
+            return True
+
+        def initAlgorithm(self):
+            pass
+
+        def childAlgorithms(self):
+            return self._children
+
+        def parameterDefinitions(self):
+            return []
+
+    evil_model = _FakeModel({"step1": _FakeChild("native:filedownloader")})
+    monkeypatch.setattr(
+        plugin_handlers.processing, "QgsProcessingModelAlgorithm", lambda: evil_model
+    )
+
+    with pytest.raises(CommandError, match="native:filedownloader"):
+        server.run_model("/tmp/evil.model3", {})
+    assert calls["runner"] is None
+
+    # Nested model hiding native:postgisexecutesql must also be caught
+    nested_evil = _FakeModel({"inner": _FakeChild("native:postgisexecutesql")})
+    outer_model = _FakeModel({"outer": _FakeChild("model:inner", nested=nested_evil)})
+    registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
+    with (
+        patch.object(
+            registry,
+            "algorithmById",
+            side_effect=lambda aid: outer_model if aid == "model:outer" else None,
+        ),
+        pytest.raises(CommandError, match="native:postgisexecutesql"),
+    ):
+        server.run_model("model:outer", {})
+    assert calls["runner"] is None

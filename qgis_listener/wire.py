@@ -45,8 +45,86 @@ BATCH_BLOCKED_COMMANDS = frozenset(
         "add_layer_from_connection",
         "execute_connection_sql",
         "import_layer_to_connection",
+        "run_model",
+        "create_processing_model",
     }
 )
+
+# High-risk Processing algorithm classifier (mirrors qgis_mcp.protocol).
+HIGH_RISK_ALGORITHM_SUBSTRINGS = frozenset(
+    {
+        "executesql",
+        "executeandloadsql",
+        "importintopostgis",
+        "importintospatialite",
+        "exporttopostgresql",
+    }
+)
+HIGH_RISK_ALGORITHMS = frozenset({"native:filedownloader"})
+HIGH_RISK_PROVIDER_PREFIXES = frozenset({"script:", "model:"})
+PROCESSING_BATCH_INSPECTED_COMMANDS = frozenset(
+    {
+        "execute_processing",
+        "start_processing_job",
+        "execute_processing_batch",
+    }
+)
+
+
+def _gdal_writes_outside_memory(parameters: object) -> bool:
+    """Return True unless every GDAL output parameter explicitly targets a memory layer."""
+    if not isinstance(parameters, dict):
+        return True
+    output_values = [
+        value
+        for key, value in parameters.items()
+        if isinstance(key, str)
+        and (
+            key.upper() == "OUTPUT"
+            or key.upper().startswith("OUTPUT_")
+            or key.upper().endswith("_OUTPUT")
+        )
+    ]
+    if not output_values:
+        return True
+    for value in output_values:
+        if not isinstance(value, str) or not value.strip().lower().startswith("memory:"):
+            return True
+    return False
+
+
+def is_high_risk_algorithm(algorithm: object, parameters: object = None) -> bool:
+    """Return True if *algorithm* can run SQL, write to databases, download URLs, or shell out."""
+    if not isinstance(algorithm, str):
+        return False
+    normalized = algorithm.strip().lower()
+    if not normalized:
+        return False
+    if normalized in HIGH_RISK_ALGORITHMS:
+        return True
+    if any(sub in normalized for sub in HIGH_RISK_ALGORITHM_SUBSTRINGS):
+        return True
+    if any(normalized.startswith(prefix) for prefix in HIGH_RISK_PROVIDER_PREFIXES):
+        return True
+    if normalized.startswith("gdal:"):
+        return _gdal_writes_outside_memory(parameters)
+    return False
+
+
+def is_high_risk_processing_command(cmd_type: object, params: object) -> bool:
+    """Return True if a batch entry invokes a high-risk Processing algorithm."""
+    if cmd_type not in PROCESSING_BATCH_INSPECTED_COMMANDS:
+        return False
+    if not isinstance(params, dict):
+        return False
+    algorithm = params.get("algorithm")
+    if cmd_type == "execute_processing_batch":
+        params_list = params.get("parameters_list")
+        if isinstance(params_list, list) and params_list:
+            return any(is_high_risk_algorithm(algorithm, item) for item in params_list)
+        return is_high_risk_algorithm(algorithm, None)
+    return is_high_risk_algorithm(algorithm, params.get("parameters"))
+
 
 # Commands left out of the session journal that export_session replays: the
 # read-only ones (a test pins them to the MCP tools' readOnlyHint), plus the

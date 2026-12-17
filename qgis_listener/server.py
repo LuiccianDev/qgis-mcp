@@ -63,6 +63,7 @@ from .wire import (
     OutboundBuffer,
     OutboundOverflow,
     frame,
+    is_high_risk_processing_command,
 )
 
 QSocketNotifier = getattr(_QtCore, "QSocketNotifier", None)
@@ -1088,5 +1089,23 @@ class QgisMCPServer(
                     }
                 )
                 continue
-            results.append(self._dispatch({"type": cmd_type, "params": cmd.get("params", {})}))
+            cmd_params = cmd.get("params", {})
+            if is_high_risk_processing_command(cmd_type, cmd_params):
+                alg = cmd_params.get("algorithm", "") if isinstance(cmd_params, dict) else ""
+                QgsMessageLog.logMessage(
+                    f"Refused high-risk algorithm {alg!r} in {cmd_type!r} inside batch",
+                    self.LOG_TAG,
+                    MSG_WARNING,
+                )
+                results.append(
+                    {
+                        "status": "error",
+                        "message": (
+                            f"High-risk processing algorithm {alg!r} in {cmd_type!r} is not "
+                            "allowed in batch - call it individually so confirmation can be requested"
+                        ),
+                    }
+                )
+                continue
+            results.append(self._dispatch({"type": cmd_type, "params": cmd_params}))
         return results

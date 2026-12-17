@@ -480,3 +480,70 @@ async def test_compound_layer_add_rejects_disallowed_providers():
         "add_raster_layer",
         {"path": "/tmp/a.tif", "provider": "gdal"},
     )
+
+
+@pytest.mark.asyncio
+async def test_compound_processing_destructive_gate_and_batch_block():
+    from mcp_compat import destructive_hint
+
+    send = AsyncMock(return_value={"ok": True})
+    confirm = AsyncMock(return_value=False)
+    mcp = FastMCP("compound-processing-security-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=confirm)
+
+    tools = {t.name: t for t in await mcp.list_tools()}
+    assert destructive_hint(tools["processing"]) is True
+
+    ctx = MagicMock(info=AsyncMock(), report_progress=AsyncMock())
+    proc_fn = mcp._tool_manager.get_tool("processing").fn
+    batch_fn = mcp._tool_manager.get_tool("batch").fn
+
+    # High-risk processing actions and model execution cancel when declined
+    assert await proc_fn(
+        ctx=ctx,
+        action="execute",
+        params={"algorithm": "native:postgisexecutesql", "parameters": {"SQL": "SELECT 1"}},
+    ) == {"ok": False, "message": "Cancelled by user"}
+    assert await proc_fn(
+        ctx=ctx,
+        action="start_job",
+        params={"algorithm": "native:filedownloader", "parameters": {"URL": "http://127.0.0.1/a"}},
+    ) == {"ok": False, "message": "Cancelled by user"}
+    assert await proc_fn(
+        ctx=ctx,
+        action="execute_batch",
+        params={"algorithm": "native:postgisexecutesql", "parameters_list": [{}]},
+    ) == {"ok": False, "message": "Cancelled by user"}
+    assert await proc_fn(ctx=ctx, action="run_model", params={"model": "model:x"}) == {
+        "ok": False,
+        "message": "Cancelled by user",
+    }
+    assert await proc_fn(
+        ctx=ctx,
+        action="create_model",
+        params={"name": "m", "steps": [{"id": "s1", "algorithm": "native:filedownloader"}]},
+    ) == {"ok": False, "message": "Cancelled by user"}
+    assert confirm.await_count == 5
+    send.assert_not_called()
+
+    # Benign algorithm skips confirmation
+    await proc_fn(
+        ctx=ctx,
+        action="execute",
+        params={"algorithm": "native:buffer", "parameters": {"INPUT": "lyr"}},
+    )
+    assert confirm.await_count == 5
+    assert send.await_count == 1
+
+    # Compound batch blocks high-risk processing and model commands
+    for cmd in (
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "native:postgisexecutesql", "parameters": {}},
+        },
+        {"type": "run_model", "params": {"model": "model:x"}},
+        {"type": "create_processing_model", "params": {"name": "m", "steps": []}},
+    ):
+        with pytest.raises(ToolError, match="not allowed in batch"):
+            await batch_fn(ctx=ctx, action="execute", params={"commands": [cmd]})
+    assert send.await_count == 1
