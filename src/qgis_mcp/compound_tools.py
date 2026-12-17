@@ -29,6 +29,8 @@ from qgis_mcp.helpers import (
 )
 from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
+    AddRasterLayerParams,
+    AddVectorLayerParams,
     BatchCommandItem,
     FeatureQueryParams,
     LayerPaginationParams,
@@ -311,13 +313,19 @@ class CompoundToolset:
 
     def _layer_mutation_actions(self) -> dict[str, _Action]:
         async def layer_add_vector(ctx, kwargs):
-            payload = {"path": kwargs["path"], "provider": kwargs.get("provider", "ogr")}
+            validated = validate_params(
+                AddVectorLayerParams, provider=kwargs.get("provider", "ogr")
+            )
+            payload = {"path": kwargs["path"], "provider": validated.provider}
             if "name" in kwargs:
                 payload["name"] = kwargs["name"]
             return make_layer_response(await self._send("add_vector_layer", payload))
 
         async def layer_add_raster(ctx, kwargs):
-            payload = {"path": kwargs["path"], "provider": kwargs.get("provider", "gdal")}
+            validated = validate_params(
+                AddRasterLayerParams, provider=kwargs.get("provider", "gdal")
+            )
+            payload = {"path": kwargs["path"], "provider": validated.provider}
             if "name" in kwargs:
                 payload["name"] = kwargs["name"]
             return make_layer_response(await self._send("add_raster_layer", payload))

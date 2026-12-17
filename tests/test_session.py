@@ -344,13 +344,159 @@ def test_create_processing_model_rejects_path_traversal_names(server, plugin_han
         ("wfs", "url='https://wfs.example.test'authcfg='leak'"),
         ("xyz", "https://tiles.example.test/{z}/{x}/{y}.png&authcfg=leak"),
         ("wms", "https://wms.example.test/ows?SERVICE=WMS&authcfg=leak"),
+        ("wms", "url=https://example.invalid/ows&%61uthcfg=marker123"),
+        ("wms", "url=https://example.invalid/ows&authcfg%3Dmarker123"),
+        ("wfs", "url='https://example.invalid/wfs' %61uthcfg='marker123'"),
+        ("wms", "url=https://example.invalid/ows&%2561uthcfg=marker123"),
+        ("wms", "url=https://example.invalid/ows&authcfg%253Dmarker123"),
     ],
 )
 def test_add_web_layer_rejects_non_http_and_injected_provider_params(
-    server, plugin_handlers, service, bad_url
+    server, plugin_handlers, service, bad_url, monkeypatch
 ):
+    raster_ctor = MagicMock()
+    vector_ctor = MagicMock()
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", vector_ctor)
+
     with pytest.raises(plugin_handlers.layers.CommandError):
         server.add_web_layer(url=bad_url, service=service)
+
+    raster_ctor.assert_not_called()
+    vector_ctor.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_provider", ["wms", "WMS", "wcs", "arcgismapserver", "vectortile", ""])
+def test_add_raster_layer_rejects_disallowed_providers(
+    server, plugin_handlers, bad_provider, monkeypatch
+):
+    raster_ctor = MagicMock()
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
+
+    with pytest.raises(plugin_handlers.layers.CommandError):
+        server.add_raster_layer(
+            path="type=xyz&url=https://example.invalid/{z}/{x}/{y}.png&authcfg=marker123",
+            provider=bad_provider,
+        )
+
+    raster_ctor.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad_provider", ["WFS", "wfs", "postgres", "POSTGRES", "arcgismapserver", "vectortile", ""]
+)
+def test_add_vector_layer_rejects_disallowed_providers(
+    server, plugin_handlers, bad_provider, monkeypatch
+):
+    vector_ctor = MagicMock()
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", vector_ctor)
+
+    with pytest.raises(plugin_handlers.layers.CommandError):
+        server.add_vector_layer(
+            path="url='https://example.invalid/wfs' authcfg='marker123'",
+            provider=bad_provider,
+        )
+
+    vector_ctor.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/tmp/roads.gpkg|authcfg=marker123",
+        "/tmp/roads.gpkg|%61uthcfg=marker123",
+        "/tmp/roads.gpkg|%2561uthcfg%253Dmarker123",
+        "https://example.invalid/roads.geojson",
+        "/vsicurl/https://example.invalid/dem.tif",
+        "/vsis3/my-bucket/dem.tif",
+        "PG:dbname=gis host=db.invalid password=secret",
+    ],
+)
+def test_local_layer_handlers_reject_authcfg_and_remote_sources(
+    server, plugin_handlers, bad_path, monkeypatch
+):
+    vector_ctor = MagicMock()
+    raster_ctor = MagicMock()
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", vector_ctor)
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
+
+    with pytest.raises(plugin_handlers.layers.CommandError):
+        server.add_vector_layer(path=bad_path, provider="ogr")
+    with pytest.raises(plugin_handlers.layers.CommandError):
+        server.add_raster_layer(path=bad_path, provider="gdal")
+
+    vector_ctor.assert_not_called()
+    raster_ctor.assert_not_called()
+
+
+def test_local_layer_handlers_accept_allowed_providers_case_insensitively(
+    server, plugin_handlers, monkeypatch
+):
+    layer = MagicMock()
+    layer.isValid.return_value = True
+    layer.id.return_value = "L1"
+    layer.name.return_value = "data"
+    layer.featureCount.return_value = 3
+    layer.width.return_value = 10
+    layer.height.return_value = 10
+    layer.crs.return_value.authid.return_value = "EPSG:4326"
+    layer.crs.return_value.isValid.return_value = True
+    layer.isSpatial.return_value = True
+
+    vector_ctor = MagicMock(return_value=layer)
+    raster_ctor = MagicMock(return_value=layer)
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", vector_ctor)
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
+
+    server.add_vector_layer(path="/tmp/roads.gpkg", provider="OGR")
+    server.add_vector_layer(
+        path="file:///tmp/points.csv?delimiter=,&xField=x&yField=y", provider="DelimitedText"
+    )
+    server.add_raster_layer(path="/tmp/dem.tif", provider="GDAL")
+
+    assert vector_ctor.call_args_list[0].args[2] == "ogr"
+    assert vector_ctor.call_args_list[1].args[2] == "delimitedtext"
+    assert raster_ctor.call_args_list[0].args[2] == "gdal"
+
+
+def test_dispatch_blocks_all_provider_and_encoded_authcfg_bypasses(
+    server, plugin_handlers, monkeypatch
+):
+    raster_ctor = MagicMock()
+    vector_ctor = MagicMock()
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", vector_ctor)
+
+    cases = [
+        (
+            "add_raster_layer",
+            {
+                "path": "type=xyz&url=https://example.invalid/{z}/{x}/{y}.png&authcfg=marker123",
+                "provider": "wms",
+            },
+        ),
+        (
+            "add_vector_layer",
+            {
+                "path": "url='https://example.invalid/wfs' authcfg='marker123'",
+                "provider": "WFS",
+            },
+        ),
+        (
+            "add_web_layer",
+            {
+                "service": "wms",
+                "url": "url=https://example.invalid/ows&%61uthcfg=marker123",
+            },
+        ),
+    ]
+
+    for cmd_type, params in cases:
+        response = server._dispatch({"type": cmd_type, "params": params})
+        assert response["status"] == "error", (cmd_type, response)
+
+    raster_ctor.assert_not_called()
+    vector_ctor.assert_not_called()
 
 
 def test_get_layer_info_redacts_embedded_credentials_in_source(server, monkeypatch):

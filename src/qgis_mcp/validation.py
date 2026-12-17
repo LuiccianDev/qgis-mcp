@@ -205,6 +205,46 @@ class LayerPaginationParams(BaseModel):
     offset: int = Field(default=0, ge=0, description="Number of layers to skip")
 
 
+LOCAL_VECTOR_PROVIDERS: frozenset[str] = frozenset(
+    {"ogr", "delimitedtext", "memory", "gpx", "spatialite"}
+)
+LOCAL_RASTER_PROVIDERS: frozenset[str] = frozenset({"gdal"})
+
+
+def _validate_local_provider(v: str, allowed: frozenset[str], kind: str) -> str:
+    normalized = v.strip().lower()
+    if normalized not in allowed:
+        allowed_list = ", ".join(sorted(allowed))
+        raise ValueError(
+            f"Provider {v!r} is not allowed for {kind} layers "
+            f"(allowed local providers: {allowed_list}). "
+            "Use add_web_layer for web services or add_layer_from_connection for databases."
+        )
+    return normalized
+
+
+class AddVectorLayerParams(BaseModel):
+    """Validation for add_vector_layer parameters."""
+
+    provider: str = Field(default="ogr", min_length=1, description="Local vector provider")
+
+    @field_validator("provider")
+    @classmethod
+    def provider_allowed(cls, v: str) -> str:
+        return _validate_local_provider(v, LOCAL_VECTOR_PROVIDERS, "vector")
+
+
+class AddRasterLayerParams(BaseModel):
+    """Validation for add_raster_layer parameters."""
+
+    provider: str = Field(default="gdal", min_length=1, description="Local raster provider")
+
+    @field_validator("provider")
+    @classmethod
+    def provider_allowed(cls, v: str) -> str:
+        return _validate_local_provider(v, LOCAL_RASTER_PROVIDERS, "raster")
+
+
 class LayerStyleParams(BaseModel):
     """Validation for set_layer_style parameters."""
 

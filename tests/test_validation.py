@@ -476,3 +476,25 @@ class TestExtendedValidationModels:
             Screenshot3DParams(pitch=95.0)
         with pytest.raises(ValidationError):
             Screenshot3DParams(heading=400.0)
+
+    def test_local_layer_provider_params(self):
+        from qgis_mcp.validation import AddRasterLayerParams, AddVectorLayerParams
+
+        assert AddVectorLayerParams().provider == "ogr"
+        assert AddVectorLayerParams(provider="OGR").provider == "ogr"
+        assert AddVectorLayerParams(provider="DelimitedText").provider == "delimitedtext"
+        assert AddVectorLayerParams(provider="spatialite").provider == "spatialite"
+        assert AddRasterLayerParams().provider == "gdal"
+        assert AddRasterLayerParams(provider="GDAL").provider == "gdal"
+
+        for bad in ("WFS", "wfs", "postgres", "wms", "arcgismapserver", "vectortile", ""):
+            with pytest.raises(ValidationError):
+                AddVectorLayerParams(provider=bad)
+        for bad in ("wms", "WMS", "wcs", "ogr", "arcgismapserver", "vectortile", ""):
+            with pytest.raises(ValidationError):
+                AddRasterLayerParams(provider=bad)
+
+        with pytest.raises(ToolError, match="add_web_layer"):
+            validate_params(AddRasterLayerParams, provider="wms")
+        with pytest.raises(ToolError, match="add_layer_from_connection"):
+            validate_params(AddVectorLayerParams, provider="postgres")
