@@ -401,7 +401,10 @@ class QgisMCPServer(
         flushed by :meth:`_flush_outbound` on the next tick.
         """
         try:
-            payload = json.dumps(_json_safe(response))
+            try:
+                payload = json.dumps(response, allow_nan=False)
+            except ValueError:
+                payload = json.dumps(_json_safe(response), allow_nan=False)
         except (TypeError, ValueError) as e:
             # A handler returned something json cannot encode. This runs outside
             # _dispatch's try, so letting it propagate would drop the connection

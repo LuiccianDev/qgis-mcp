@@ -96,6 +96,80 @@ def test_unserializable_result_is_answered_not_dropped(server, peer):
     assert ours in server.clients
 
 
+def test_finite_response_encodes_directly_without_json_safe(
+    server, server_module, peer, monkeypatch
+):
+    (ours,) = server.clients
+
+    def fail_if_called(_value):
+        raise AssertionError("_json_safe should not run for finite payloads")
+
+    monkeypatch.setattr(server_module, "_json_safe", fail_if_called)
+    response = {
+        "status": "success",
+        "result": {"rows": [{"id": 1, "val": 3.5, "ok": True, "empty": None}], "tuple": (1, 2.0)},
+    }
+
+    server._send_response(ours, response)
+
+    reply = _read_frame(peer)
+    assert reply == {
+        "status": "success",
+        "result": {"rows": [{"id": 1, "val": 3.5, "ok": True, "empty": None}], "tuple": [1, 2.0]},
+    }
+
+
+def test_non_finite_floats_fall_back_to_json_safe_as_null(server, peer):
+    (ours,) = server.clients
+    response = {
+        "status": "success",
+        "result": {
+            "nan": float("nan"),
+            "pos_inf": float("inf"),
+            "neg_inf": float("-inf"),
+            "nested": [1.5, (float("nan"), {"inf": float("inf")})],
+        },
+    }
+
+    server._send_response(ours, response)
+
+    reply = _read_frame(peer)
+    assert reply == {
+        "status": "success",
+        "result": {
+            "nan": None,
+            "pos_inf": None,
+            "neg_inf": None,
+            "nested": [1.5, [None, {"inf": None}]],
+        },
+    }
+
+
+def test_non_finite_float_with_unserializable_value_returns_internal_error(server, peer):
+    (ours,) = server.clients
+
+    server._send_response(
+        ours,
+        {"status": "success", "result": {"nan": float("nan"), "bad": {1, 2}}},
+    )
+
+    reply = _read_frame(peer)
+    assert reply["status"] == "error" and reply["internal"] is True
+    assert "serializable" in reply["message"]
+    assert ours in server.clients
+
+
+def test_non_finite_float_dict_key_returns_internal_error(server, peer):
+    (ours,) = server.clients
+
+    server._send_response(ours, {"status": "success", "result": {float("nan"): 1}})
+
+    reply = _read_frame(peer)
+    assert reply["status"] == "error" and reply["internal"] is True
+    assert "serializable" in reply["message"]
+    assert ours in server.clients
+
+
 def test_misspelled_parameter_is_rejected_not_silently_ignored(server):
     """Nearly every handler ends in **kwargs, which swallows a typo otherwise."""
     response = server._dispatch({"type": "get_layers", "params": {"limits": 5}})
