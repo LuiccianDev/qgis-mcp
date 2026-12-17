@@ -9,6 +9,7 @@ import math
 import os
 import re
 import socket
+import time
 from urllib.parse import urlsplit
 
 from qgis.core import (
@@ -16,14 +17,63 @@ from qgis.core import (
     QgsExpression,
     QgsExpressionContext,
     QgsExpressionContextUtils,
+    QgsFeedback,
     QgsProject,
 )
-from qgis.PyQt.QtCore import QTimer, QVariant
+from qgis.PyQt.QtCore import QCoreApplication, QTimer, QVariant
 from qgis.PyQt.QtWidgets import QApplication
 
 from ..compat import LAYER_RASTER, LAYER_VECTOR
 from ..constants import allow_local_urls
 from ..errors import CommandError, LayerNotFound, WrongLayerType
+
+
+class _ResponsiveMixin:
+    """Shared monotonic deadline and throttled Qt event-pumping logic.
+
+    Synchronous QGIS operations called from the server's callback block Qt's
+    event loop for their whole duration, freezing the QGIS window under the
+    user's cursor. Pumping ``QCoreApplication.processEvents()`` at most every
+    ``_PUMP_INTERVAL`` seconds during progress ticks keeps the UI responsive
+    and gives the operation a clean cancellation point before the client socket
+    times out.
+
+    Re-entrancy is safe: ``processEvents`` re-fires the server timer, but
+    ``_in_dispatch`` makes ``process_server`` return immediately, so no nested
+    command runs inside this one.
+    """
+
+    # Pump at most this often; processEvents() on every progress tick of a fast
+    # operation costs more than the responsiveness it buys.
+    _PUMP_INTERVAL = 0.05  # seconds
+
+    def _init_budget(self, budget_seconds):
+        self.budget = budget_seconds
+        self._deadline = time.monotonic() + budget_seconds
+        self._last_pump = 0.0
+        self.timed_out = False
+
+    def _tick(self):
+        now = time.monotonic()
+        if now >= self._deadline:
+            self.timed_out = True
+            self.cancel()
+            return
+        if now - self._last_pump >= self._PUMP_INTERVAL:
+            self._last_pump = now
+            QCoreApplication.processEvents()
+
+    def setProgress(self, progress):
+        self._tick()
+        super().setProgress(progress)
+
+
+class ResponsiveFeedback(_ResponsiveMixin, QgsFeedback):
+    """``QgsFeedback`` that keeps the Qt GUI alive and enforces a deadline."""
+
+    def __init__(self, budget_seconds):
+        super().__init__()
+        self._init_budget(budget_seconds)
 
 
 class HandlerBase:

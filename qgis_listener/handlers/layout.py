@@ -18,11 +18,14 @@ from qgis.PyQt.QtGui import QColor
 
 from ..compat import LAYOUT_SUCCESS, RENDER_UNIT_POINTS
 from ..errors import CommandError
+from ..handlers.base import ResponsiveFeedback
 from ..registry import command
 
 
 class LayoutHandlers:
     """Print layouts, layout items and atlas export."""
+
+    _ATLAS_TIMEOUT = 55
 
     @command
     def list_layouts(self, **kwargs):
@@ -364,7 +367,7 @@ class LayoutHandlers:
         }
 
     @command
-    def export_atlas(self, layout_name, output_path, format="pdf", dpi=300, **kwargs):
+    def export_atlas(self, layout_name, output_path, format="pdf", dpi=300, timeout=None, **kwargs):
         """Export an atlas: single multi-page PDF, or one image file per feature."""
 
         layout = self._get_layout(layout_name)
@@ -372,20 +375,27 @@ class LayoutHandlers:
         if not atlas.enabled():
             raise CommandError("Atlas not enabled; call configure_atlas first")
         atlas.updateFeatures()
+        budget = self._ATLAS_TIMEOUT if timeout is None else float(timeout)
+        feedback = ResponsiveFeedback(budget)
         fmt = format.lower()
         if fmt == "pdf":
             settings = QgsLayoutExporter.PdfExportSettings()
             settings.dpi = dpi
-            result, error = QgsLayoutExporter.exportToPdf(atlas, output_path, settings)
+            result, error = QgsLayoutExporter.exportToPdf(atlas, output_path, settings, feedback)
         elif fmt in ("png", "jpg", "jpeg", "tif", "tiff"):
             self._check_safe_filename(layout_name, "Atlas layout_name")
             os.makedirs(output_path, exist_ok=True)
             settings = QgsLayoutExporter.ImageExportSettings()
             settings.dpi = dpi
             base = os.path.join(output_path, layout_name)
-            result, error = QgsLayoutExporter.exportToImage(atlas, base, fmt, settings)
+            result, error = QgsLayoutExporter.exportToImage(atlas, base, fmt, settings, feedback)
         else:
             raise CommandError(f"Unsupported atlas format: {format}")
+        if feedback.timed_out:
+            raise CommandError(
+                f"Atlas export cancelled after {budget:g}s (timeout). "
+                "Pass a larger 'timeout' for large atlases or lower 'dpi'."
+            )
         if result != LAYOUT_SUCCESS:
             raise CommandError(f"Atlas export failed: {error}")
         return {"ok": True, "output": output_path, "count": atlas.count()}

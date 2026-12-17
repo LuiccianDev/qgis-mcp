@@ -1604,6 +1604,58 @@ async def test_execute_processing_batch_rejects_an_out_of_range_timeout(mock_con
 
 
 @pytest.mark.asyncio
+async def test_raster_calculator_timeout_plumbing(mock_connection):
+    mock_connection.returns({"ok": True, "output": "/tmp/out.tif"})
+
+    await srv.raster_calculator(make_ctx(), expression='"dem@1"', output_path="/tmp/out.tif")
+    cmd, params = mock_connection.send_command.call_args[0][:2]
+    assert cmd == "raster_calculator"
+    assert "timeout" not in params
+    assert mock_connection.send_command.call_args[1]["timeout"] == 60
+
+    await srv.raster_calculator(
+        make_ctx(), expression='"dem@1"', output_path="/tmp/out.tif", timeout=180
+    )
+    cmd, params = mock_connection.send_command.call_args[0][:2]
+    assert cmd == "raster_calculator"
+    assert params["timeout"] == 180
+    assert mock_connection.send_command.call_args[1]["timeout"] == 185
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [0, -5, 601])
+async def test_raster_calculator_rejects_out_of_range_timeout(mock_connection, bad):
+    with pytest.raises(ToolError, match="timeout"):
+        await srv.raster_calculator(
+            make_ctx(), expression='"dem@1"', output_path="/tmp/out.tif", timeout=bad
+        )
+
+
+@pytest.mark.asyncio
+async def test_export_atlas_timeout_plumbing(mock_connection):
+    mock_connection.returns({"ok": True, "output": "/out.pdf", "count": 3})
+
+    await srv.export_atlas(make_ctx(), layout_name="Map1", output_path="/out.pdf")
+    cmd, params = mock_connection.send_command.call_args[0][:2]
+    assert cmd == "export_atlas"
+    assert "timeout" not in params
+    assert mock_connection.send_command.call_args[1]["timeout"] == 60
+
+    await srv.export_atlas(make_ctx(), layout_name="Map1", output_path="/out.pdf", timeout=240)
+    cmd, params = mock_connection.send_command.call_args[0][:2]
+    assert cmd == "export_atlas"
+    assert params["timeout"] == 240
+    assert mock_connection.send_command.call_args[1]["timeout"] == 245
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [0, -5, 601])
+async def test_export_atlas_rejects_out_of_range_timeout(mock_connection, bad):
+    with pytest.raises(ToolError, match="timeout"):
+        await srv.export_atlas(make_ctx(), layout_name="Map1", output_path="/out.pdf", timeout=bad)
+
+
+@pytest.mark.asyncio
 async def test_batch_commands_rejects_a_non_object_element(mock_connection):
     with pytest.raises(ToolError, match="object"):
         await srv.batch_commands(make_ctx(), commands=["ping"])

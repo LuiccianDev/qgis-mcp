@@ -547,3 +547,85 @@ async def test_compound_processing_destructive_gate_and_batch_block():
         with pytest.raises(ToolError, match="not allowed in batch"):
             await batch_fn(ctx=ctx, action="execute", params={"commands": [cmd]})
     assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_compound_export_atlas_and_raster_calculator_timeout_plumbing():
+    send = AsyncMock(return_value={"ok": True})
+    mcp = FastMCP("compound-timeout-plumbing-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+    ctx = MagicMock(info=AsyncMock(), report_progress=AsyncMock())
+
+    render_fn = mcp._tool_manager.get_tool("render").fn
+    analysis_fn = mcp._tool_manager.get_tool("analysis").fn
+
+    # Default timeouts: no 'timeout' forwarded, socket timeout = TIMEOUT_LONG (60)
+    await render_fn(
+        ctx=ctx,
+        action="export_atlas",
+        params={"layout_name": "Map1", "output_path": "/out.pdf"},
+    )
+    send.assert_called_with(
+        "export_atlas",
+        {"layout_name": "Map1", "output_path": "/out.pdf", "format": "pdf", "dpi": 300},
+        timeout=60,
+    )
+
+    await analysis_fn(
+        ctx=ctx,
+        action="raster_calculator",
+        params={"expression": '"dem@1"', "output_path": "/out.tif"},
+    )
+    send.assert_called_with(
+        "raster_calculator",
+        {"expression": '"dem@1"', "output_path": "/out.tif", "reference_layer": None},
+        timeout=60,
+    )
+
+    # Custom timeouts: forwarded in payload, socket timeout = timeout + 5
+    await render_fn(
+        ctx=ctx,
+        action="export_atlas",
+        params={"layout_name": "Map1", "output_path": "/out.pdf", "timeout": 180},
+    )
+    send.assert_called_with(
+        "export_atlas",
+        {
+            "layout_name": "Map1",
+            "output_path": "/out.pdf",
+            "format": "pdf",
+            "dpi": 300,
+            "timeout": 180,
+        },
+        timeout=185,
+    )
+
+    await analysis_fn(
+        ctx=ctx,
+        action="raster_calculator",
+        params={"expression": '"dem@1"', "output_path": "/out.tif", "timeout": 120},
+    )
+    send.assert_called_with(
+        "raster_calculator",
+        {
+            "expression": '"dem@1"',
+            "output_path": "/out.tif",
+            "reference_layer": None,
+            "timeout": 120,
+        },
+        timeout=125,
+    )
+
+    # Out-of-range timeouts rejected via checked_timeout
+    with pytest.raises(ToolError, match="timeout"):
+        await render_fn(
+            ctx=ctx,
+            action="export_atlas",
+            params={"layout_name": "Map1", "output_path": "/out.pdf", "timeout": 0},
+        )
+    with pytest.raises(ToolError, match="timeout"):
+        await analysis_fn(
+            ctx=ctx,
+            action="raster_calculator",
+            params={"expression": '"dem@1"', "output_path": "/out.tif", "timeout": 601},
+        )

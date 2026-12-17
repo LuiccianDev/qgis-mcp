@@ -30,6 +30,7 @@ PLUGIN_TESTS = (
     "test_feature_handlers.py",
     "test_install.py",
     "test_instances.py",
+    "test_layout_handler.py",
     "test_partial_results.py",
     "test_plugin_auth_file.py",
     "test_plugin_server.py",
@@ -115,6 +116,15 @@ class FakeQObject:
     def __init__(self, *args, **kwargs):
         pass
 
+    def setProgress(self, progress):
+        pass
+
+    def pushInfo(self, info):
+        pass
+
+    def cancel(self):
+        pass
+
     def __getattr__(self, name):
         return lambda *args, **kwargs: None
 
@@ -148,6 +158,7 @@ def plugin_handlers():
     for name in QGIS_MODULES:
         sys.modules[name] = MagicMock()
     sys.modules["qgis.core"].QgsCredentials = FakeCredentials
+    sys.modules["qgis.core"].QgsFeedback = FakeQObject
     sys.modules["qgis.core"].QgsProcessingFeedback = FakeQObject
     sys.modules["qgis.PyQt.QtCore"].QObject = FakeQObject  # QgisMCPServer subclasses it
     sys.modules["qgis.PyQt.QtCore"].QVariant = FakeQVariant

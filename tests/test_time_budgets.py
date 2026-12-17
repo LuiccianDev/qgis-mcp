@@ -112,3 +112,58 @@ def test_batch_custom_timeout_above_default_is_not_capped(processing):
     result = server.execute_processing_batch("native:buffer", [{"sleep": 0}], timeout=120)
     assert [r["status"] for r in result["results"]] == ["success"]
     assert budgets[0] > 100.0
+
+
+def test_responsive_feedback_pumps_with_throttling_and_cancels_at_deadline(
+    plugin_handlers, monkeypatch
+):
+    now = [10.0]
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: now[0])
+    process_events = plugin_handlers.base.QCoreApplication.processEvents
+    process_events.reset_mock()
+
+    fb = plugin_handlers.base.ResponsiveFeedback(1.0)
+    cancelled = []
+    monkeypatch.setattr(fb, "cancel", lambda: cancelled.append(True))
+
+    fb.setProgress(10)
+    assert process_events.call_count == 1
+    assert fb.timed_out is False
+
+    # Within the 0.05s pump interval: should not pump again.
+    now[0] += 0.02
+    fb.setProgress(20)
+    assert process_events.call_count == 1
+
+    # Past the 0.05s interval: pumps again.
+    now[0] += 0.04
+    fb.setProgress(30)
+    assert process_events.call_count == 2
+    assert fb.timed_out is False
+
+    # At/past deadline: marks timed_out and cancels without pumping.
+    now[0] = 11.0
+    fb.setProgress(40)
+    assert fb.timed_out is True
+    assert cancelled == [True]
+    assert process_events.call_count == 2
+
+
+def test_processing_feedback_reuses_shared_responsive_mixin(plugin_handlers, monkeypatch):
+    now = [20.0]
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: now[0])
+    process_events = plugin_handlers.base.QCoreApplication.processEvents
+    process_events.reset_mock()
+
+    fb = plugin_handlers.processing._ResponsiveFeedback(0.5)
+    cancelled = []
+    monkeypatch.setattr(fb, "cancel", lambda: cancelled.append(True))
+
+    fb.pushInfo("step 1")
+    assert process_events.call_count == 1
+    assert fb.timed_out is False
+
+    now[0] = 20.6
+    fb.pushInfo("step 2")
+    assert fb.timed_out is True
+    assert cancelled == [True]

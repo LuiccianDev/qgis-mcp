@@ -4,6 +4,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from qgis_mcp.helpers import checked_timeout
 from qgis_mcp.tools.base import BaseToolset, Context
 
 
@@ -22,24 +23,32 @@ class RasterComputeToolset(BaseToolset):
             description="Band math via the QGIS raster calculator. Reference loaded raster layers "
             "in the expression as 'LayerName@band' (e.g. '(\"dem@1\" > 1000) * 1'). Writes a GeoTIFF "
             "to output_path. Output grid, extent and CRS taken from reference_layer (layer id or "
-            "name), defaulting to the first loaded file-based raster.",
+            "name), defaulting to the first loaded file-based raster. "
+            "timeout: seconds before the calculation is cancelled (default 55).",
         )
         async def raster_calculator(
             ctx: Context,
             expression: str,
             output_path: str,
             reference_layer: str | None = None,
+            timeout: int | None = None,
             instance: str | None = None,
         ) -> dict:
             await ctx.info("Computing raster expression...")
+            params: dict[str, Any] = {
+                "expression": expression,
+                "output_path": output_path,
+                "reference_layer": reference_layer,
+            }
+            if timeout is None:
+                socket_timeout = timeout_long
+            else:
+                params["timeout"] = checked_timeout(timeout)
+                socket_timeout = int(timeout) + 5
             return await _send(
                 "raster_calculator",
-                {
-                    "expression": expression,
-                    "output_path": output_path,
-                    "reference_layer": reference_layer,
-                },
-                timeout=timeout_long,
+                params,
+                timeout=socket_timeout,
                 instance=instance,
             )
 

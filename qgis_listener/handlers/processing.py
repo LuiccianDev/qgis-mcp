@@ -37,7 +37,7 @@ from qgis.core import (
     QgsProcessingParameterVectorLayer,
     QgsProject,
 )
-from qgis.PyQt.QtCore import QCoreApplication, QPointF
+from qgis.PyQt.QtCore import QPointF
 
 from ..compat import (
     LAYER_RASTER,
@@ -49,6 +49,7 @@ from ..compat import (
     PROCESSING_OPTIONAL,
 )
 from ..errors import CommandError
+from ..handlers.base import ResponsiveFeedback, _ResponsiveMixin
 from ..registry import command
 from ..wire import is_high_risk_algorithm
 
@@ -75,48 +76,17 @@ class _CollectingFeedback(QgsProcessingFeedback):
         super().reportError(error, fatalError)
 
 
-class _ResponsiveFeedback(_CollectingFeedback):
+class _ResponsiveFeedback(_ResponsiveMixin, _CollectingFeedback):
     """Processing feedback that keeps the GUI alive and enforces a deadline.
-
-    ``processing.run()`` is synchronous and, called straight from the server's
-    timer callback, blocks Qt's event loop for its whole duration - the QGIS
-    window freezes under the user's cursor, which defeats the point of driving a
-    live instance they can also touch. Pumping the event loop on each progress
-    report keeps the UI responsive and gives the algorithm a cancellation point.
-
-    Re-entrancy is safe: ``processEvents`` re-fires the server timer, but
-    ``_in_dispatch`` makes ``process_server`` return immediately, so no nested
-    command runs inside this one.
 
     Caveat: algorithms that never report progress never reach these hooks, so
     they can neither pump nor time out. Long raster work is better run with
     GDAL outside the live instance.
     """
 
-    # Pump at most this often; processEvents() on every progress tick of a fast
-    # algorithm costs more than the responsiveness it buys.
-    _PUMP_INTERVAL = 0.05  # seconds
-
     def __init__(self, budget_seconds):
         super().__init__()
-        self.budget = budget_seconds
-        self._deadline = time.monotonic() + budget_seconds
-        self._last_pump = 0.0
-        self.timed_out = False
-
-    def _tick(self):
-        now = time.monotonic()
-        if now >= self._deadline:
-            self.timed_out = True
-            self.cancel()
-            return
-        if now - self._last_pump >= self._PUMP_INTERVAL:
-            self._last_pump = now
-            QCoreApplication.processEvents()
-
-    def setProgress(self, progress):
-        self._tick()
-        super().setProgress(progress)
+        self._init_budget(budget_seconds)
 
     def pushInfo(self, info):
         self._tick()
@@ -1325,34 +1295,39 @@ class ProcessingHandlers:
 
     @staticmethod
     def _raster_calc_entries(project, expression):
-        """Collect loaded rasters and ``name@band`` entries, rejecting ambiguous names."""
+        """Collect loaded rasters and referenced ``name@band`` entries, rejecting ambiguous names."""
         from qgis.analysis import QgsRasterCalculatorEntry
 
+        rasters = [layer for layer in project.mapLayers().values() if layer.type() == LAYER_RASTER]
+        if not rasters:
+            raise CommandError("No raster layers loaded to compute from")
+
+        # Only register rasters actually referenced in the expression so unrelated
+        # layers (such as web basemaps or large rasters) are not bound into the calculator.
+        referenced = [
+            layer
+            for layer in rasters
+            if re.search(rf"(?<![\w]){re.escape(layer.name())}@\d", expression)
+        ]
+
+        # Same-named rasters register the same 'name@band' ref and the calculator
+        # binds one of them silently, so a referenced name must be unique.
+        ref_names = [layer.name() for layer in referenced]
+        for name in sorted({n for n in ref_names if ref_names.count(n) > 1}):
+            ids = [layer.id() for layer in rasters if layer.name() == name]
+            raise CommandError(
+                f"Ambiguous raster name '{name}': {len(ids)} loaded layers share it "
+                f"({', '.join(ids)}). Rename one so the expression names a single layer."
+            )
+
         entries = []
-        rasters = []
-        for layer in project.mapLayers().values():
-            if layer.type() != LAYER_RASTER:
-                continue
-            rasters.append(layer)
+        for layer in referenced:
             for band in range(1, layer.bandCount() + 1):
                 entry = QgsRasterCalculatorEntry()
                 entry.ref = f"{layer.name()}@{band}"
                 entry.raster = layer
                 entry.bandNumber = band
                 entries.append(entry)
-        if not rasters:
-            raise CommandError("No raster layers loaded to compute from")
-
-        # Same-named rasters register the same 'name@band' ref and the calculator
-        # binds one of them silently, so a referenced name must be unique.
-        names = [layer.name() for layer in rasters]
-        for name in sorted({n for n in names if names.count(n) > 1}):
-            if re.search(rf"(?<![\w]){re.escape(name)}@\d", expression):
-                ids = [layer.id() for layer in rasters if layer.name() == name]
-                raise CommandError(
-                    f"Ambiguous raster name '{name}': {len(ids)} loaded layers share it "
-                    f"({', '.join(ids)}). Rename one so the expression names a single layer."
-                )
         return rasters, entries
 
     @staticmethod
@@ -1375,13 +1350,17 @@ class ProcessingHandlers:
         return files[0]
 
     @command
-    def raster_calculator(self, expression, output_path, reference_layer=None, **kwargs):
+    def raster_calculator(
+        self, expression, output_path, reference_layer=None, timeout=None, **kwargs
+    ):
         """Band math via QgsRasterCalculator. Reference loaded rasters as 'name@band'."""
         from qgis.analysis import QgsRasterCalculator
 
         project = QgsProject.instance()
         rasters, entries = self._raster_calc_entries(project, expression)
         ref = self._raster_calc_reference(rasters, reference_layer)
+        budget = self._PROCESSING_TIMEOUT if timeout is None else float(timeout)
+        feedback = ResponsiveFeedback(budget)
 
         # The output CRS must be passed explicitly: the overload without it takes
         # the CRS of the first entry, which is project order, not the reference,
@@ -1397,7 +1376,12 @@ class ProcessingHandlers:
             entries,
             project.transformContext(),
         )
-        res = calc.processCalculation()
+        res = calc.processCalculation(feedback)
+        if feedback.timed_out:
+            raise CommandError(
+                f"Raster calculation cancelled after {budget:g}s (timeout). "
+                "Pass a larger 'timeout', or run heavy raster work with GDAL outside QGIS."
+            )
         if int(res) != 0:
             reason = calc.lastError()
             detail = f": {reason}" if reason else ""
