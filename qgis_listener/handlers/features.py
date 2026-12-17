@@ -7,6 +7,7 @@ took via ``buffered``.
 """
 
 import contextlib
+import math
 import re
 
 from qgis.core import (
@@ -28,13 +29,7 @@ from qgis.core import (
 )
 
 from ..compat import (
-    AGG_ARRAY,
-    AGG_COUNT,
-    AGG_MAX,
-    AGG_MEAN,
-    AGG_MIN,
-    AGG_STDEV,
-    AGG_SUM,
+    FEATURE_REQ_NO_GEOMETRY,
     FIELD_TYPE_NAMES,
     GEOM_LINE,
     GEOM_POLYGON,
@@ -191,6 +186,65 @@ class FeatureHandlers:
             "crs": layer.crs().authid(),
         }
 
+    def _numeric_field_stats(self, features, field_idx):
+        """Compute count, sum, mean, min, max, and population stdev in one pass."""
+        count = 0
+        total = 0
+        mean = 0.0
+        m2 = 0.0
+        min_val = None
+        max_val = None
+
+        for feature in features:
+            val = self._convert_attribute(feature.attribute(field_idx))
+            if (
+                val is None
+                or isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or math.isnan(val)
+            ):
+                continue
+            x = float(val)
+            count += 1
+            total += val
+            delta = x - mean
+            mean += delta / count
+            m2 += delta * (x - mean)
+            if min_val is None or val < min_val:
+                min_val = val
+            if max_val is None or val > max_val:
+                max_val = val
+
+        if count == 0:
+            return {"count": 0}
+        return {
+            "count": count,
+            "sum": total,
+            "mean": mean,
+            "min": min_val,
+            "max": max_val,
+            "stdev": math.sqrt(max(0.0, m2) / count),
+        }
+
+    def _categorical_field_stats(self, features, field_idx):
+        """Count non-null values and collect up to 50 sorted distinct values in one pass."""
+        count = 0
+        seen = set()
+        for feature in features:
+            val = self._convert_attribute(feature.attribute(field_idx))
+            if val is None:
+                continue
+            count += 1
+            seen.add(str(val))
+        # Sorted before the slice: a set has no order, so the same call
+        # returned a different 50 values each time.
+        unique = sorted(seen)
+        return {
+            "count": count,
+            "distinct_count": len(unique),
+            "distinct_values": unique[:50],
+        }
+
     @command
     def get_field_statistics(self, layer_id, field_name, **kwargs):
         layer = self._get_vector_layer(layer_id)
@@ -200,32 +254,18 @@ class FeatureHandlers:
         field = layer.fields().at(field_idx)
         is_numeric = field.isNumeric()
 
+        request = QgsFeatureRequest()
+        if FEATURE_REQ_NO_GEOMETRY is not None:
+            request.setFlags(FEATURE_REQ_NO_GEOMETRY)
+        request.setSubsetOfAttributes([field_idx])
+
         # Phase 1B: Stripped layer_id, field_name
         stats = {"is_numeric": is_numeric}
-
+        features = layer.getFeatures(request)
         if is_numeric:
-            for stat_name, stat_enum in [
-                ("count", AGG_COUNT),
-                ("sum", AGG_SUM),
-                ("mean", AGG_MEAN),
-                ("min", AGG_MIN),
-                ("max", AGG_MAX),
-                ("stdev", AGG_STDEV),
-            ]:
-                val, ok = layer.aggregate(stat_enum, field_name)
-                if ok:
-                    stats[stat_name] = val
+            stats.update(self._numeric_field_stats(features, field_idx))
         else:
-            count_val, ok = layer.aggregate(AGG_COUNT, field_name)
-            if ok:
-                stats["count"] = count_val
-            distinct_val, ok = layer.aggregate(AGG_ARRAY, field_name)
-            if ok and isinstance(distinct_val, list):
-                # Sorted before the slice: a set has no order, so the same call
-                # returned a different 50 values each time.
-                unique = sorted({str(v) for v in distinct_val if v is not None})
-                stats["distinct_count"] = len(unique)
-                stats["distinct_values"] = unique[:50]
+            stats.update(self._categorical_field_stats(features, field_idx))
 
         return stats
 

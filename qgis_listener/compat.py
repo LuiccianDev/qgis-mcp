@@ -21,6 +21,7 @@ from qgis.core import (
     QgsColorRampShader,
     QgsContrastEnhancement,
     QgsDataSourceUri,
+    QgsFeatureRequest,
     QgsField,
     QgsLayoutExporter,
     QgsMapLayer,
@@ -107,6 +108,12 @@ PROCESSING_OPTIONAL = _enum(
 PROC_ALG_NO_THREADING = _enum(
     (Qgis, "ProcessingAlgorithmFlag.NoThreading"),
     (QgsProcessingAlgorithm, "FlagNoThreading"),
+)
+
+# ── Feature request flags ────────────────────────────────────────────
+FEATURE_REQ_NO_GEOMETRY = _enum(
+    (QgsFeatureRequest, "Flag.NoGeometry"),
+    (QgsFeatureRequest, "NoGeometry"),
 )
 
 # ── Aggregate functions ──────────────────────────────────────────────

@@ -7,6 +7,7 @@ and a row cap nothing could see or change.
 """
 
 import json
+import math
 from unittest.mock import MagicMock
 
 import pytest
@@ -19,6 +20,9 @@ class Row:
         self.value = value
 
     def __getitem__(self, key):
+        return self.value
+
+    def attribute(self, key):
         return self.value
 
 
@@ -101,17 +105,125 @@ def test_get_layer_features_without_an_expression_matches_the_layer(server, laye
     assert layer.getFeatures.call_count == 1  # no second pass to count
 
 
-def test_distinct_values_are_sorted_before_the_slice(server, layer):
+def _qvariant(base_cls, value=None, *, is_null=False):
+    class _Variant(base_cls):
+        def isNull(self):
+            return is_null
+
+        def value(self):
+            return value
+
+    return _Variant()
+
+
+def test_distinct_values_are_sorted_before_the_slice(server, layer, features):
     fields = layer.fields.return_value
-    fields.indexOf.return_value = 0
+    fields.indexOf.return_value = 2
     fields.at.return_value.isNumeric.return_value = False
     values = [f"v{i:03d}" for i in range(60)]
-    layer.aggregate.side_effect = [(60, True), (list(reversed(values)), True)]
+    layer.getFeatures.return_value = [Row(v) for v in reversed(values)]
 
     stats = server.get_field_statistics("lid", "name")
 
+    assert stats["is_numeric"] is False
+    assert stats["count"] == 60
     assert stats["distinct_count"] == 60
     assert stats["distinct_values"] == values[:50]
+    assert layer.getFeatures.call_count == 1
+    layer.aggregate.assert_not_called()
+    req = features.QgsFeatureRequest.return_value
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    req.setSubsetOfAttributes.assert_called_once_with([2])
+
+
+def test_field_statistics_numeric_computes_all_stats_in_one_scan(server, layer, features):
+    fields = layer.fields.return_value
+    fields.indexOf.return_value = 3
+    fields.at.return_value.isNumeric.return_value = True
+    layer.getFeatures.return_value = [Row(10), Row(20), Row(30), Row(40)]
+
+    stats = server.get_field_statistics("lid", "value")
+
+    assert stats["is_numeric"] is True
+    assert stats["count"] == 4
+    assert stats["sum"] == 100
+    assert stats["mean"] == pytest.approx(25.0)
+    assert stats["min"] == 10
+    assert stats["max"] == 40
+    assert stats["stdev"] == pytest.approx(math.sqrt(125.0))
+    assert layer.getFeatures.call_count == 1
+    layer.aggregate.assert_not_called()
+    req = features.QgsFeatureRequest.return_value
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    req.setSubsetOfAttributes.assert_called_once_with([3])
+
+
+def test_field_statistics_skips_nulls_qvariants_booleans_and_nan(plugin_handlers, server, layer):
+    qvar = plugin_handlers.base.QVariant
+    fields = layer.fields.return_value
+    fields.indexOf.return_value = 0
+
+    fields.at.return_value.isNumeric.return_value = True
+    layer.getFeatures.return_value = [
+        Row(10),
+        Row(None),
+        Row(_qvariant(qvar, is_null=True)),
+        Row(_qvariant(qvar, 30)),
+        Row(True),
+        Row(False),
+        Row(float("nan")),
+        Row(20),
+    ]
+    num_stats = server.get_field_statistics("lid", "num")
+    assert num_stats["count"] == 3
+    assert num_stats["sum"] == 60
+    assert num_stats["mean"] == pytest.approx(20.0)
+    assert num_stats["min"] == 10
+    assert num_stats["max"] == 30
+    assert num_stats["stdev"] == pytest.approx(math.sqrt(200.0 / 3.0))
+
+    fields.at.return_value.isNumeric.return_value = False
+    layer.getFeatures.return_value = [
+        Row("b"),
+        Row(None),
+        Row(_qvariant(qvar, is_null=True)),
+        Row(_qvariant(qvar, "a")),
+        Row("b"),
+    ]
+    cat_stats = server.get_field_statistics("lid", "cat")
+    assert cat_stats == {
+        "is_numeric": False,
+        "count": 3,
+        "distinct_count": 2,
+        "distinct_values": ["a", "b"],
+    }
+
+
+def test_field_statistics_empty_and_all_null_columns(plugin_handlers, server, layer):
+    qvar = plugin_handlers.base.QVariant
+    fields = layer.fields.return_value
+    fields.indexOf.return_value = 0
+
+    fields.at.return_value.isNumeric.return_value = True
+    layer.getFeatures.return_value = []
+    assert server.get_field_statistics("lid", "num") == {"is_numeric": True, "count": 0}
+
+    layer.getFeatures.return_value = [
+        Row(None),
+        Row(_qvariant(qvar, is_null=True)),
+        Row(float("nan")),
+        Row(True),
+    ]
+    assert server.get_field_statistics("lid", "num") == {"is_numeric": True, "count": 0}
+
+    fields.at.return_value.isNumeric.return_value = False
+    layer.getFeatures.return_value = []
+    assert server.get_field_statistics("lid", "cat") == {
+        "is_numeric": False,
+        "count": 0,
+        "distinct_count": 0,
+        "distinct_values": [],
+    }
 
 
 def test_delete_features_reports_what_actually_went_away(server, layer):
