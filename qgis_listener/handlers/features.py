@@ -40,6 +40,7 @@ from ..compat import (
     GEOM_POLYGON,
     GEOM_UNKNOWN,
     LAYER_VECTOR,
+    REQ_EXACT_INTERSECT,
     WKB_NO_GEOMETRY,
     make_field,
 )
@@ -850,9 +851,14 @@ class FeatureHandlers:
         return {"fields": fields, "rows": rows, "count": len(rows), "truncated": truncated}
 
     def _identify_in_layer(self, layer, rect, to_ref, pt_geom, tolerance, limit):
-        """(hits, truncated) for *layer* in *rect*, compared in the point's CRS."""
+        """(hits, truncated) for *layer* in *rect*, compared in *pt_geom*'s CRS."""
+        request = QgsFeatureRequest()
+        request.setFilterRect(rect)
+        if tolerance == 0 and REQ_EXACT_INTERSECT is not None:
+            request.setFlags(REQ_EXACT_INTERSECT)
+        field_names = [f.name() for f in layer.fields()]
         feats = []
-        for feat in layer.getFeatures(QgsFeatureRequest().setFilterRect(rect)):
+        for feat in layer.getFeatures(request):
             geom = feat.geometry()
             if geom.isEmpty():
                 continue
@@ -871,7 +877,10 @@ class FeatureHandlers:
             if len(feats) >= limit:
                 # A hit past the limit: stop, and say the list is partial.
                 return feats, True
-            attrs = {f.name(): self._convert_attribute(feat[f.name()]) for f in layer.fields()}
+            attrs = {
+                name: self._convert_attribute(val)
+                for name, val in zip(field_names, feat.attributes())
+            }
             attrs["_fid"] = feat.id()
             feats.append(attrs)
         return feats, False
@@ -898,17 +907,29 @@ class FeatureHandlers:
             if layer is None or layer.type() != LAYER_VECTOR:
                 continue
             # The point and tolerance are in ref_crs; the features are in the
-            # layer's. Comparing them raw answered "nothing here" whenever the
-            # two differ, so search in layer CRS and compare in ref_crs.
-            to_project = QgsCoordinateTransform(layer.crs(), ref_crs, project)
-            reproject = layer.crs() != ref_crs and to_project.isValid()
+            # layer's. For exact point hits (tolerance == 0), transform the
+            # single query point into the layer's CRS once instead of cloning
+            # and reprojecting every candidate geometry. When tolerance > 0,
+            # keep comparisons in ref_crs so distance uses ref_crs units.
             try:
                 layer_rect = prefilter
-                if reproject:
-                    to_layer = QgsCoordinateTransform(ref_crs, layer.crs(), project)
-                    layer_rect = to_layer.transformBoundingBox(prefilter)
+                layer_pt = pt_geom
+                to_ref = None
+                if layer.crs() != ref_crs:
+                    if tolerance == 0:
+                        to_layer = QgsCoordinateTransform(ref_crs, layer.crs(), project)
+                        if to_layer.isValid():
+                            layer_rect = to_layer.transformBoundingBox(prefilter)
+                            layer_pt = QgsGeometry(pt_geom)
+                            layer_pt.transform(to_layer)
+                    else:
+                        to_project = QgsCoordinateTransform(layer.crs(), ref_crs, project)
+                        if to_project.isValid():
+                            to_layer = QgsCoordinateTransform(ref_crs, layer.crs(), project)
+                            layer_rect = to_layer.transformBoundingBox(prefilter)
+                            to_ref = to_project
                 feats, truncated = self._identify_in_layer(
-                    layer, layer_rect, to_project if reproject else None, pt_geom, tolerance, limit
+                    layer, layer_rect, to_ref, layer_pt, tolerance, limit
                 )
             except QgsCsException:
                 # The point lies outside what the layer's CRS can express; one

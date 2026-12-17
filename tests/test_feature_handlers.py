@@ -278,6 +278,7 @@ def identify(plugin_handlers, server, layer, features, monkeypatch):
     project = plugin_handlers.base.QgsProject.instance.return_value
     monkeypatch.setattr(features, "QgsProject", plugin_handlers.base.QgsProject)
     monkeypatch.setattr(features, "QgsCoordinateTransform", FakeTransform)
+    monkeypatch.setattr(features, "QgsFeatureRequest", MagicMock())
     monkeypatch.setattr(features, "QgsGeometry", MagicMock())
     project.crs.return_value = Crs("EPSG:3857")
     layer.fields.return_value = []
@@ -288,19 +289,80 @@ def identify(plugin_handlers, server, layer, features, monkeypatch):
 
 
 def test_identify_searches_a_layer_in_its_own_crs(identify):
-    """The point is project CRS; comparing it raw to layer coords found nothing."""
+    """With tolerance == 0, transform the query point once and enable ExactIntersect."""
     server, layer, features = identify
     layer.crs.return_value = Crs("EPSG:4326")
+    hit1, hit2 = MagicMock(), MagicMock()
+    for h in (hit1, hit2):
+        h.geometry.return_value.isEmpty.return_value = False
+        h.geometry.return_value.intersects.return_value = True
+    layer.getFeatures.return_value = [hit1, hit2]
 
     result = server.identify_features([250000.0, 6200000.0], layer_ids=["lid"])
 
-    rect = features.QgsFeatureRequest.return_value.setFilterRect.call_args[0][0]
+    request = features.QgsFeatureRequest.return_value
+    rect = request.setFilterRect.call_args[0][0]
     assert rect == ("rect", "EPSG:3857", "EPSG:4326"), "prefilter must be in layer CRS"
+    request.setFlags.assert_called_once_with(features.REQ_EXACT_INTERSECT)
+    # Only the single query point is cloned and transformed into layer CRS — never candidates.
+    features.QgsGeometry.assert_called_once_with(features.QgsGeometry.fromPointXY.return_value)
+    point_copy = features.QgsGeometry.return_value
+    point_copy.transform.assert_called_once()
+    (to_layer,) = point_copy.transform.call_args[0]
+    assert (to_layer.src, to_layer.dst) == ("EPSG:3857", "EPSG:4326")
+    hit1.geometry.return_value.intersects.assert_called_once_with(point_copy)
+    hit2.geometry.return_value.intersects.assert_called_once_with(point_copy)
+    assert result["crs"] == "EPSG:3857"
+    assert result["results"][0]["count"] == 2
+
+
+def test_identify_tolerance_reprojects_candidates_in_ref_crs(identify):
+    """With tolerance > 0, candidate geometries reproject to ref_crs for distance checks."""
+    server, layer, features = identify
+    layer.crs.return_value = Crs("EPSG:4326")
+    feat = layer.getFeatures.return_value[0]
+    features.QgsGeometry.return_value.distance.return_value = 5.0
+
+    result = server.identify_features([250000.0, 6200000.0], tolerance=10.0, layer_ids=["lid"])
+
+    request = features.QgsFeatureRequest.return_value
+    assert request.setFilterRect.call_args[0][0] == ("rect", "EPSG:3857", "EPSG:4326")
+    request.setFlags.assert_not_called()
+    features.QgsGeometry.assert_called_once_with(feat.geometry.return_value)
     copy = features.QgsGeometry.return_value
     (to_project,) = copy.transform.call_args[0]
     assert (to_project.src, to_project.dst) == ("EPSG:4326", "EPSG:3857")
-    assert result["crs"] == "EPSG:3857"
+    copy.distance.assert_called_once_with(features.QgsGeometry.fromPointXY.return_value)
     assert result["results"][0]["count"] == 1
+
+
+def test_identify_hoists_fields_and_reads_indexed_attributes(identify):
+    """layer.fields() is fetched once per layer and attributes are read by position."""
+    server, layer, _features = identify
+    layer.crs.return_value = Crs("EPSG:3857")
+    f_name, f_pop = MagicMock(), MagicMock()
+    f_name.name.return_value = "name"
+    f_pop.name.return_value = "pop"
+    layer.fields.return_value = [f_name, f_pop]
+    layer.fields.reset_mock()
+
+    hit1, hit2 = MagicMock(), MagicMock()
+    for feat, fid, vals in ((hit1, 1, ["Paris", 2161000]), (hit2, 2, ["Lyon", 516000])):
+        feat.geometry.return_value.isEmpty.return_value = False
+        feat.geometry.return_value.intersects.return_value = True
+        feat.id.return_value = fid
+        feat.attributes.return_value = vals
+    layer.getFeatures.return_value = [hit1, hit2]
+
+    result = server.identify_features([1.0, 2.0], layer_ids=["lid"])
+
+    layer.fields.assert_called_once()
+    hit1.__getitem__.assert_not_called()
+    hit2.__getitem__.assert_not_called()
+    assert result["results"][0]["features"] == [
+        {"name": "Paris", "pop": 2161000, "_fid": 1},
+        {"name": "Lyon", "pop": 516000, "_fid": 2},
+    ]
 
 
 def test_identify_same_crs_uses_the_point_as_is(identify):
@@ -310,6 +372,9 @@ def test_identify_same_crs_uses_the_point_as_is(identify):
     server.identify_features([1.0, 2.0], layer_ids=["lid"])
 
     features.QgsGeometry.return_value.transform.assert_not_called()
+    features.QgsFeatureRequest.return_value.setFlags.assert_called_once_with(
+        features.REQ_EXACT_INTERSECT
+    )
 
 
 class CsError(Exception):
@@ -332,6 +397,66 @@ def test_identify_skips_a_layer_the_point_cannot_reach(identify, monkeypatch):
 
     assert result["results"] == []
     assert result["skipped_layers"] == [{"layer_id": "lid", "reason": "point not transformable"}]
+
+
+def test_identify_skips_layer_when_point_transform_raises(identify, monkeypatch):
+    """A QgsCsException when transforming the query point skips the layer cleanly."""
+    server, layer, features = identify
+    monkeypatch.setattr(features, "QgsCsException", CsError)
+    layer.crs.return_value = Crs("EPSG:4326")
+    layer.id.return_value = "lid"
+    features.QgsGeometry.return_value.transform.side_effect = CsError("point transform")
+
+    result = server.identify_features([1.0, 2.0], layer_ids=["lid"])
+
+    assert result["results"] == []
+    assert result["skipped_layers"] == [{"layer_id": "lid", "reason": "point not transformable"}]
+
+
+def test_req_exact_intersect_resolves_across_qgis_versions(plugin_handlers):
+    """REQ_EXACT_INTERSECT resolves QGIS 4, 3.30+, and 3.28 enum spellings newest-first."""
+    import qgis_listener.compat as compat
+
+    assert compat.REQ_EXACT_INTERSECT is not None
+
+    class Qgis4:
+        class FeatureRequestFlag:
+            ExactIntersect = "qgis4-exact"
+
+    class ReqScoped:
+        class Flag:
+            ExactIntersect = "req-scoped-exact"
+
+    class ReqUnscoped:
+        ExactIntersect = "req-unscoped-exact"
+
+    class Empty:
+        pass
+
+    assert (
+        compat._enum(
+            (Qgis4, "FeatureRequestFlag.ExactIntersect"),
+            (ReqScoped, "Flag.ExactIntersect"),
+            (ReqUnscoped, "ExactIntersect"),
+        )
+        == "qgis4-exact"
+    )
+    assert (
+        compat._enum(
+            (Empty, "FeatureRequestFlag.ExactIntersect"),
+            (ReqScoped, "Flag.ExactIntersect"),
+            (ReqUnscoped, "ExactIntersect"),
+        )
+        == "req-scoped-exact"
+    )
+    assert (
+        compat._enum(
+            (Empty, "FeatureRequestFlag.ExactIntersect"),
+            (Empty, "Flag.ExactIntersect"),
+            (ReqUnscoped, "ExactIntersect"),
+        )
+        == "req-unscoped-exact"
+    )
 
 
 # --- set_layer_property -------------------------------------------------------

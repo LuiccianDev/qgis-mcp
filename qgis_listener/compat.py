@@ -21,6 +21,7 @@ from qgis.core import (
     QgsColorRampShader,
     QgsContrastEnhancement,
     QgsDataSourceUri,
+    QgsFeatureRequest,
     QgsField,
     QgsLayoutExporter,
     QgsMapLayer,
@@ -287,6 +288,13 @@ URI_SSL_VERIFY_CA = _enum(
 )
 URI_SSL_VERIFY_FULL = _enum(
     (QgsDataSourceUri, "SslMode.SslVerifyFull"), (QgsDataSourceUri, "SslVerifyFull")
+)
+
+# ── Feature request flags ────────────────────────────────────────────
+REQ_EXACT_INTERSECT = _enum(
+    (Qgis, "FeatureRequestFlag.ExactIntersect"),
+    (QgsFeatureRequest, "Flag.ExactIntersect"),
+    (QgsFeatureRequest, "ExactIntersect"),
 )
 
 # ── Vector layer export result ───────────────────────────────────────
