@@ -753,7 +753,9 @@ def test_null_attributes_is_a_command_error_not_an_attribute_error(server, layer
     from qgis_listener.errors import CommandError
 
     layer.fields.return_value.indexOf.return_value = 0
-    layer.getFeature.return_value.isValid.return_value = True
+    feat = MagicMock()
+    feat.id.return_value = 1
+    layer.getFeatures.return_value = [feat]
     item = {"attributes": None, "fid": 1} if key == "updates" else {"attributes": None}
 
     with pytest.raises(CommandError, match="attributes"):
@@ -878,9 +880,18 @@ def test_delete_features_uncounted_provider_falls_back_to_target_count(server, l
     layer.triggerRepaint.assert_called_once()
 
 
-def test_update_features_merges_duplicate_fids_and_repaints(server, layer):
+def _mock_features(*fids):
+    feats = []
+    for fid in fids:
+        feat = MagicMock()
+        feat.id.return_value = fid
+        feats.append(feat)
+    return feats
+
+
+def test_update_features_merges_duplicate_fids_and_repaints(server, layer, features):
     layer.isEditable.return_value = False
-    layer.getFeature.return_value.isValid.return_value = True
+    layer.getFeatures.return_value = _mock_features(7)
     layer.fields.return_value.indexOf.side_effect = lambda name: {"a": 0, "b": 1}[name]
     dp = layer.dataProvider.return_value
     dp.changeAttributeValues.return_value = True
@@ -895,6 +906,195 @@ def test_update_features_merges_duplicate_fids_and_repaints(server, layer):
     assert result["updated"] == 1
     dp.changeAttributeValues.assert_called_once_with({7: {0: 10, 1: 20}})
     layer.triggerRepaint.assert_called_once()
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+    request = features.QgsFeatureRequest.return_value
+    request.setFilterFids.assert_called_once_with([7])
+    request.setNoAttributes.assert_called_once_with()
+    request.setFlags.assert_called_once_with(features.REQ_NO_GEOMETRY)
+
+
+def test_update_features_batches_fid_validation_and_caches_field_indices(server, layer, features):
+    layer.isEditable.return_value = False
+    layer.getFeatures.return_value = _mock_features(1, 2, 3)
+    fields = MagicMock()
+    fields.indexOf.side_effect = lambda name: {"name": 0, "score": 1}[name]
+    layer.fields.return_value = fields
+    dp = layer.dataProvider.return_value
+    dp.changeAttributeValues.return_value = True
+
+    result = server.update_features(
+        "lid",
+        [
+            {"fid": 1, "attributes": {"name": "a", "score": 1}},
+            {"fid": 2, "attributes": {"name": "b", "score": 2}},
+            {"fid": 3, "attributes": {"name": "c"}},
+        ],
+    )
+
+    assert result == {"updated": 3, "buffered": False}
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+    layer.fields.assert_called_once()
+    assert fields.indexOf.call_count == 2
+    request = features.QgsFeatureRequest.return_value
+    request.setFilterFids.assert_called_once_with([1, 2, 3])
+    request.setNoAttributes.assert_called_once_with()
+    request.setFlags.assert_called_once_with(features.REQ_NO_GEOMETRY)
+    dp.changeAttributeValues.assert_called_once_with(
+        {1: {0: "a", 1: 1}, 2: {0: "b", 1: 2}, 3: {0: "c"}}
+    )
+
+
+def test_update_features_missing_fid_raises_command_error(server, layer):
+    from qgis_listener.errors import CommandError
+
+    layer.getFeatures.return_value = _mock_features(1)
+    layer.fields.return_value.indexOf.return_value = 0
+
+    with pytest.raises(CommandError, match="Update 1: no feature with fid 99 in layer"):
+        server.update_features(
+            "lid",
+            [
+                {"fid": 1, "attributes": {"a": 1}},
+                {"fid": 99, "attributes": {"a": 2}},
+            ],
+        )
+
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+
+
+def test_update_features_preserves_earlier_attribute_error_before_later_missing_fid(server, layer):
+    from qgis_listener.errors import CommandError
+
+    layer.getFeatures.return_value = _mock_features(1)
+    layer.fields.return_value.indexOf.return_value = -1
+    layer.fields.return_value.__iter__.return_value = iter([])
+
+    with pytest.raises(CommandError, match="Update 0: no field 'missing' in layer"):
+        server.update_features(
+            "lid",
+            [
+                {"fid": 1, "attributes": {"missing": 1}},
+                {"fid": 99, "attributes": {"missing": 2}},
+            ],
+        )
+
+
+def test_update_features_empty_updates_skips_provider_query(server, layer):
+    layer.isEditable.return_value = False
+
+    result = server.update_features("lid", [])
+
+    assert result == {"updated": 0, "buffered": False}
+    layer.getFeatures.assert_not_called()
+    layer.getFeature.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
+
+
+def test_update_feature_geometry_batches_fid_validation_and_deduplicates_fids(
+    server, layer, features, monkeypatch
+):
+    geom_cls = MagicMock()
+    geom_cls.fromWkt.side_effect = lambda wkt: MagicMock(isNull=lambda: False, wkt=wkt)
+    monkeypatch.setattr(features, "QgsGeometry", geom_cls)
+    layer.isEditable.return_value = False
+    layer.getFeatures.return_value = _mock_features(1, 2)
+    dp = layer.dataProvider.return_value
+    dp.changeGeometryValues.return_value = True
+
+    result = server.update_feature_geometry(
+        "lid",
+        [
+            {"fid": 1, "geometry_wkt": "POINT(0 0)"},
+            {"fid": 2, "geometry_wkt": "POINT(1 1)"},
+            {"fid": 1, "geometry_wkt": "POINT(2 2)"},
+        ],
+    )
+
+    assert result == {"updated": 2, "buffered": False}
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+    request = features.QgsFeatureRequest.return_value
+    request.setFilterFids.assert_called_once_with([1, 2])
+    request.setNoAttributes.assert_called_once_with()
+    request.setFlags.assert_called_once_with(features.REQ_NO_GEOMETRY)
+    geom_map = dp.changeGeometryValues.call_args[0][0]
+    assert set(geom_map) == {1, 2}
+    assert geom_map[1].wkt == "POINT(2 2)"
+    layer.updateExtents.assert_called_once()
+    layer.triggerRepaint.assert_called_once()
+
+
+def test_update_feature_geometry_missing_fid_raises_command_error(
+    server, layer, features, monkeypatch
+):
+    from qgis_listener.errors import CommandError
+
+    geom_cls = MagicMock()
+    geom_cls.fromWkt.return_value.isNull.return_value = False
+    monkeypatch.setattr(features, "QgsGeometry", geom_cls)
+    layer.getFeatures.return_value = _mock_features(1)
+
+    with pytest.raises(CommandError, match="Update 1: no feature with fid 42 in layer"):
+        server.update_feature_geometry(
+            "lid",
+            [
+                {"fid": 1, "geometry_wkt": "POINT(0 0)"},
+                {"fid": 42, "geometry_wkt": "POINT(1 1)"},
+            ],
+        )
+
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+
+
+def test_update_feature_geometry_preserves_earlier_wkt_error_before_later_missing_fid(
+    server, layer, features, monkeypatch
+):
+    from qgis_listener.errors import CommandError
+
+    geom_cls = MagicMock()
+    geom_cls.fromWkt.return_value.isNull.return_value = True
+    monkeypatch.setattr(features, "QgsGeometry", geom_cls)
+    layer.getFeatures.return_value = _mock_features(1)
+
+    with pytest.raises(CommandError, match="Update 0: invalid geometry_wkt"):
+        server.update_feature_geometry(
+            "lid",
+            [
+                {"fid": 1, "geometry_wkt": "NOT_A_WKT"},
+                {"fid": 42, "geometry_wkt": "POINT(1 1)"},
+            ],
+        )
+
+
+def test_update_feature_geometry_empty_updates_skips_provider_query(server, layer):
+    layer.isEditable.return_value = False
+
+    result = server.update_feature_geometry("lid", [])
+
+    assert result == {"updated": 0, "buffered": False}
+    layer.getFeatures.assert_not_called()
+    layer.getFeature.assert_not_called()
+    layer.updateExtents.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
+
+
+def test_fetch_existing_fids_skips_set_flags_when_req_no_geometry_unresolved(
+    server, layer, features, monkeypatch
+):
+    monkeypatch.setattr(features, "REQ_NO_GEOMETRY", None)
+    layer.getFeatures.return_value = _mock_features(5)
+
+    existing = server._fetch_existing_fids(layer, [5, 5])
+
+    assert existing == {5}
+    request = features.QgsFeatureRequest.return_value
+    request.setFilterFids.assert_called_once_with([5])
+    request.setNoAttributes.assert_called_once_with()
+    request.setFlags.assert_not_called()
 
 
 def test_add_features_calls_trigger_repaint(server, layer, plugin_handlers, monkeypatch):

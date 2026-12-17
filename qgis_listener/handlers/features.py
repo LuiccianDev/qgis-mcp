@@ -40,6 +40,7 @@ from ..compat import (
     GEOM_POLYGON,
     GEOM_UNKNOWN,
     LAYER_VECTOR,
+    REQ_NO_GEOMETRY,
     WKB_NO_GEOMETRY,
     make_field,
 )
@@ -316,29 +317,53 @@ class FeatureHandlers:
             warnings.append(f"Feature {i}: 2D geometry on a layer with Z; Z is not set")
         return warnings
 
+    @staticmethod
+    def _fetch_existing_fids(layer, fids):
+        """Return the subset of *fids* present in *layer* using one batched query."""
+        unique_fids = list(dict.fromkeys(fids))
+        if not unique_fids:
+            return set()
+        request = QgsFeatureRequest()
+        request.setFilterFids(unique_fids)
+        request.setNoAttributes()
+        if REQ_NO_GEOMETRY is not None:
+            request.setFlags(REQ_NO_GEOMETRY)
+        return {feat.id() for feat in layer.getFeatures(request)}
+
+    @staticmethod
+    def _resolve_field_index(fields, cache, field_name, label):
+        """Return the cached index of *field_name* in *fields*, or raise CommandError."""
+        idx = cache.get(field_name)
+        if idx is None:
+            idx = fields.indexOf(field_name)
+            if idx < 0:
+                names = [fld.name() for fld in fields]
+                raise CommandError(f"{label}: no field '{field_name}' in layer (fields: {names})")
+            cache[field_name] = idx
+        return idx
+
     @command
     def update_features(self, layer_id, updates, **kwargs):
         if not isinstance(updates, list):
             raise CommandError("updates must be a list")
         layer = self._get_vector_layer(layer_id)
-        attr_map = {}
         for i, upd in enumerate(updates):
             self._check_item_keys(
                 upd, ("fid", "attributes"), required=("fid",), label=f"Update {i}"
             )
+        existing_fids = self._fetch_existing_fids(layer, [upd["fid"] for upd in updates])
+        fields = layer.fields()
+        field_indices = {}
+        attr_map = {}
+        for i, upd in enumerate(updates):
             fid = upd["fid"]
-            if not layer.getFeature(fid).isValid():
+            if fid not in existing_fids:
                 raise CommandError(f"Update {i}: no feature with fid {fid} in layer")
             attrs = self._attributes_dict(upd, f"Update {i}")
-            field_map = {}
-            for field_name, value in attrs.items():
-                idx = layer.fields().indexOf(field_name)
-                if idx < 0:
-                    names = [fld.name() for fld in layer.fields()]
-                    raise CommandError(
-                        f"Update {i}: no field '{field_name}' in layer (fields: {names})"
-                    )
-                field_map[idx] = value
+            field_map = {
+                self._resolve_field_index(fields, field_indices, field_name, f"Update {i}"): value
+                for field_name, value in attrs.items()
+            }
             if field_map:
                 attr_map.setdefault(fid, {}).update(field_map)
 
@@ -490,7 +515,6 @@ class FeatureHandlers:
         if not isinstance(updates, list):
             raise CommandError("updates must be a list")
         layer = self._get_vector_layer(layer_id)
-        geom_map = {}
         for i, upd in enumerate(updates):
             self._check_item_keys(
                 upd,
@@ -498,8 +522,11 @@ class FeatureHandlers:
                 required=("fid", "geometry_wkt"),
                 label=f"Update {i}",
             )
+        existing_fids = self._fetch_existing_fids(layer, [upd["fid"] for upd in updates])
+        geom_map = {}
+        for i, upd in enumerate(updates):
             fid = upd["fid"]
-            if not layer.getFeature(fid).isValid():
+            if fid not in existing_fids:
                 raise CommandError(f"Update {i}: no feature with fid {fid} in layer")
             geom = QgsGeometry.fromWkt(upd["geometry_wkt"])
             if geom.isNull():
