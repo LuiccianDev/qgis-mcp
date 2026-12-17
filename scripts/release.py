@@ -13,6 +13,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+WORKFLOW_USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*(.+?)\s*$")
+ACTION_PIN_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
 
 def normalize_version(raw: str) -> str:
@@ -71,6 +73,40 @@ def verify_repo_versions(
         "metadata_version": meta_ver,
         "tag": f"v{py_ver}",
     }
+
+
+def verify_workflow_action_pins(repo_root: Path = REPO_ROOT) -> int:
+    """Verify every non-local GitHub Action `uses:` in .github/workflows/ is pinned to a 40-hex SHA."""
+    workflows_dir = repo_root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return 0
+
+    workflow_files = sorted(
+        p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+    )
+    unpinned: list[str] = []
+    pinned_count = 0
+
+    for wf in workflow_files:
+        rel = wf.relative_to(repo_root).as_posix()
+        for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), start=1):
+            match = WORKFLOW_USES_RE.match(line)
+            if not match:
+                continue
+            ref = match.group(1).split("#", 1)[0].strip().strip("'\"")
+            if ref.startswith("./"):
+                continue
+            if not ACTION_PIN_RE.match(ref):
+                unpinned.append(f"{rel}:{lineno}: {ref}")
+            else:
+                pinned_count += 1
+
+    if unpinned:
+        details = "\n  ".join(unpinned)
+        raise ValueError(
+            "Unpinned GitHub Actions detected (expected 40-char commit SHA):\n  " + details
+        )
+    return pinned_count
 
 
 def _update_pyproject_version(path: Path, new_version: str) -> None:
@@ -163,7 +199,9 @@ def _create_git_tag(repo_root: Path, tag: str, dry_run: bool = False) -> None:
 def _build_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Validate, bump, build, and tag releases.")
     parser.add_argument(
-        "--check", action="store_true", help="Verify repo versions & CHANGELOG sync"
+        "--check",
+        action="store_true",
+        help="Verify repo versions, CHANGELOG sync, and pinned workflow actions",
     )
     parser.add_argument("--expect-tag", help="Verify version matches this tag (e.g. v0.1.0)")
     parser.add_argument("--set-version", help="Bump version across pyproject/metadata/CHANGELOG")
@@ -208,7 +246,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Updated repository version to {info['version']} (tag {info['tag']})")
         else:
             info = verify_repo_versions(REPO_ROOT, expect_tag=args.expect_tag)
-            print(f"Verified version {info['version']} (tag {info['tag']})")
+            pinned = verify_workflow_action_pins(REPO_ROOT)
+            print(
+                f"Verified version {info['version']} (tag {info['tag']})"
+                f" and {pinned} pinned workflow actions"
+            )
 
         if args.build:
             if str(REPO_ROOT) not in sys.path:
