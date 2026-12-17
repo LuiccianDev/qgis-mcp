@@ -174,14 +174,20 @@ class HandlerBase:
 
     @staticmethod
     def _validate_local_picture_path(path):
-        """Require a local filesystem path for layout pictures, rejecting URL schemes."""
+        """Require a local filesystem path for layout pictures, rejecting URLs and UNC paths."""
         if (
             not isinstance(path, str)
             or not path.strip()
             or any(c in path for c in ("\r", "\n", "\x00"))
         ):
             raise CommandError("Invalid picture path")
-        parsed = urlsplit(path.strip())
+        stripped = path.strip()
+        normalized = stripped.replace("\\", "/")
+        if normalized.startswith("//"):
+            raise CommandError(
+                "Layout picture path must be a local file path, not a remote URL or URI"
+            )
+        parsed = urlsplit(normalized)
         # Single-letter schemes are Windows drive prefixes (e.g. C:\logo.svg).
         if len(parsed.scheme) > 1 or (not parsed.scheme and parsed.netloc):
             raise CommandError(
@@ -368,6 +374,7 @@ class HandlerBase:
         context = QgsExpressionContext(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
         if not expr.prepare(context) or expr.hasEvalError():
             raise CommandError(f"Expression error: {expr.evalErrorString()}")
+        return expr
 
     @staticmethod
     def _pick(mapping, key, label):

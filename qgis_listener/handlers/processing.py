@@ -37,7 +37,7 @@ from qgis.core import (
     QgsProcessingParameterVectorLayer,
     QgsProject,
 )
-from qgis.PyQt.QtCore import QPointF
+from qgis.PyQt.QtCore import QPointF, QVariant
 
 from ..compat import (
     LAYER_RASTER,
@@ -47,6 +47,7 @@ from ..compat import (
     PROC_FILE_FOLDER,
     PROC_NUM_INTEGER,
     PROCESSING_OPTIONAL,
+    RASTER_IDENTIFY_VALUE,
 )
 from ..errors import CommandError
 from ..handlers.base import ResponsiveFeedback, _ResponsiveMixin
@@ -1423,6 +1424,44 @@ class ProcessingHandlers:
         r, warnings = self._run_alg_with_warnings("native:zonalstatisticsfb", params)
         return {**self._register_output(r["OUTPUT"], "zonal_stats"), **warnings}
 
+    @staticmethod
+    def _empty_raster_sample(px, py, band, band_count):
+        """Build an out-of-extent sample payload with None values."""
+        sample = {"x": px, "y": py, "outside_extent": True}
+        if band is not None:
+            sample.update({"band": band, "value": None})
+        else:
+            sample["values"] = dict.fromkeys(range(1, band_count + 1))
+        return sample
+
+    @staticmethod
+    def _normalize_raster_value(val):
+        """Normalize nodata representations (None, NaN, null QVariant) to None."""
+        if isinstance(val, QVariant):
+            if val.isNull():
+                return None
+            val = val.value()
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            return None
+        return val
+
+    @classmethod
+    def _sample_all_bands(cls, dp, p, band_count):
+        """Sample all bands at an in-extent point via identify(), falling back to sample()."""
+        if RASTER_IDENTIFY_VALUE is not None:
+            res = dp.identify(p, RASTER_IDENTIFY_VALUE)
+            if res is not None and res.isValid():
+                identified = res.results() or {}
+                return {
+                    b: cls._normalize_raster_value(identified.get(b))
+                    for b in range(1, band_count + 1)
+                }
+        vals = {}
+        for b in range(1, band_count + 1):
+            v, ok = dp.sample(p, b)
+            vals[b] = v if ok else None
+        return vals
+
     @command
     def sample_raster_values(self, raster_layer, points, band=None, crs=None, **kwargs):
         """Sample raster values at points [[x, y], ...], in *crs* or the raster's CRS."""
@@ -1438,8 +1477,10 @@ class ProcessingHandlers:
         # sample() answers (nan, False) alike for nodata, a point off the raster
         # and a band that does not exist, so the last two are told apart here:
         # a wrong band is refused, and each point says whether it was outside.
-        if band is not None and not 1 <= int(band) <= layer.bandCount():
-            raise CommandError(f"Band {band} out of range: the raster has {layer.bandCount()}")
+        band_count = layer.bandCount()
+        band_num = int(band) if band is not None else None
+        if band_num is not None and not 1 <= band_num <= band_count:
+            raise CommandError(f"Band {band} out of range: the raster has {band_count}")
         extent = layer.extent()
         results = []
         for pt in points:
@@ -1451,24 +1492,19 @@ class ProcessingHandlers:
                 except QgsCsException:
                     # Off what the raster's CRS can express: no value, and the
                     # rest of the points still sampled.
-                    failed = {"x": px, "y": py, "outside_extent": True}
-                    if band is not None:
-                        failed.update({"band": int(band), "value": None})
-                    else:
-                        failed["values"] = dict.fromkeys(range(1, layer.bandCount() + 1))
+                    failed = self._empty_raster_sample(px, py, band_num, band_count)
                     failed["transform_failed"] = True
                     results.append(failed)
                     continue
-            sample = {"x": px, "y": py, "outside_extent": not extent.contains(p)}
-            if band is not None:
-                val, ok = dp.sample(p, int(band))
-                sample.update({"band": int(band), "value": val if ok else None})
+            if not extent.contains(p):
+                results.append(self._empty_raster_sample(px, py, band_num, band_count))
+                continue
+            sample = {"x": px, "y": py, "outside_extent": False}
+            if band_num is not None:
+                val, ok = dp.sample(p, band_num)
+                sample.update({"band": band_num, "value": val if ok else None})
             else:
-                vals = {}
-                for b in range(1, layer.bandCount() + 1):
-                    v, ok = dp.sample(p, b)
-                    vals[b] = v if ok else None
-                sample["values"] = vals
+                sample["values"] = self._sample_all_bands(dp, p, band_count)
             results.append(sample)
         # Points in another CRS than the one read in all land outside, which
         # outside_extent and this make visible.
