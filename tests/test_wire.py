@@ -204,6 +204,16 @@ def test_plugin_and_client_batch_blocklists_match():
     assert {"run_model", "create_processing_model"} <= BATCH_BLOCKED_COMMANDS
 
 
+def test_plugin_and_client_payload_caps_match():
+    """Both sides must agree on inbound request and outbound response size caps."""
+    import qgis_mcp.protocol as client_protocol
+
+    assert wire.MAX_MESSAGE_SIZE == client_protocol.MAX_MESSAGE_SIZE == 10 * 1024 * 1024
+    assert wire.MAX_RESPONSE_SIZE == client_protocol.MAX_RESPONSE_SIZE == 64 * 1024 * 1024
+    assert wire.MAX_RESPONSE_SIZE == wire.MAX_OUTBOUND_BYTES
+    assert QgisMCPClient._MAX_RESPONSE_SIZE == client_protocol.MAX_RESPONSE_SIZE
+
+
 def test_plugin_and_client_high_risk_algorithm_classifiers_match():
     """Both sides must classify the exact same algorithms and batch entries as high-risk."""
     import qgis_mcp.protocol as client_protocol

@@ -16,9 +16,14 @@ from qgis_mcp.protocol import (
     DEFAULT_PORT,
     HEADER_STRUCT,
     MAX_MESSAGE_SIZE,
+    MAX_RESPONSE_SIZE,
     RECV_CHUNK_SIZE,
     TIMEOUT_DEFAULT,
     CommandTimeout,
+    FramingError,
+    PayloadTooLargeError,
+    ProtocolError,
+    SerializationError,
     get_auth_token,
     get_client_version,
     get_install_info,
@@ -73,9 +78,8 @@ class QgisMCPClient:
             self.socket = None
             self._current_timeout = None
 
-    # The plugin refuses to frame anything larger, so a bigger cap here would
-    # only describe messages that cannot arrive.
-    _MAX_RESPONSE_SIZE = MAX_MESSAGE_SIZE
+    # Aligned with the plugin's MAX_RESPONSE_SIZE / MAX_OUTBOUND_BYTES (64 MB).
+    _MAX_RESPONSE_SIZE = MAX_RESPONSE_SIZE
 
     def _recv_exact(self, n):
         """Read exactly n bytes from the socket.
@@ -86,7 +90,10 @@ class QgisMCPClient:
         similar to the extend approach on loopback.
         """
         if n > self._MAX_RESPONSE_SIZE:
-            raise ValueError(f"Response too large: {n} bytes (max {self._MAX_RESPONSE_SIZE})")
+            raise PayloadTooLargeError(
+                f"Response too large: {n} bytes (max {self._MAX_RESPONSE_SIZE} bytes)",
+                reset_connection=True,
+            )
         buf = bytearray(n)
         view = memoryview(buf)
         pos = 0
@@ -123,21 +130,42 @@ class QgisMCPClient:
             command["token"] = token
         return command
 
+    @staticmethod
+    def _encode_command(command):
+        """Serialize *command* to UTF-8 JSON bytes and enforce ``MAX_MESSAGE_SIZE``."""
+        try:
+            data = json.dumps(command).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as err:
+            raise SerializationError(
+                f"Command {command.get('type')!r} is not JSON serializable: {err}"
+            ) from err
+        if len(data) > MAX_MESSAGE_SIZE:
+            raise PayloadTooLargeError(
+                f"Request too large: {len(data)} bytes (max {MAX_MESSAGE_SIZE} bytes)",
+                reset_connection=False,
+            )
+        return data
+
     def _send_and_recv_frame(self, command, timeout):
         """Serialize, frame-send, and frame-read a single JSON command exchange."""
-        data = json.dumps(command).encode("utf-8")
+        data = self._encode_command(command)
         header = HEADER_STRUCT.pack(len(data))
         # Arm the timeout before sends as well as reads so a stalled sendall raises TimeoutError.
         self._set_timeout(timeout)
         self.socket.sendall(header)
         self.socket.sendall(data)
 
-        resp_header = self._recv_exact(4)
+        resp_header = self._recv_exact(HEADER_STRUCT.size)
         resp_len = HEADER_STRUCT.unpack(resp_header)[0]
         resp_data = self._recv_exact(resp_len)
 
         self._set_timeout(None)
-        return json.loads(resp_data)
+        try:
+            return json.loads(resp_data)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as err:
+            raise FramingError(
+                f"Invalid JSON response from {self.host}:{self.port}: {err}"
+            ) from err
 
     def send_command(self, command_type, params=None, timeout=TIMEOUT_DEFAULT):
         """Send a command over the connected socket and return the parsed JSON response."""
@@ -154,14 +182,10 @@ class QgisMCPClient:
             logger.warning("Socket operation timed out after %ds", timeout)
             self.disconnect()
             raise CommandTimeout(f"Socket operation timed out after {timeout}s") from err
-        except ValueError as err:
-            self.disconnect()
-            raise ConnectionError(
-                f"Protocol framing error from {self.host}:{self.port}, connection reset. "
-                "Whatever answered there does not speak the QGIS MCP protocol; another "
-                "program may hold the port. Give the QGIS plugin its own port (the "
-                "dropdown next to its toolbar button) and set QGIS_MCP_PORT to match."
-            ) from err
+        except ProtocolError as err:
+            if err.reset_connection:
+                self.disconnect()
+            raise
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionError):
             self.disconnect()
             raise  # Let callers handle reconnection

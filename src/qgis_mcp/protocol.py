@@ -20,7 +20,8 @@ DEFAULT_PORT = 9878
 TIMEOUT_DEFAULT = 30  # seconds - most tool commands
 TIMEOUT_LONG = 60  # seconds - execute_processing, render_map, execute_code, batch
 RECV_CHUNK_SIZE = 65536  # bytes per recv/recv_into call
-MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB - plugin-side buffer/message limit
+MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB - plugin-side inbound request limit
+MAX_RESPONSE_SIZE = 64 * 1024 * 1024  # 64 MB - shared outbound/inbound response limit
 HEADER_STRUCT = struct.Struct(">I")  # 4-byte big-endian uint32 length prefix
 
 BATCH_BLOCKED_COMMANDS = frozenset(
@@ -131,6 +132,41 @@ class CommandTimeout(ConnectionError):
     to reach QGIS leaves nothing behind, while abandoning a response leaves the
     command running in QGIS. Retrying the second kind runs it twice.
     """
+
+
+class ProtocolError(Exception):
+    """Base class for non-retryable wire/protocol errors in the socket client.
+
+    Deliberately does not inherit from ``ConnectionError`` or ``OSError`` so
+    transport retry loops never re-execute commands on serialization bugs,
+    oversized payloads, or corrupt framing.
+
+    ``reset_connection`` is ``True`` when the error occurred after bytes were
+    exchanged on the stream and unread/corrupt data may remain, signaling that
+    the socket must be closed and invalidated.
+    """
+
+    def __init__(self, message, *, reset_connection=False):
+        super().__init__(message)
+        self.reset_connection = reset_connection
+
+
+class SerializationError(ProtocolError):
+    """Local JSON serialization failed before any bytes were written to the socket."""
+
+    def __init__(self, message):
+        super().__init__(message, reset_connection=False)
+
+
+class PayloadTooLargeError(ProtocolError):
+    """A request exceeded ``MAX_MESSAGE_SIZE`` or a response exceeded ``MAX_RESPONSE_SIZE``."""
+
+
+class FramingError(ProtocolError):
+    """Inbound response bytes could not be decoded as a valid framed JSON message."""
+
+    def __init__(self, message):
+        super().__init__(message, reset_connection=True)
 
 
 def get_auth_token():

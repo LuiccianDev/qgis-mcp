@@ -1244,3 +1244,46 @@ def test_benign_setting_keys_work_in_get_set_and_batch(server, monkeypatch, beni
     assert batch_resp["status"] == "success"
     assert batch_resp["result"][0]["status"] == "success"
     assert batch_resp["result"][0]["result"]["value"] == "false"
+
+
+def test_read_frames_accepts_exact_max_message_size_and_rejects_one_byte_over(
+    server, server_module, peer, monkeypatch
+):
+    """_read_frames accounts for the 4-byte length prefix, allowing exact MAX_MESSAGE_SIZE."""
+    (ours,) = server.clients
+    cap = 1024
+    monkeypatch.setattr(server_module, "MAX_MESSAGE_SIZE", cap)
+
+    exact_payload = b"a" * cap
+    exact_frame = server_module.HEADER_STRUCT.pack(len(exact_payload)) + exact_payload
+    assert len(exact_frame) == cap + 4
+    frames = list(server._read_frames(ours, exact_frame))
+    assert frames == [exact_payload]
+    assert bytes(server.clients[ours]) == b""
+
+    # One byte over MAX_MESSAGE_SIZE in a single chunk is rejected.
+    oversized_payload = b"b" * (cap + 1)
+    oversized_frame = server_module.HEADER_STRUCT.pack(len(oversized_payload)) + oversized_payload
+    with pytest.raises(ValueError, match="Buffer exceeded"):
+        list(server._read_frames(ours, oversized_frame))
+
+    # Reset buffer and verify header-only chunk declaring MAX_MESSAGE_SIZE + 1 is also rejected.
+    server.clients[ours].clear()
+    with pytest.raises(ValueError, match="Message too large"):
+        list(server._read_frames(ours, server_module.HEADER_STRUCT.pack(cap + 1)))
+
+
+def test_send_response_returns_structured_error_when_exceeding_max_response_size(
+    server, server_module, peer, monkeypatch
+):
+    """Oversized responses return a structured error instead of framing past MAX_RESPONSE_SIZE."""
+    (ours,) = server.clients
+    monkeypatch.setattr(server_module, "MAX_RESPONSE_SIZE", 256)
+
+    server._send_response(ours, {"status": "success", "result": {"blob": "X" * 500}})
+
+    reply = _read_frame(peer)
+    assert reply["status"] == "error"
+    assert "Response too large" in reply["message"]
+    assert "max 256 bytes" in reply["message"]
+    assert ours in server.clients

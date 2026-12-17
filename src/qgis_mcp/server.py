@@ -48,6 +48,7 @@ from qgis_mcp.helpers import (
     TIMEOUT_DEFAULT,
     TIMEOUT_LONG,
     CommandTimeout,
+    ProtocolError,
     ToolError,
     code_failure_message,
     enrich_diagnose,
@@ -271,21 +272,26 @@ def get_qgis_connection(instance: str = DEFAULT_INSTANCE) -> QgisMCPClient:
     """
     conn = _qgis_connections.get(instance)
     if conn is not None:
-        now = time.monotonic()
-        if now - _connection_validated_at.get(instance, 0.0) < _CONNECTION_TTL:
-            return conn
-        try:
-            conn.socket.getpeername()
-            _connection_validated_at[instance] = now
-            return conn
-        except Exception:
-            logger.warning(
-                "Existing connection to instance %r is no longer valid, reconnecting", instance
-            )
-            with contextlib.suppress(Exception):
-                conn.disconnect()
+        if conn.socket is None:
             _qgis_connections.pop(instance, None)
             _connection_validated_at.pop(instance, None)
+        else:
+            now = time.monotonic()
+            if now - _connection_validated_at.get(instance, 0.0) < _CONNECTION_TTL:
+                return conn
+            try:
+                conn.socket.getpeername()
+                _connection_validated_at[instance] = now
+                return conn
+            except Exception:
+                logger.warning(
+                    "Existing connection to instance %r is no longer valid, reconnecting",
+                    instance,
+                )
+                with contextlib.suppress(Exception):
+                    conn.disconnect()
+                _qgis_connections.pop(instance, None)
+                _connection_validated_at.pop(instance, None)
 
     instances = get_instances()
     if instance not in instances:
@@ -498,6 +504,10 @@ def _send_sync(
                 result = qgis.send_command(command_type, params, timeout=timeout)
                 _first_connected.add(name)
                 break
+            except ProtocolError as exc:
+                if exc.reset_connection:
+                    _invalidate_connection(name)
+                raise
             except _CONNECTION_ERRORS as exc:
                 last_exc = exc
                 _handle_send_error(exc, command_type, name, attempt, max_retries, delays)
@@ -505,17 +515,18 @@ def _send_sync(
             raise last_exc  # type: ignore[misc]  # unreachable, but satisfies type checker
 
     if not result or result.get("status") == "error":
-        raise ToolError(result.get("message", "Command failed") if result else "No response")
+        message = result.get("message", "Command failed") if result else "No response"
+        raise ToolError(_format_error_with_hint(message))
     return result.get("result", {})
 
 
 def _get_error_hint(message: str) -> str | None:
     """Return a helpful hint based on common QGIS/MCP error messages."""
     msg = message.lower()
-    if "not found" in msg and "layer" in msg:
-        return "Try calling 'get_layers' to see all valid layer IDs."
     if "field" in msg and "not found" in msg:
         return "Check the layer schema using 'qgis://layers/{layer_id}/schema'."
+    if "not found" in msg and "layer" in msg:
+        return "Try calling 'get_layers' to see all valid layer IDs."
     if "crs" in msg or "projection" in msg:
         return "Verify CRS strings (e.g., 'EPSG:4326') or use 'transform_coordinates'."
     if "connection" in msg or "refused" in msg:
@@ -523,6 +534,17 @@ def _get_error_hint(message: str) -> str | None:
     if "timeout" in msg:
         return "The operation took too long. For large renders or processing, this is expected."
     return None
+
+
+def _format_error_with_hint(message: str) -> str:
+    """Append a matching recovery hint unless one is already present."""
+    if "\n\nHINT: " in message:
+        return message
+    hint = _get_error_hint(message)
+    if hint:
+        logger.warning(f"Error hint added for: {message}")
+        return f"{message}\n\nHINT: {hint}"
+    return message
 
 
 async def _send(
@@ -550,17 +572,17 @@ async def _send(
                     )
                     await asyncio.sleep(delay)
             raise last_exc  # type: ignore[misc]  # unreachable, but satisfies type checker
-    except ToolError:
+    except ToolError as exc:
+        message = str(exc) or type(exc).__name__
+        formatted = _format_error_with_hint(message)
+        if formatted != message:
+            raise ToolError(formatted) from exc
         raise
     except Exception as exc:
         # mcp >= 2.1 masks every non-ToolError to "Error executing tool <name>", so
         # a bad instance name or a dropped socket would reach the user as nothing.
         message = str(exc) or type(exc).__name__
-        hint = _get_error_hint(message)
-        if hint:
-            logger.warning(f"Error hint added for: {message}")
-            raise ToolError(f"{message}\n\nHINT: {hint}") from exc
-        raise ToolError(message) from exc
+        raise ToolError(_format_error_with_hint(message)) from exc
 
 
 # ---------------------------------------------------------------------------

@@ -413,3 +413,164 @@ def test_streamable_http_refuses_to_proxy_an_active_shared_token_by_default(monk
     monkeypatch.delenv("QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP", raising=False)
     with pytest.raises(ToolError, match="streamable-http"):
         _send_sync("ping")
+
+
+def test_oversized_request_raises_non_retryable_and_keeps_socket_open(connected, monkeypatch):
+    """Oversized requests fail before socket writes, keep the socket open, and never retry."""
+    from qgis_mcp import client as client_mod
+    from qgis_mcp.protocol import PayloadTooLargeError
+
+    monkeypatch.setattr(client_mod, "MAX_MESSAGE_SIZE", 256)
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+
+    with pytest.raises(PayloadTooLargeError, match="Request too large"):
+        client.send_command("ping", {"blob": "x" * 500})
+
+    # Socket was never written to and remains open.
+    sock.sendall.assert_not_called()
+    sock.close.assert_not_called()
+    assert client.socket is sock
+
+    # _send_sync executes send_command once with zero retries and preserves the pooled socket.
+    connected("default")
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+        patch("qgis_mcp.server._invalidate_connection") as mock_invalidate,
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+        patch.object(client, "send_command", wraps=client.send_command) as spy_send,
+        pytest.raises(PayloadTooLargeError, match="Request too large"),
+    ):
+        _send_sync("ping", {"blob": "x" * 500})
+
+    assert spy_send.call_count == 1
+    mock_sleep.assert_not_called()
+    mock_invalidate.assert_not_called()
+    assert client.socket is sock
+
+
+def test_local_serialization_error_raises_non_retryable_and_keeps_socket_open(connected):
+    """Local json.dumps failures raise SerializationError, keep socket open, and never retry."""
+    from qgis_mcp.protocol import SerializationError
+
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+
+    with pytest.raises(SerializationError, match="not JSON serializable"):
+        client.send_command("ping", {"bad": {1, 2}})
+
+    sock.sendall.assert_not_called()
+    sock.close.assert_not_called()
+    assert client.socket is sock
+
+    connected("default")
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+        patch("qgis_mcp.server._invalidate_connection") as mock_invalidate,
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+        patch.object(client, "send_command", wraps=client.send_command) as spy_send,
+        pytest.raises(SerializationError, match="not JSON serializable"),
+    ):
+        _send_sync("ping", {"bad": {1, 2}})
+
+    assert spy_send.call_count == 1
+    mock_sleep.assert_not_called()
+    mock_invalidate.assert_not_called()
+    assert client.socket is sock
+
+
+def test_oversized_response_disconnects_and_is_not_retried(connected):
+    """Oversized responses disconnect the socket, avoid port-conflict message, and never retry."""
+    from qgis_mcp.protocol import PayloadTooLargeError
+
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+    oversized_len = client._MAX_RESPONSE_SIZE + 1
+    header = HEADER_STRUCT.pack(oversized_len)
+
+    def fake_recv_into(view, n):
+        view[:4] = header
+        return 4
+
+    sock.recv_into.side_effect = fake_recv_into
+
+    connected("default")
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+        patch("qgis_mcp.server._invalidate_connection") as mock_invalidate,
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+        patch.object(client, "send_command", wraps=client.send_command) as spy_send,
+        pytest.raises(PayloadTooLargeError) as exc_info,
+    ):
+        _send_sync("render_map")
+
+    assert "Response too large" in str(exc_info.value)
+    assert "another program may hold the port" not in str(exc_info.value)
+    assert client.socket is None
+    sock.close.assert_called_once()
+    assert spy_send.call_count == 1
+    mock_sleep.assert_not_called()
+    mock_invalidate.assert_called_once_with("default")
+
+
+def test_corrupt_response_disconnects_and_is_not_retried(connected):
+    """Corrupt JSON responses disconnect the socket, raise FramingError, and never retry."""
+    from qgis_mcp.protocol import FramingError
+
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+    corrupt_body = b"not-valid-json{"
+    chunks = [HEADER_STRUCT.pack(len(corrupt_body)), corrupt_body]
+
+    def fake_recv_into(view, n):
+        chunk = chunks.pop(0)
+        view[: len(chunk)] = chunk
+        return len(chunk)
+
+    sock.recv_into.side_effect = fake_recv_into
+
+    connected("default")
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+        patch("qgis_mcp.server._invalidate_connection") as mock_invalidate,
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+        patch.object(client, "send_command", wraps=client.send_command) as spy_send,
+        pytest.raises(FramingError) as exc_info,
+    ):
+        _send_sync("ping")
+
+    assert "Invalid JSON response" in str(exc_info.value)
+    assert "another program may hold the port" not in str(exc_info.value)
+    assert client.socket is None
+    sock.close.assert_called_once()
+    assert spy_send.call_count == 1
+    mock_sleep.assert_not_called()
+    mock_invalidate.assert_called_once_with("default")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_message", "expected_hint"),
+    [
+        ("Layer 'roads' not found", "get_layers"),
+        ("Field 'pop' not found in layer", "qgis://layers/{layer_id}/schema"),
+        ("Invalid CRS: 'EPSG:999999'", "transform_coordinates"),
+    ],
+)
+async def test_send_appends_error_hints_to_plugin_tool_errors_without_duplication(
+    mock_connection, error_message, expected_hint
+):
+    """Plugin ToolError responses include matching _get_error_hint text exactly once."""
+    mock_connection.send_command.return_value = {"status": "error", "message": error_message}
+
+    with pytest.raises(ToolError) as exc_info:
+        await srv._send("get_layer_features", {"layer_id": "roads"})
+
+    msg = str(exc_info.value)
+    assert error_message in msg
+    assert expected_hint in msg
+    assert msg.count("HINT:") == 1

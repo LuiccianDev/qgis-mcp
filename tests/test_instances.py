@@ -534,9 +534,13 @@ def test_client_names_a_foreign_listener_on_framing_errors():
     thread.start()
     client = QgisMCPClient("127.0.0.1", port)
     try:
+        from qgis_mcp.protocol import FramingError
+
         assert client.connect()
-        with pytest.raises(ConnectionError, match=rf"127\.0\.0\.1:{port}.*another program"):
+        with pytest.raises(FramingError, match=rf"127\.0\.0\.1:{port}") as exc_info:
             client.send_command("ping", timeout=5)
+        assert not isinstance(exc_info.value, ConnectionError)
+        assert "another program" not in str(exc_info.value)
         assert client.socket is None
     finally:
         done.set()
@@ -841,3 +845,20 @@ async def test_async_send_preserves_retry_schedules_and_error_hints(cold_start):
 
     assert client.send_command.call_count == 1
     mock_async_sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env", "expected_match"),
+    [
+        ({"QGIS_MCP_INSTANCES": "bad_entry_without_port"}, "must be 'name=port'"),
+        ({"QGIS_MCP_PORT": "not-a-port"}, "QGIS_MCP_PORT must be an integer 1-65535"),
+    ],
+)
+async def test_list_qgis_instances_wraps_invalid_config_as_tool_error(env, expected_match):
+    """Invalid QGIS_MCP_INSTANCES or QGIS_MCP_PORT surfaces as ToolError, not raw ValueError."""
+    with (
+        patch.dict(os.environ, env, clear=True),
+        pytest.raises(ToolError, match=expected_match),
+    ):
+        await srv.list_qgis_instances(make_ctx())

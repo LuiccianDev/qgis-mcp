@@ -58,6 +58,7 @@ from .wire import (
     BATCH_BLOCKED_COMMANDS,
     HEADER_STRUCT,
     MAX_MESSAGE_SIZE,
+    MAX_RESPONSE_SIZE,
     RECV_CHUNK_SIZE,
     UNRECORDED_COMMANDS,
     OutboundBuffer,
@@ -621,6 +622,22 @@ class QgisMCPServer(
                 }
             )
         resp_bytes = payload.encode("utf-8")
+        if len(resp_bytes) > MAX_RESPONSE_SIZE:
+            QgsMessageLog.logMessage(
+                f"Response too large: {len(resp_bytes)} bytes (max {MAX_RESPONSE_SIZE})",
+                self.LOG_TAG,
+                MSG_WARNING,
+            )
+            payload = json.dumps(
+                {
+                    "status": "error",
+                    "message": (
+                        f"Response too large: {len(resp_bytes)} bytes "
+                        f"(max {MAX_RESPONSE_SIZE} bytes)"
+                    ),
+                }
+            )
+            resp_bytes = payload.encode("utf-8")
         buf = self.outbound.setdefault(client_sock, OutboundBuffer())
         buf.append(frame(resp_bytes))
         if buf.flush(client_sock):
@@ -661,15 +678,15 @@ class QgisMCPServer(
         """
         buf = self.clients[client_sock]
         buf.extend(data)
-        if len(buf) > MAX_MESSAGE_SIZE:
+        if len(buf) > MAX_MESSAGE_SIZE + HEADER_STRUCT.size:
             raise ValueError("Buffer exceeded 10 MB limit")
         start = 0
         try:
-            while len(buf) - start >= 4:
+            while len(buf) - start >= HEADER_STRUCT.size:
                 msg_len = HEADER_STRUCT.unpack_from(buf, start)[0]
                 if msg_len > MAX_MESSAGE_SIZE:
                     raise ValueError(f"Message too large: {msg_len} bytes")
-                body = start + 4
+                body = start + HEADER_STRUCT.size
                 msg_end = body + msg_len
                 if len(buf) < msg_end:
                     break  # Incomplete message
