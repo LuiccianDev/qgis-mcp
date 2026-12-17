@@ -1720,6 +1720,21 @@ async def test_processing_tools_have_destructive_hint_annotations():
         ("native:filedownloader", {"URL": "http://127.0.0.1/marker", "OUTPUT": "/tmp/m"}),
         ("script:shell_exec", {}),
         ("gdal:translate", {"INPUT": "r", "OUTPUT": "/tmp/out.tif"}),
+        ("gdal:translate", {"INPUT": "r", "OUTPUT": "memory:"}),
+        (
+            "gdal:translate",
+            {
+                "INPUT": "/vsicurl/http://192.0.2.1/probe.tif",
+                "EXTRA": "--config GDAL_HTTP_USERAGENT probe",
+                "OUTPUT": "memory:",
+            },
+        ),
+        ("grass7:db.execute", {"sql": "SELECT 1"}),
+        ("grass:db.execute", {"sql": "SELECT 1"}),
+        ("saga:rastercalculator", {}),
+        ("sagang:rastercalculator", {}),
+        ("otb:BandMath", {}),
+        ("pdal:info", {}),
     ],
 )
 async def test_high_risk_execute_processing_requires_confirmation_and_cancels_on_decline(
@@ -1769,7 +1784,7 @@ async def test_benign_processing_algorithms_skip_confirmation_and_run_in_batch(m
         ctx, algorithm="native:buffer", parameters={"INPUT": "lyr", "DISTANCE": 10}
     )
     await srv.execute_processing(
-        ctx, algorithm="gdal:translate", parameters={"INPUT": "r", "OUTPUT": "memory:"}
+        ctx, algorithm="native:clip", parameters={"INPUT": "lyr", "OVERLAY": "ov"}
     )
     ctx.elicit.assert_not_called()
 
@@ -1817,6 +1832,41 @@ async def test_benign_processing_algorithms_skip_confirmation_and_run_in_batch(m
                 "algorithm": "gdal:translate",
                 "parameters_list": [{"OUTPUT": "/tmp/out.tif"}],
             },
+        },
+        {
+            "type": "execute_processing",
+            "params": {
+                "algorithm": "gdal:translate",
+                "parameters": {
+                    "INPUT": "/vsicurl/http://192.0.2.1/probe.tif",
+                    "EXTRA": "--config GDAL_HTTP_USERAGENT probe",
+                    "OUTPUT": "memory:",
+                },
+            },
+        },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "grass7:db.execute", "parameters": {"sql": "SELECT 1"}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "grass:db.execute", "parameters": {"sql": "SELECT 1"}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "saga:rastercalculator", "parameters": {}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "sagang:rastercalculator", "parameters": {}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "otb:BandMath", "parameters": {}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "pdal:info", "parameters": {}},
         },
         {"type": "run_model", "params": {"model": "model:flow"}},
         {"type": "create_processing_model", "params": {"name": "m", "steps": []}},

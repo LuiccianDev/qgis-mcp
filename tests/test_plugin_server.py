@@ -129,11 +129,39 @@ def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, 
             {"type": "create_processing_model", "params": {"name": "m", "steps": []}},
             {
                 "type": "execute_processing",
+                "params": {"algorithm": "gdal:translate", "parameters": {"OUTPUT": "memory:"}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "grass7:db.execute", "parameters": {"sql": "SELECT 1"}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "grass:db.execute", "parameters": {"sql": "SELECT 1"}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "saga:rastercalculator", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "sagang:rastercalculator", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "otb:BandMath", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "pdal:info", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
                 "params": {"algorithm": "native:buffer", "parameters": {"OUTPUT": "memory:"}},
             },
             {
                 "type": "execute_processing",
-                "params": {"algorithm": "gdal:translate", "parameters": {"OUTPUT": "memory:"}},
+                "params": {"algorithm": "native:clip", "parameters": {"OUTPUT": "memory:"}},
             },
         ]
     )
@@ -145,10 +173,17 @@ def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, 
         "error",
         "error",
         "error",
+        "error",
+        "error",
+        "error",
+        "error",
+        "error",
+        "error",
+        "error",
         "success",
         "success",
     ]
-    assert [c["params"]["algorithm"] for c in dispatched] == ["native:buffer", "gdal:translate"]
+    assert [c["params"]["algorithm"] for c in dispatched] == ["native:buffer", "native:clip"]
 
 
 def test_unserializable_result_is_answered_not_dropped(server, peer):
