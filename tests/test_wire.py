@@ -229,16 +229,33 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
         # Network downloader
         ("native:filedownloader", {"URL": "http://127.0.0.1/x", "OUTPUT": "/tmp/x"}, True),
         ("NATIVE:FILEDOWNLOADER", None, True),
-        # External script & model providers
+        # External script, model, and CLI/SQL providers
         ("script:custom_shell", {}, True),
         ("model:my_model", {}, True),
-        # GDAL writing outside memory vs explicitly to memory
+        ("grass7:db.execute", {}, True),
+        ("grass:db.execute", {}, True),
+        ("grass7:db.select", {}, True),
+        ("custom:db.execute", {}, True),
+        ("saga:rastercalculator", {}, True),
+        ("sagang:rastercalculator", {}, True),
+        ("otb:BandMath", {}, True),
+        ("pdal:info", {}, True),
+        # GDAL is always high-risk regardless of OUTPUT (CLI subprocess, EXTRA flags, /vsicurl/)
         ("gdal:translate", {"INPUT": "r", "OUTPUT": "/tmp/out.tif"}, True),
         ("gdal:translate", {"INPUT": "r", "OUTPUT": "TEMPORARY_OUTPUT"}, True),
         ("gdal:translate", {"INPUT": "r"}, True),
         ("gdal:translate", None, True),
-        ("gdal:translate", {"INPUT": "r", "OUTPUT": "memory:"}, False),
-        ("gdal:translate", {"INPUT": "r", "OUTPUT": "MEMORY:temp_layer"}, False),
+        ("gdal:translate", {"INPUT": "r", "OUTPUT": "memory:"}, True),
+        ("gdal:translate", {"INPUT": "r", "OUTPUT": "MEMORY:temp_layer"}, True),
+        (
+            "gdal:translate",
+            {
+                "INPUT": "/vsicurl/http://192.0.2.1/probe.tif",
+                "EXTRA": "--config GDAL_HTTP_USERAGENT probe",
+                "OUTPUT": "memory:",
+            },
+            True,
+        ),
         # Benign spatial algorithms
         ("native:buffer", {"INPUT": "lyr", "DISTANCE": 10, "OUTPUT": "/tmp/buf.gpkg"}, False),
         ("native:clip", {"INPUT": "lyr", "OVERLAY": "ov", "OUTPUT": "TEMPORARY_OUTPUT"}, False),
@@ -271,7 +288,17 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
         (
             "execute_processing_batch",
             {"algorithm": "gdal:translate", "parameters_list": [{"OUTPUT": "memory:"}]},
-            False,
+            True,
+        ),
+        (
+            "execute_processing",
+            {"algorithm": "grass7:db.execute", "parameters": {"sql": "SELECT 1"}},
+            True,
+        ),
+        (
+            "execute_processing",
+            {"algorithm": "pdal:info", "parameters": {}},
+            True,
         ),
         (
             "execute_processing",

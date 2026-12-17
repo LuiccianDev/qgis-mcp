@@ -41,6 +41,7 @@ from .compat import (
 )
 from .constants import LOG_TAG, PLUGIN_DIR, REPO_URL, SETTINGS_PREFIX, plugin_version
 from .token_store import (
+    TokenFileError,
     generate_token,
     read_token,
     revoke_token,
@@ -458,7 +459,7 @@ class MCPConfiguratorDialog(QDialog):
         """Repaint the token group from the store, which is the source of truth."""
         state = token_status()
         source = state["source"]
-        token = read_token() or ""
+        token = state["token"] or ""
 
         if source == "env":
             headline = "Active (environment variable QGIS_MCP_TOKEN)"
@@ -469,12 +470,21 @@ class MCPConfiguratorDialog(QDialog):
         elif source == "file":
             headline = "Active (token file)"
             detail = "Every command must present this token; both halves read it."
+        elif source == "invalid":
+            headline = "Invalid token file"
+            detail = state.get("error") or (
+                "The token file could not be read as UTF-8. Generate a new token "
+                "or revoke it to recover."
+            )
         else:
             headline = "Disabled - commands are accepted without a token"
             detail = "Generate a token to require one from every client."
 
         self.token_status_label.setText(f"Status: {headline}\n{detail}")
-        self.token_status_label.setStyleSheet("")
+        if source == "invalid":
+            self.token_status_label.setStyleSheet("color: red;")
+        else:
+            self.token_status_label.setStyleSheet("")
         self.token_edit.setText(token)
         self.token_path_label.setText(f"Token file: {state['path'] or token_path()}")
 
@@ -482,7 +492,7 @@ class MCPConfiguratorDialog(QDialog):
         from_env = source == "env"
         self.token_show_btn.setEnabled(has_token)
         self.token_copy_btn.setEnabled(has_token)
-        self.token_revoke_btn.setEnabled(source == "file")
+        self.token_revoke_btn.setEnabled(source in ("file", "invalid"))
         self.token_generate_btn.setEnabled(not from_env)
         locked_hint = (
             "QGIS_MCP_TOKEN is set, so the token file is ignored. Unset it to manage the token here."
@@ -560,7 +570,12 @@ class MCPConfiguratorDialog(QDialog):
         timer.start(1500)
 
     def _on_copy_token(self):
-        QgsApplication.clipboard().setText(read_token() or "")
+        try:
+            token = read_token() or ""
+        except TokenFileError:
+            self._refresh_token_state()
+            return
+        QgsApplication.clipboard().setText(token)
         self.token_copy_btn.setText("Copied!")
         self._restore_label_later(self.token_copy_btn, "Copy")
 
