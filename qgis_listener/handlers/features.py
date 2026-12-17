@@ -44,6 +44,15 @@ from ..compat import (
     make_field,
 )
 from ..errors import CommandError
+from ..limits import (
+    LONG_LOOP_TIMEOUT,
+    MAX_FEATURE_LIMIT,
+    MAX_FEATURE_OFFSET,
+    MAX_SQL_ROWS,
+    MAX_UNIQUE_VALUES,
+    resolve_row_limit,
+    validate_int_range,
+)
 from ..registry import command
 
 # Child accessors of each QgsExpressionNode kind; PyQGIS has no findNodes().
@@ -137,12 +146,13 @@ class FeatureHandlers:
     def get_layer_features(
         self, layer_id, limit=10, offset=0, expression=None, include_geometry=False, **kwargs
     ):
-        if limit < 0 or offset < 0:
-            raise CommandError("limit and offset must be >= 0")
+        limit = validate_int_range(limit, "limit", 0, MAX_FEATURE_LIMIT)
+        offset = validate_int_range(offset, "offset", 0, MAX_FEATURE_OFFSET)
         layer = self._get_vector_layer(layer_id)
 
         field_names = [field.name() for field in layer.fields()]
         feature_count = layer.featureCount()
+        deadline = self._make_deadline("get_layer_features")
 
         request = QgsFeatureRequest()
         matched = feature_count
@@ -153,7 +163,10 @@ class FeatureHandlers:
             # selects too, since that is what limit and offset page through.
             counter = QgsFeatureRequest().setFilterExpression(expression)
             counter.setNoAttributes()
-            matched = sum(1 for _ in layer.getFeatures(counter))
+            matched = 0
+            for _ in layer.getFeatures(counter):
+                deadline.check()
+                matched += 1
 
         # Decimals for point WKT: 3 is a millimetre in metres but ~55 m in
         # degrees, so geographic coordinates keep 7 (~1 cm).
@@ -161,6 +174,7 @@ class FeatureHandlers:
         features = []
         skipped = 0
         for feature in layer.getFeatures(request):
+            deadline.check()
             if skipped < offset:
                 skipped += 1
                 continue
@@ -658,6 +672,7 @@ class FeatureHandlers:
         ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
         expr.prepare(ctx)
 
+        deadline = self._make_deadline("field_calculator")
         if not layer.startEditing():
             raise CommandError("Could not start editing layer")
         try:
@@ -665,6 +680,7 @@ class FeatureHandlers:
             failed = 0
             first_error = None
             for feat in layer.getFeatures():
+                deadline.check()
                 ctx.setFeature(feat)
                 val = expr.evaluate(ctx)
                 # A feature the expression fails on keeps its old value; count it
@@ -702,20 +718,27 @@ class FeatureHandlers:
 
     @command
     def get_unique_values(self, layer_id, field, limit=1000, **kwargs):
-        """Return distinct values of a field (limit -1 for all)."""
+        """Return distinct values of a field (limit -1 caps at MAX_UNIQUE_VALUES)."""
+        limit = resolve_row_limit(limit, MAX_UNIQUE_VALUES, "limit")
         layer = self._get_vector_layer(layer_id)
         idx = self._field_index(layer, field)
+        deadline = self._make_deadline("get_unique_values")
         # Two past the limit (room for NULL plus one), so a capped list says so
         # instead of reading as the whole set.
-        raw = layer.uniqueValues(idx, limit + 2 if limit >= 0 else -1)
-        values = [self._convert_attribute(v) for v in raw if v is not None and str(v) != "NULL"]
-        truncated = limit >= 0 and len(values) > limit
+        raw = layer.uniqueValues(idx, limit + 2)
+        values = []
+        has_null = False
+        for v in raw:
+            deadline.check()
+            if v is None or str(v) == "NULL":
+                has_null = True
+            else:
+                values.append(self._convert_attribute(v))
+        truncated = len(values) > limit
         with contextlib.suppress(TypeError):
             values = sorted(values, key=lambda x: (str(type(x)), x))
-        if limit >= 0:
-            values = values[:limit]
+        values = values[:limit]
         # NULL is dropped from values; say whether the field has any.
-        has_null = any(v is None or str(v) == "NULL" for v in raw)
         if truncated and not has_null:
             # A capped sample can miss NULL, so ask for one directly.
             request = QgsFeatureRequest().setFilterExpression(
@@ -821,6 +844,7 @@ class FeatureHandlers:
         **kwargs,
     ):
         """Run SQL across loaded layers via a virtual layer. Reference layers by name."""
+        limit = resolve_row_limit(limit, MAX_SQL_ROWS, "limit")
         project = QgsProject.instance()
         definition, sources = self._virtual_layer_definition(
             project, query, layers, geometry_field, uid_field
@@ -839,11 +863,12 @@ class FeatureHandlers:
                 "feature_count": vlayer.featureCount(),
             }
         fields = [f.name() for f in vlayer.fields()]
-        limit = int(limit)
+        deadline = self._make_deadline("execute_sql", timeout=LONG_LOOP_TIMEOUT)
         rows = []
         truncated = False
         for feat in vlayer.getFeatures():
-            if limit >= 0 and len(rows) >= limit:
+            deadline.check()
+            if len(rows) >= limit:
                 truncated = True
                 break
             rows.append({fn: self._convert_attribute(feat[fn]) for fn in fields})

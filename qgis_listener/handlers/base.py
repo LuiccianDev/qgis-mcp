@@ -9,6 +9,7 @@ import math
 import os
 import re
 import socket
+import time
 from urllib.parse import urlsplit
 
 from qgis.core import (
@@ -18,12 +19,38 @@ from qgis.core import (
     QgsExpressionContextUtils,
     QgsProject,
 )
-from qgis.PyQt.QtCore import QTimer, QVariant
+from qgis.PyQt.QtCore import QCoreApplication, QTimer, QVariant
 from qgis.PyQt.QtWidgets import QApplication
 
 from ..compat import LAYER_RASTER, LAYER_VECTOR
 from ..constants import allow_local_urls
 from ..errors import CommandError, LayerNotFound, WrongLayerType
+from ..limits import DEFAULT_LOOP_TIMEOUT, EVENT_PUMP_INTERVAL
+
+
+class CooperativeDeadline:
+    """Track a monotonic deadline and pump Qt events at a bounded interval.
+
+    Safe inside a dispatched command because ``QgisMCPServer._in_dispatch``
+    prevents ``QCoreApplication.processEvents()`` from running a nested command.
+    """
+
+    def __init__(self, operation, timeout=DEFAULT_LOOP_TIMEOUT, pump_interval=EVENT_PUMP_INTERVAL):
+        self.operation = operation
+        self.timeout = float(timeout)
+        start = time.monotonic()
+        self._deadline = start + self.timeout
+        self._pump_interval = float(pump_interval)
+        self._last_pump = start
+
+    def check(self):
+        """Raise ``CommandError`` past the deadline; pump Qt events periodically."""
+        now = time.monotonic()
+        if now >= self._deadline:
+            raise CommandError(f"{self.operation} timed out after {self.timeout:g}s")
+        if now - self._last_pump >= self._pump_interval:
+            self._last_pump = now
+            QCoreApplication.processEvents()
 
 
 class HandlerBase:
@@ -42,6 +69,11 @@ class HandlerBase:
         re.IGNORECASE,
     )
     _URI_USERINFO_RE = re.compile(r"(://[^/\s:@]*:)([^/\s?#]+)(@)")
+
+    @staticmethod
+    def _make_deadline(operation, timeout=DEFAULT_LOOP_TIMEOUT):
+        """Create a cooperative main-thread deadline for *operation*."""
+        return CooperativeDeadline(operation, timeout=timeout)
 
     @classmethod
     def _redact_uri(cls, uri):

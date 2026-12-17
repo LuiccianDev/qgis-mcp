@@ -49,6 +49,7 @@ from ..compat import (
     PROCESSING_OPTIONAL,
 )
 from ..errors import CommandError
+from ..limits import MAX_POINTS_BATCH, validate_list_length, validate_raster_pixels
 from ..registry import command
 from ..wire import is_high_risk_algorithm
 
@@ -1382,6 +1383,7 @@ class ProcessingHandlers:
         project = QgsProject.instance()
         rasters, entries = self._raster_calc_entries(project, expression)
         ref = self._raster_calc_reference(rasters, reference_layer)
+        width, height = validate_raster_pixels(ref.width(), ref.height())
 
         # The output CRS must be passed explicitly: the overload without it takes
         # the CRS of the first entry, which is project order, not the reference,
@@ -1392,12 +1394,15 @@ class ProcessingHandlers:
             "GTiff",
             ref.extent(),
             ref.crs(),
-            ref.width(),
-            ref.height(),
+            width,
+            height,
             entries,
             project.transformContext(),
         )
-        res = calc.processCalculation()
+        feedback = _ResponsiveFeedback(self._PROCESSING_TIMEOUT)
+        res = calc.processCalculation(feedback)
+        if feedback.timed_out:
+            raise CommandError(f"Raster calculation timed out after {feedback.budget:g}s")
         if int(res) != 0:
             reason = calc.lastError()
             detail = f": {reason}" if reason else ""
@@ -1444,6 +1449,7 @@ class ProcessingHandlers:
         """Sample raster values at points [[x, y], ...], in *crs* or the raster's CRS."""
         if not isinstance(points, list):
             raise CommandError("points must be a list")
+        validate_list_length(points, MAX_POINTS_BATCH, "points")
         layer = self._get_raster_layer(raster_layer)
         dp = layer.dataProvider()
         to_raster = None
@@ -1457,8 +1463,10 @@ class ProcessingHandlers:
         if band is not None and not 1 <= int(band) <= layer.bandCount():
             raise CommandError(f"Band {band} out of range: the raster has {layer.bandCount()}")
         extent = layer.extent()
+        deadline = self._make_deadline("sample_raster_values")
         results = []
         for pt in points:
+            deadline.check()
             px, py = self._parse_xy(pt, "point")
             p = QgsPointXY(px, py)
             if to_raster is not None:

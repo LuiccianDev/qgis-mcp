@@ -41,6 +41,7 @@ from ..compat import (
     band_statistics,
 )
 from ..errors import CommandError
+from ..limits import MAX_CATEGORIZED_SYMBOLS
 from ..registry import command
 from ..wire import zip_strict
 
@@ -112,9 +113,13 @@ class StyleHandlers:
     @classmethod
     def _style_categorized(cls, layer, field, classes, color_ramp):
         idx = cls._field_index(layer, field, "categorized")
-        unique_values = sorted(
-            layer.uniqueValues(idx), key=lambda x: str(x) if x is not None else ""
-        )
+        raw_values = layer.uniqueValues(idx, MAX_CATEGORIZED_SYMBOLS + 1)
+        if len(raw_values) > MAX_CATEGORIZED_SYMBOLS:
+            raise CommandError(
+                f"Field '{field}' has more than {MAX_CATEGORIZED_SYMBOLS} unique values; "
+                "use graduated styling or filter the layer before categorized styling"
+            )
+        unique_values = sorted(raw_values, key=lambda x: str(x) if x is not None else "")
         ramp = cls._color_ramp(color_ramp)
 
         categories = []

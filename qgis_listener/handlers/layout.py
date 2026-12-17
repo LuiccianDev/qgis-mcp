@@ -18,6 +18,7 @@ from qgis.PyQt.QtGui import QColor
 
 from ..compat import LAYOUT_SUCCESS, RENDER_UNIT_POINTS
 from ..errors import CommandError
+from ..limits import MAX_ATLAS_PAGES, validate_dpi, validate_positive_finite
 from ..registry import command
 
 
@@ -50,6 +51,7 @@ class LayoutHandlers:
 
     @command
     def export_layout(self, layout_name, path, format="pdf", dpi=300, **kwargs):
+        dpi = validate_dpi(dpi)
         layout = self._get_layout(layout_name)
         exporter = QgsLayoutExporter(layout)
         settings_name, method = self._pick(self._LAYOUT_EXPORTS, format.lower(), "format")
@@ -366,12 +368,18 @@ class LayoutHandlers:
     @command
     def export_atlas(self, layout_name, output_path, format="pdf", dpi=300, **kwargs):
         """Export an atlas: single multi-page PDF, or one image file per feature."""
-
+        dpi = validate_dpi(dpi)
         layout = self._get_layout(layout_name)
         atlas = layout.atlas()
         if not atlas.enabled():
             raise CommandError("Atlas not enabled; call configure_atlas first")
         atlas.updateFeatures()
+        page_count = atlas.count()
+        if page_count > MAX_ATLAS_PAGES:
+            raise CommandError(
+                f"Atlas has {page_count} pages, exceeding maximum allowed ({MAX_ATLAS_PAGES}). "
+                "Filter the atlas coverage layer before exporting."
+            )
         fmt = format.lower()
         if fmt == "pdf":
             settings = QgsLayoutExporter.PdfExportSettings()
@@ -388,7 +396,7 @@ class LayoutHandlers:
             raise CommandError(f"Unsupported atlas format: {format}")
         if result != LAYOUT_SUCCESS:
             raise CommandError(f"Atlas export failed: {error}")
-        return {"ok": True, "output": output_path, "count": atlas.count()}
+        return {"ok": True, "output": output_path, "count": page_count}
 
     @command
     def remove_layout(self, layout_name, **kwargs):
@@ -423,13 +431,15 @@ class LayoutHandlers:
         """Add a coordinate grid to a map item in a print layout."""
         from qgis.core import QgsLayoutItemMapGrid
 
+        ix = validate_positive_finite(interval_x, "interval_x")
+        iy = validate_positive_finite(interval_y, "interval_y")
         layout = self._get_layout(layout_name)
         map_item = self._find_layout_map(layout, map_item_id)
         if map_item is None:
             raise CommandError(f"No map item found in layout '{layout_name}'")
         grid = QgsLayoutItemMapGrid(name, map_item)
-        grid.setIntervalX(float(interval_x))
-        grid.setIntervalY(float(interval_y))
+        grid.setIntervalX(ix)
+        grid.setIntervalY(iy)
         grid.setAnnotationEnabled(bool(show_annotations))
         if crs:
             grid.setCrs(self._parse_crs(crs))

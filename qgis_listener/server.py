@@ -193,6 +193,8 @@ class QgisMCPServer(
         self._checkpoints = {}
         self._checkpoint_ids = itertools.count(1)
         self._checkpoint_dir = None
+        # Timed-out render jobs kept alive until their finished signal fires.
+        self._cancelled_renders = set()
 
     def _notify_clients_changed(self):
         """Report the active client count to the UI (badge on the toolbar icon)."""

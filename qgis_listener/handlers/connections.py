@@ -38,6 +38,7 @@ from ..compat import (
     URI_SSL_VERIFY_FULL,
 )
 from ..errors import CommandError
+from ..limits import LONG_LOOP_TIMEOUT, MAX_SQL_ROWS, resolve_row_limit
 from ..registry import command
 
 
@@ -419,6 +420,7 @@ class ConnectionHandlers:
     @command
     def execute_connection_sql(self, provider, connection, sql, limit=100, **kwargs):
         """Run SQL directly on the database behind a saved connection."""
+        limit = resolve_row_limit(limit, MAX_SQL_ROWS, "limit")
         conn = self._connection(provider, connection)
         if not conn.capabilities() & CONN_CAP_EXECUTE_SQL:
             raise CommandError(f"Provider {provider!r} cannot execute SQL")
@@ -429,17 +431,18 @@ class ConnectionHandlers:
         except QgsProviderConnectionException as e:
             # The database's own message, as a user error rather than a plugin bug.
             raise CommandError(f"SQL failed: {e}") from e
-        limit = int(limit)
+        deadline = self._make_deadline("execute_connection_sql", timeout=LONG_LOOP_TIMEOUT)
         rows = []
         truncated = False
         while result.hasNextRow():
-            if 0 <= limit <= len(rows):
+            deadline.check()
+            if len(rows) >= limit:
                 truncated = True
                 break
-            rows.append(result.nextRow())
+            rows.append([self._convert_attribute(v) for v in result.nextRow()])
         return {
             "columns": list(result.columns()),
-            "rows": [[self._convert_attribute(v) for v in row] for row in rows],
+            "rows": rows,
             "count": len(rows),
             "truncated": truncated,
         }

@@ -320,7 +320,8 @@ def calculator(plugin_handlers, monkeypatch):
         def __init__(self, *args):
             calls["args"] = args
 
-        def processCalculation(self):
+        def processCalculation(self, feedback=None):
+            calls["feedback"] = feedback
             return 0
 
         def lastError(self):
@@ -406,7 +407,7 @@ def test_raster_calculator_failure_carries_last_error(calculator, plugin_handler
     server, _, load = calculator
     load(_Raster(plugin_handlers, "a_id", "a"))
     calc = sys.modules["qgis.analysis"].QgsRasterCalculator
-    monkeypatch.setattr(calc, "processCalculation", lambda self: 2)
+    monkeypatch.setattr(calc, "processCalculation", lambda self, feedback=None: 2)
     monkeypatch.setattr(calc, "lastError", lambda self: "Could not open input a@1")
 
     with pytest.raises(plugin_handlers.processing.CommandError, match="Could not open input"):

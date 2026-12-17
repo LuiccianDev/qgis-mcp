@@ -24,6 +24,7 @@ from qgis.PyQt.QtGui import QColor, QImage
 
 from ..compat import IODEVICE_WRITEONLY, LAYOUT_SUCCESS, SIMPLIFY_ANTIALIAS, SIMPLIFY_GEOMETRY
 from ..errors import CommandError
+from ..limits import MAX_POINTS_BATCH, validate_list_length, validate_render_size
 from ..registry import command
 
 
@@ -119,6 +120,7 @@ class CanvasHandlers:
     @command
     def render_map_base64(self, width=800, height=600, path=None, **kwargs):
         """Render the map and return base64-encoded PNG data."""
+        width, height = validate_render_size(width, height)
         try:
             canvas = self._canvas()
             ms = self._clone_canvas_map_settings(canvas, width, height)
@@ -145,8 +147,15 @@ class CanvasHandlers:
 
             timeout_timer.stop()
             if timed_out:
+                cancelled = getattr(self, "_cancelled_renders", None)
+                if cancelled is None:
+                    cancelled = set()
+                    self._cancelled_renders = cancelled
+                cancelled.add(render)
+                render.finished.connect(lambda r=render, s=cancelled: s.discard(r))
                 render.cancelWithoutBlocking()
-                render.waitForFinished()
+                if finished:
+                    cancelled.discard(render)
                 raise CommandError(f"Render timed out after {self._RENDER_TIMEOUT}s")
 
             img = render.renderedImage()
@@ -308,8 +317,11 @@ class CanvasHandlers:
         if points is not None:
             if not isinstance(points, list):
                 raise CommandError("points must be a list")
+            validate_list_length(points, MAX_POINTS_BATCH, "points")
+            deadline = self._make_deadline("transform_coordinates")
             transformed = []
             for p in points:
+                deadline.check()
                 x, y = self._parse_xy(p, "point")
                 pt = xform.transform(QgsPointXY(x, y))
                 transformed.append({"x": pt.x(), "y": pt.y()})

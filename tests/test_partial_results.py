@@ -52,12 +52,14 @@ def test_unique_values_null_does_not_count_toward_the_limit(server, vector):  # 
     assert (result["truncated"], result["has_null"]) == (False, True)
 
 
-def test_unique_values_unlimited_passes_minus_one(server, vector):  # noqa: F811
+def test_unique_values_unlimited_caps_at_max_unique_values(server, vector):  # noqa: F811
+    from qgis_listener.limits import MAX_UNIQUE_VALUES
+
     vector.fields.return_value.indexOf.return_value = 0
     vector.uniqueValues.return_value = {"a"}
 
     assert server.get_unique_values("lid", "f", limit=-1)["truncated"] is False
-    vector.uniqueValues.assert_called_once_with(0, -1)
+    vector.uniqueValues.assert_called_once_with(0, MAX_UNIQUE_VALUES + 2)
 
 
 @pytest.fixture

@@ -38,6 +38,7 @@ PLUGIN_TESTS = (
     "test_processing_handler.py",
     "test_py39_compat.py",
     "test_rebrand.py",
+    "test_resource_limits.py",
     "test_session.py",
     "test_silent_success.py",
     "test_time_budgets.py",
