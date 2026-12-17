@@ -7,6 +7,7 @@ and a row cap nothing could see or change.
 """
 
 import json
+import os
 from unittest.mock import MagicMock
 
 import pytest
@@ -380,26 +381,28 @@ def project_server(plugin_handlers, monkeypatch):
     return Server(), project
 
 
-def test_create_new_project_runs_file_new(project_server):
+def test_create_new_project_runs_file_new(project_server, tmp_path):
     """clear() left no CRS and ellipsoid NONE, and kept an unsaved project's layers."""
     server, project = project_server
     server.iface.newProject.return_value = True
+    project_path = str(tmp_path / "p.qgz")
 
-    result = server.create_new_project("/tmp/p.qgz")
+    result = server.create_new_project(project_path)
 
     server.iface.newProject.assert_called_once_with(False)
     project.clear.assert_not_called()
-    project.setFileName.assert_called_once_with("/tmp/p.qgz")
+    project.setFileName.assert_called_once_with(project_path)
     assert (result["crs"], result["ellipsoid"]) == ("EPSG:4326", "EPSG:7030")
 
 
-def test_create_new_project_reports_when_qgis_refuses(plugin_handlers, project_server):
+def test_create_new_project_reports_when_qgis_refuses(plugin_handlers, project_server, tmp_path):
     server, project = project_server
     server.iface.newProject.return_value = False
 
-    with pytest.raises(plugin_handlers.base.CommandError):
-        server.create_new_project("/tmp/p.qgz")
+    with pytest.raises(plugin_handlers.base.CommandError, match="did not create"):
+        server.create_new_project(str(tmp_path / "p.qgz"))
 
+    server.iface.newProject.assert_called_once_with(False)
     project.write.assert_not_called()
 
 
@@ -938,19 +941,24 @@ def test_create_new_project_rejects_missing_parent_dir_before_clearing(
 
 
 def test_create_new_project_rejects_unwritable_parent_dir_before_clearing(
-    plugin_handlers, project_server, tmp_path
+    plugin_handlers, project_server, tmp_path, monkeypatch
 ):
     server, project = project_server
     readonly_dir = tmp_path / "readonly"
     readonly_dir.mkdir()
-    readonly_dir.chmod(0o555)
-    try:
-        with pytest.raises(
-            plugin_handlers.base.CommandError, match="Parent directory is not writable"
-        ):
-            server.create_new_project(str(readonly_dir / "p.qgz"))
-    finally:
-        readonly_dir.chmod(0o755)
+    orig_access = os.access
+    monkeypatch.setattr(
+        plugin_handlers.project.os,
+        "access",
+        lambda path, mode: (
+            False
+            if mode == os.W_OK and os.path.abspath(path) == str(readonly_dir)
+            else orig_access(path, mode)
+        ),
+    )
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Parent directory is not writable"):
+        server.create_new_project(str(readonly_dir / "p.qgz"))
 
     server.iface.newProject.assert_not_called()
     project.write.assert_not_called()
