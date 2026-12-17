@@ -84,6 +84,69 @@ def test_token_file_is_private_on_posix(store):
     assert mode == 0o600
 
 
+def test_token_directory_is_private_on_posix(store):
+    if sys.platform == "win32":
+        pytest.skip("POSIX permissions")
+    old_umask = os.umask(0o022)
+    try:
+        token_file = Path(store.write_token("marker_token_fresh"))
+        assert stat.S_IMODE(os.stat(token_file.parent).st_mode) == 0o700
+
+        os.chmod(token_file.parent, 0o755)  # noqa: S103 - test tightening broad mode
+        store.write_token("marker_token_tighten")
+        assert stat.S_IMODE(os.stat(token_file.parent).st_mode) == 0o700
+    finally:
+        os.umask(old_umask)
+
+
+def test_preexisting_tmp_file_does_not_relax_token_permissions_on_posix(store):
+    if sys.platform == "win32":
+        pytest.skip("POSIX permissions")
+    old_umask = os.umask(0o022)
+    try:
+        target_path = Path(store.token_path())
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = Path(f"{target_path}.tmp")
+        tmp_path.write_text("stale", encoding="utf-8")
+        os.chmod(tmp_path, 0o644)
+
+        store.write_token("marker_token_perm_check")
+        assert stat.S_IMODE(os.stat(target_path).st_mode) == 0o600
+        assert store.read_token() == "marker_token_perm_check"
+    finally:
+        os.umask(old_umask)
+
+
+def test_preexisting_tmp_symlink_is_not_followed_on_posix(store, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("POSIX permissions")
+    canary = tmp_path / "canary.txt"
+    canary.write_text("untouched", encoding="utf-8")
+
+    target_path = Path(store.token_path())
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(canary, Path(f"{target_path}.tmp"))
+
+    store.write_token("marker_token_symlink_check")
+    assert canary.read_text(encoding="utf-8") == "untouched"
+    assert store.read_token() == "marker_token_symlink_check"
+    assert stat.S_IMODE(os.stat(target_path).st_mode) == 0o600
+
+
+def test_write_cleans_up_exclusive_tmp_file_on_failure(store, monkeypatch):
+    store.write_token("keep-me")
+    real_replace = os.replace
+
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        store.write_token("lost")
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert not list(Path(store.token_path()).parent.glob(".token.*"))
+
+
 def test_revoke_removes_file(store):
     store.write_token("secret")
     assert store.revoke_token() is True

@@ -21,6 +21,7 @@ and must stay Python 3.9-compatible.
 import contextlib
 import os
 import secrets
+import tempfile
 from pathlib import Path
 
 # The environment variable both halves read. Same name as upstream: a rename
@@ -95,24 +96,37 @@ def generate_token():
 def write_token(token):
     """Persist ``token`` and return its path, replacing any previous token.
 
-    Written to a sibling temp file and renamed into place, so a reader never
-    sees a half-written token and a failure leaves the old one intact. The temp
-    file is created 0600, which ``os.replace`` carries over to the token file.
+    Written to an exclusive sibling temp file and renamed into place, so a
+    reader never sees a half-written token and a failure leaves the old one
+    intact. On POSIX, the token directory is restricted to 0700 and the temp
+    file is enforced as 0600 before writing, which ``os.replace`` carries over
+    to the token file.
     """
     path = token_path()
     directory = os.path.dirname(path)
-    os.makedirs(directory, exist_ok=True)
-    tmp = path + ".tmp"
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(directory, 0o700)
+    tmp_name = None
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=directory,
+            prefix=".token.",
+            delete=False,
+        ) as handle:
+            tmp_name = handle.name
+            if os.name != "nt":
+                os.fchmod(handle.fileno(), 0o600)
             handle.write(token)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        os.replace(tmp_name, path)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_name)
         raise
     return path
 
