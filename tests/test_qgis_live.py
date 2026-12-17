@@ -1092,7 +1092,7 @@ def test_add_web_layer_crs_is_applied_or_refused(client):
     is not in the requested CRS. A dummy tile URL is enough: the wms provider
     validates the uri without fetching a tile.
     """
-    url = "https://tiles.invalid/{z}/{x}/{y}.png"
+    url = "https://example.com/{z}/{x}/{y}.png"
     added = client.send_command(
         "add_web_layer", {"url": url, "service": "xyz", "name": "live xyz probe"}
     )
