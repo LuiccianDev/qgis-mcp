@@ -38,6 +38,7 @@ from .constants import (
     MAX_VERSION_LENGTH,
     plugin_version,
 )
+from .credentials import suppress_credentials
 from .errors import CommandError
 from .handlers import (
     CanvasHandlers,
@@ -963,35 +964,41 @@ class QgisMCPServer(
                 layers_before = set(QgsProject.instance().mapLayers())
                 mark = self._journal[-1]["seq"] if self._journal else 0
 
-            try:
-                QgsMessageLog.logMessage(f"Executing: {cmd_type}", self.LOG_TAG, MSG_INFO)
-                result = handler(**params)
-                # execute_code reports a script that raised as a success.
-                if record and not (isinstance(result, dict) and result.get("executed") is False):
-                    # A background job that finished while this handler pumped
-                    # the event loop journaled its own layers; they are not ours.
-                    for entry in reversed(self._journal):
-                        if entry["seq"] <= mark:
-                            break
-                        layers_before.update(lid for lid, _ in entry["creates"])
-                    self._record(cmd_type, recorded, self._layers_added_since(layers_before))
-                return {"status": "success", "result": result}
-            except CommandError as e:
-                # Expected failure the caller can act on - message only, no
-                # traceback: it would bury real defects in log noise.
-                QgsMessageLog.logMessage(f"Error in {cmd_type}: {e!s}", self.LOG_TAG, MSG_WARNING)
-                return {"status": "error", "message": str(e)}
-            except Exception as e:
-                # Anything else is a plugin defect (TypeError from a signature
-                # mismatch, AttributeError from a renamed PyQGIS method, ...).
-                # The message alone is useless for those, so log the traceback
-                # and flag the response so a client can tell them apart.
-                QgsMessageLog.logMessage(
-                    f"Unhandled error in {cmd_type}: {e!r}\n{traceback.format_exc()}",
-                    self.LOG_TAG,
-                    MSG_CRITICAL,
-                )
-                return {"status": "error", "message": str(e), "internal": True}
+            with suppress_credentials() as creds:
+                try:
+                    QgsMessageLog.logMessage(f"Executing: {cmd_type}", self.LOG_TAG, MSG_INFO)
+                    result = handler(**params)
+                    # execute_code reports a script that raised as a success.
+                    if record and not (
+                        isinstance(result, dict) and result.get("executed") is False
+                    ):
+                        # A background job that finished while this handler pumped
+                        # the event loop journaled its own layers; they are not ours.
+                        for entry in reversed(self._journal):
+                            if entry["seq"] <= mark:
+                                break
+                            layers_before.update(lid for lid, _ in entry["creates"])
+                        self._record(cmd_type, recorded, self._layers_added_since(layers_before))
+                    return {"status": "success", "result": result}
+                except CommandError as e:
+                    # Expected failure the caller can act on - message only, no
+                    # traceback: it would bury real defects in log noise.
+                    message = creds.annotate_error(str(e))
+                    QgsMessageLog.logMessage(
+                        f"Error in {cmd_type}: {message}", self.LOG_TAG, MSG_WARNING
+                    )
+                    return {"status": "error", "message": message}
+                except Exception as e:
+                    # Anything else is a plugin defect (TypeError from a signature
+                    # mismatch, AttributeError from a renamed PyQGIS method, ...).
+                    # The message alone is useless for those, so log the traceback
+                    # and flag the response so a client can tell them apart.
+                    QgsMessageLog.logMessage(
+                        f"Unhandled error in {cmd_type}: {e!r}\n{traceback.format_exc()}",
+                        self.LOG_TAG,
+                        MSG_CRITICAL,
+                    )
+                    return {"status": "error", "message": str(e), "internal": True}
 
         except Exception as e:
             QgsMessageLog.logMessage(
