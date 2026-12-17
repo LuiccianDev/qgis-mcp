@@ -397,8 +397,12 @@ class CompoundToolset:
                 LayerPaginationParams,
                 limit=kwargs.get("limit", 50),
                 offset=kwargs.get("offset", 0),
+                include_counts=kwargs.get("include_counts", True),
             )
-            return await self._send("get_layers", {"limit": v.limit, "offset": v.offset})
+            payload: dict[str, Any] = {"limit": v.limit, "offset": v.offset}
+            if not v.include_counts:
+                payload["include_counts"] = False
+            return await self._send("get_layers", payload)
 
         return {
             "list": layer_list,
@@ -422,7 +426,8 @@ class CompoundToolset:
                 "get_layer_extent", {"layer_id": kwargs["layer_id"]}
             ),
             "get_raster_info": lambda ctx, kwargs: self._send(
-                "get_raster_info", {"layer_id": kwargs["layer_id"]}
+                "get_raster_info",
+                {"layer_id": kwargs["layer_id"], "exact_stats": kwargs.get("exact_stats", False)},
             ),
             "get_crs": lambda ctx, kwargs: self._send(
                 "get_layer_crs", {"layer_id": kwargs["layer_id"]}
@@ -474,7 +479,7 @@ class CompoundToolset:
                 "set_visibility, zoom_to, get_info, get_schema, get_extent, get_raster_info, "
                 "get_crs, set_crs, get_labeling, set_labeling, duplicate, set_order, export, "
                 "save_style, apply_style, add_join\n"
-                "- list: limit (int, default 50), offset (int, default 0)\n"
+                "- list: limit (int, default 50), offset (int, default 0), include_counts (bool, default true)\n"
                 "- add_vector: path (str), provider (str, default 'ogr'), name (str, optional)\n"
                 "- add_raster: path (str), provider (str, default 'gdal'), name (str, optional)\n"
                 "- remove: layer_id (str) - destructive, requires confirmation\n"
@@ -486,7 +491,7 @@ class CompoundToolset:
                 "- get_info: layer_id (str)\n"
                 "- get_schema: layer_id (str)\n"
                 "- get_extent: layer_id (str)\n"
-                "- get_raster_info: layer_id (str)\n"
+                "- get_raster_info: layer_id (str), exact_stats (bool, default false - full-resolution scan)\n"
                 "- get_crs: layer_id (str)\n"
                 "- set_crs: layer_id (str), crs (str)\n"
                 "- get_labeling: layer_id (str)\n"
@@ -851,6 +856,7 @@ class CompoundToolset:
                     "azimuth": kwargs.get("azimuth", 315.0),
                     "altitude": kwargs.get("altitude", 45.0),
                     "z_factor": kwargs.get("z_factor", 1.0),
+                    "exact_stats": kwargs.get("exact_stats", False),
                 },
             ),
         }
@@ -872,7 +878,8 @@ class CompoundToolset:
                 "gradient (str: black_to_white|white_to_black), "
                 "contrast (str: none|stretch|clip|stretch_clip), "
                 "red_band/green_band/blue_band (int, multiband_color), "
-                "azimuth/altitude/z_factor (float, hillshade)"
+                "azimuth/altitude/z_factor (float, hillshade), "
+                "exact_stats (bool, default false - full-resolution scan)"
                 f"{_PARAMS_NOTE}"
             ),
         )
