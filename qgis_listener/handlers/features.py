@@ -7,6 +7,7 @@ took via ``buffered``.
 """
 
 import contextlib
+import math
 import re
 
 from qgis.core import (
@@ -28,18 +29,15 @@ from qgis.core import (
 )
 
 from ..compat import (
-    AGG_ARRAY,
-    AGG_COUNT,
-    AGG_MAX,
-    AGG_MEAN,
-    AGG_MIN,
-    AGG_STDEV,
-    AGG_SUM,
+    FEAT_REQ_NO_GEOMETRY,
+    FEATURE_REQ_NO_GEOMETRY,
     FIELD_TYPE_NAMES,
     GEOM_LINE,
     GEOM_POLYGON,
     GEOM_UNKNOWN,
     LAYER_VECTOR,
+    REQ_EXACT_INTERSECT,
+    REQ_NO_GEOMETRY,
     WKB_NO_GEOMETRY,
     make_field,
 )
@@ -156,17 +154,25 @@ class FeatureHandlers:
 
         request = QgsFeatureRequest()
         matched = feature_count
+        needs_geometry = False
         if expression:
-            self._check_filter_expression(layer, expression)
+            expr = self._check_filter_expression(layer, expression)
+            needs_geometry = bool(expr.needsGeometry())
             request.setFilterExpression(expression)
             # featureCount() is the whole layer. Report what the expression
             # selects too, since that is what limit and offset page through.
             counter = QgsFeatureRequest().setFilterExpression(expression)
             counter.setNoAttributes()
+            if not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
+                counter.setFlags(FEATURE_REQ_NO_GEOMETRY)
             matched = 0
             for _ in layer.getFeatures(counter):
                 deadline.check()
                 matched += 1
+
+        if not include_geometry and not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
+            request.setFlags(FEATURE_REQ_NO_GEOMETRY)
+        request.setLimit(offset + limit)
 
         # Decimals for point WKT: 3 is a millimetre in metres but ~55 m in
         # degrees, so geographic coordinates keep 7 (~1 cm).
@@ -183,8 +189,8 @@ class FeatureHandlers:
 
             # Phase 1C: Flatten to {"_fid": id, ...attrs} instead of nested "attributes"
             feature_obj = {"_fid": feature.id()}
-            for field in layer.fields():
-                feature_obj[field.name()] = self._convert_attribute(feature.attribute(field.name()))
+            for field_name in field_names:
+                feature_obj[field_name] = self._convert_attribute(feature.attribute(field_name))
 
             if include_geometry and feature.hasGeometry():
                 feature_obj["_geometry"] = self._serialize_feature_geometry(
@@ -205,6 +211,65 @@ class FeatureHandlers:
             "crs": layer.crs().authid(),
         }
 
+    def _numeric_field_stats(self, features, field_idx):
+        """Compute count, sum, mean, min, max, and population stdev in one pass."""
+        count = 0
+        total = 0
+        mean = 0.0
+        m2 = 0.0
+        min_val = None
+        max_val = None
+
+        for feature in features:
+            val = self._convert_attribute(feature.attribute(field_idx))
+            if (
+                val is None
+                or isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or math.isnan(val)
+            ):
+                continue
+            x = float(val)
+            count += 1
+            total += val
+            delta = x - mean
+            mean += delta / count
+            m2 += delta * (x - mean)
+            if min_val is None or val < min_val:
+                min_val = val
+            if max_val is None or val > max_val:
+                max_val = val
+
+        if count == 0:
+            return {"count": 0}
+        return {
+            "count": count,
+            "sum": total,
+            "mean": mean,
+            "min": min_val,
+            "max": max_val,
+            "stdev": math.sqrt(max(0.0, m2) / count),
+        }
+
+    def _categorical_field_stats(self, features, field_idx):
+        """Count non-null values and collect up to 50 sorted distinct values in one pass."""
+        count = 0
+        seen = set()
+        for feature in features:
+            val = self._convert_attribute(feature.attribute(field_idx))
+            if val is None:
+                continue
+            count += 1
+            seen.add(str(val))
+        # Sorted before the slice: a set has no order, so the same call
+        # returned a different 50 values each time.
+        unique = sorted(seen)
+        return {
+            "count": count,
+            "distinct_count": len(unique),
+            "distinct_values": unique[:50],
+        }
+
     @command
     def get_field_statistics(self, layer_id, field_name, **kwargs):
         layer = self._get_vector_layer(layer_id)
@@ -214,32 +279,18 @@ class FeatureHandlers:
         field = layer.fields().at(field_idx)
         is_numeric = field.isNumeric()
 
+        request = QgsFeatureRequest()
+        if FEATURE_REQ_NO_GEOMETRY is not None:
+            request.setFlags(FEATURE_REQ_NO_GEOMETRY)
+        request.setSubsetOfAttributes([field_idx])
+
         # Phase 1B: Stripped layer_id, field_name
         stats = {"is_numeric": is_numeric}
-
+        features = layer.getFeatures(request)
         if is_numeric:
-            for stat_name, stat_enum in [
-                ("count", AGG_COUNT),
-                ("sum", AGG_SUM),
-                ("mean", AGG_MEAN),
-                ("min", AGG_MIN),
-                ("max", AGG_MAX),
-                ("stdev", AGG_STDEV),
-            ]:
-                val, ok = layer.aggregate(stat_enum, field_name)
-                if ok:
-                    stats[stat_name] = val
+            stats.update(self._numeric_field_stats(features, field_idx))
         else:
-            count_val, ok = layer.aggregate(AGG_COUNT, field_name)
-            if ok:
-                stats["count"] = count_val
-            distinct_val, ok = layer.aggregate(AGG_ARRAY, field_name)
-            if ok and isinstance(distinct_val, list):
-                # Sorted before the slice: a set has no order, so the same call
-                # returned a different 50 values each time.
-                unique = sorted({str(v) for v in distinct_val if v is not None})
-                stats["distinct_count"] = len(unique)
-                stats["distinct_values"] = unique[:50]
+            stats.update(self._categorical_field_stats(features, field_idx))
 
         return stats
 
@@ -330,29 +381,53 @@ class FeatureHandlers:
             warnings.append(f"Feature {i}: 2D geometry on a layer with Z; Z is not set")
         return warnings
 
+    @staticmethod
+    def _fetch_existing_fids(layer, fids):
+        """Return the subset of *fids* present in *layer* using one batched query."""
+        unique_fids = list(dict.fromkeys(fids))
+        if not unique_fids:
+            return set()
+        request = QgsFeatureRequest()
+        request.setFilterFids(unique_fids)
+        request.setNoAttributes()
+        if REQ_NO_GEOMETRY is not None:
+            request.setFlags(REQ_NO_GEOMETRY)
+        return {feat.id() for feat in layer.getFeatures(request)}
+
+    @staticmethod
+    def _resolve_field_index(fields, cache, field_name, label):
+        """Return the cached index of *field_name* in *fields*, or raise CommandError."""
+        idx = cache.get(field_name)
+        if idx is None:
+            idx = fields.indexOf(field_name)
+            if idx < 0:
+                names = [fld.name() for fld in fields]
+                raise CommandError(f"{label}: no field '{field_name}' in layer (fields: {names})")
+            cache[field_name] = idx
+        return idx
+
     @command
     def update_features(self, layer_id, updates, **kwargs):
         if not isinstance(updates, list):
             raise CommandError("updates must be a list")
         layer = self._get_vector_layer(layer_id)
-        attr_map = {}
         for i, upd in enumerate(updates):
             self._check_item_keys(
                 upd, ("fid", "attributes"), required=("fid",), label=f"Update {i}"
             )
+        existing_fids = self._fetch_existing_fids(layer, [upd["fid"] for upd in updates])
+        fields = layer.fields()
+        field_indices = {}
+        attr_map = {}
+        for i, upd in enumerate(updates):
             fid = upd["fid"]
-            if not layer.getFeature(fid).isValid():
+            if fid not in existing_fids:
                 raise CommandError(f"Update {i}: no feature with fid {fid} in layer")
             attrs = self._attributes_dict(upd, f"Update {i}")
-            field_map = {}
-            for field_name, value in attrs.items():
-                idx = layer.fields().indexOf(field_name)
-                if idx < 0:
-                    names = [fld.name() for fld in layer.fields()]
-                    raise CommandError(
-                        f"Update {i}: no field '{field_name}' in layer (fields: {names})"
-                    )
-                field_map[idx] = value
+            field_map = {
+                self._resolve_field_index(fields, field_indices, field_name, f"Update {i}"): value
+                for field_name, value in attrs.items()
+            }
             if field_map:
                 attr_map.setdefault(fid, {}).update(field_map)
 
@@ -504,7 +579,6 @@ class FeatureHandlers:
         if not isinstance(updates, list):
             raise CommandError("updates must be a list")
         layer = self._get_vector_layer(layer_id)
-        geom_map = {}
         for i, upd in enumerate(updates):
             self._check_item_keys(
                 upd,
@@ -512,8 +586,11 @@ class FeatureHandlers:
                 required=("fid", "geometry_wkt"),
                 label=f"Update {i}",
             )
+        existing_fids = self._fetch_existing_fids(layer, [upd["fid"] for upd in updates])
+        geom_map = {}
+        for i, upd in enumerate(updates):
             fid = upd["fid"]
-            if not layer.getFeature(fid).isValid():
+            if fid not in existing_fids:
                 raise CommandError(f"Update {i}: no feature with fid {fid} in layer")
             geom = QgsGeometry.fromWkt(upd["geometry_wkt"])
             if geom.isNull():
@@ -644,6 +721,33 @@ class FeatureHandlers:
         )
         return layer.fields().indexOf(field_name), True
 
+    @staticmethod
+    def _all_attributes_markers():
+        """Return PyQGIS wildcard strings used by ``QgsExpression.referencedColumns()``."""
+        markers = {"#!allattributes!#"}
+        for cls, attr in (
+            (QgsFeatureRequest, "ALL_ATTRIBUTES"),
+            (QgsFeatureRequest, "AllAttributes"),
+            (QgsExpression, "AllAttributes"),
+        ):
+            val = getattr(cls, attr, None)
+            if isinstance(val, str):
+                markers.add(val)
+        return markers
+
+    @classmethod
+    def _calc_feature_request(cls, layer, expr):
+        """Build a ``QgsFeatureRequest`` trimmed to what *expr* actually reads."""
+        request = QgsFeatureRequest()
+        if not expr.needsGeometry() and FEAT_REQ_NO_GEOMETRY is not None:
+            request.setFlags(FEAT_REQ_NO_GEOMETRY)
+        cols = expr.referencedColumns()
+        if not cols:
+            request.setNoAttributes()
+        elif not cls._all_attributes_markers().intersection(cols):
+            request.setSubsetOfAttributes(sorted(cols), layer.fields())
+        return request
+
     @command
     def field_calculator(
         self,
@@ -673,40 +777,36 @@ class FeatureHandlers:
         expr.prepare(ctx)
 
         deadline = self._make_deadline("field_calculator")
-        if not layer.startEditing():
-            raise CommandError("Could not start editing layer")
-        try:
-            updated = 0
-            failed = 0
-            first_error = None
-            for feat in layer.getFeatures():
-                deadline.check()
-                ctx.setFeature(feat)
-                val = expr.evaluate(ctx)
-                # A feature the expression fails on keeps its old value; count it
-                # and keep the first reason instead of skipping it unseen.
-                if expr.hasEvalError():
-                    error = expr.evalErrorString()
-                elif not layer.changeAttributeValue(feat.id(), idx, val):
-                    error = f"could not write {val!r} to {field_name}"
-                else:
-                    updated += 1
-                    continue
+        request = self._calc_feature_request(layer, expr)
+        attr_map = {}
+        failed = 0
+        first_error = None
+        for feat in layer.getFeatures(request):
+            deadline.check()
+            ctx.setFeature(feat)
+            val = expr.evaluate(ctx)
+            # A feature the expression fails on keeps its old value; count it
+            # and keep the first reason instead of skipping it unseen.
+            if expr.hasEvalError():
                 failed += 1
                 if first_error is None:
-                    first_error = f"fid {feat.id()}: {error}"
-            if not layer.commitChanges():
-                errs = "; ".join(layer.commitErrors())
-                raise CommandError(f"Commit failed: {errs}")
-        except BaseException:
-            # Never leave the layer in an open edit session the caller cannot see.
-            layer.rollBack()
-            raise
+                    first_error = f"fid {feat.id()}: {expr.evalErrorString()}"
+                continue
+            attr_map[feat.id()] = {idx: val}
+
+        if attr_map:
+            self._provider_mutate(
+                layer,
+                lambda dp: dp.changeAttributeValues(attr_map),
+                f"Failed to update field '{field_name}'",
+            )
+            layer.triggerRepaint()
+
         response = {
             "ok": True,
             "field_name": field_name,
             "created": created,
-            "updated": updated,
+            "updated": len(attr_map),
             "failed": failed,
         }
         if first_error:
@@ -875,9 +975,14 @@ class FeatureHandlers:
         return {"fields": fields, "rows": rows, "count": len(rows), "truncated": truncated}
 
     def _identify_in_layer(self, layer, rect, to_ref, pt_geom, tolerance, limit):
-        """(hits, truncated) for *layer* in *rect*, compared in the point's CRS."""
+        """(hits, truncated) for *layer* in *rect*, compared in *pt_geom*'s CRS."""
+        request = QgsFeatureRequest()
+        request.setFilterRect(rect)
+        if tolerance == 0 and REQ_EXACT_INTERSECT is not None:
+            request.setFlags(REQ_EXACT_INTERSECT)
+        field_names = [f.name() for f in layer.fields()]
         feats = []
-        for feat in layer.getFeatures(QgsFeatureRequest().setFilterRect(rect)):
+        for feat in layer.getFeatures(request):
             geom = feat.geometry()
             if geom.isEmpty():
                 continue
@@ -896,7 +1001,10 @@ class FeatureHandlers:
             if len(feats) >= limit:
                 # A hit past the limit: stop, and say the list is partial.
                 return feats, True
-            attrs = {f.name(): self._convert_attribute(feat[f.name()]) for f in layer.fields()}
+            attrs = {
+                name: self._convert_attribute(val)
+                for name, val in zip(field_names, feat.attributes())
+            }
             attrs["_fid"] = feat.id()
             feats.append(attrs)
         return feats, False
@@ -923,17 +1031,29 @@ class FeatureHandlers:
             if layer is None or layer.type() != LAYER_VECTOR:
                 continue
             # The point and tolerance are in ref_crs; the features are in the
-            # layer's. Comparing them raw answered "nothing here" whenever the
-            # two differ, so search in layer CRS and compare in ref_crs.
-            to_project = QgsCoordinateTransform(layer.crs(), ref_crs, project)
-            reproject = layer.crs() != ref_crs and to_project.isValid()
+            # layer's. For exact point hits (tolerance == 0), transform the
+            # single query point into the layer's CRS once instead of cloning
+            # and reprojecting every candidate geometry. When tolerance > 0,
+            # keep comparisons in ref_crs so distance uses ref_crs units.
             try:
                 layer_rect = prefilter
-                if reproject:
-                    to_layer = QgsCoordinateTransform(ref_crs, layer.crs(), project)
-                    layer_rect = to_layer.transformBoundingBox(prefilter)
+                layer_pt = pt_geom
+                to_ref = None
+                if layer.crs() != ref_crs:
+                    if tolerance == 0:
+                        to_layer = QgsCoordinateTransform(ref_crs, layer.crs(), project)
+                        if to_layer.isValid():
+                            layer_rect = to_layer.transformBoundingBox(prefilter)
+                            layer_pt = QgsGeometry(pt_geom)
+                            layer_pt.transform(to_layer)
+                    else:
+                        to_project = QgsCoordinateTransform(layer.crs(), ref_crs, project)
+                        if to_project.isValid():
+                            to_layer = QgsCoordinateTransform(ref_crs, layer.crs(), project)
+                            layer_rect = to_layer.transformBoundingBox(prefilter)
+                            to_ref = to_project
                 feats, truncated = self._identify_in_layer(
-                    layer, layer_rect, to_project if reproject else None, pt_geom, tolerance, limit
+                    layer, layer_rect, to_ref, layer_pt, tolerance, limit
                 )
             except QgsCsException:
                 # The point lies outside what the layer's CRS can express; one

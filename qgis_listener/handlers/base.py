@@ -356,6 +356,7 @@ class HandlerBase:
         context = QgsExpressionContext(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
         if not expr.prepare(context) or expr.hasEvalError():
             raise CommandError(f"Expression error: {expr.evalErrorString()}")
+        return expr
 
     @staticmethod
     def _pick(mapping, key, label):

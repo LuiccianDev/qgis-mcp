@@ -444,7 +444,8 @@ def test_get_layer_features_caps_and_deadlines(plugin_handlers, monkeypatch):
         srv.get_layer_features("lid", offset=MAX_FEATURE_OFFSET + 1)
 
     # Timeout during expression counting
-    monkeypatch.setattr(srv, "_check_filter_expression", lambda _l, _e: None)
+    fake_expr = MagicMock(**{"needsGeometry.return_value": False})
+    monkeypatch.setattr(srv, "_check_filter_expression", lambda _l, _e: fake_expr)
     layer.getFeatures.return_value = [MagicMock(), MagicMock()]
     ticks = iter([0.0, 0.0, 100.0])
     monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
@@ -458,14 +459,13 @@ def test_get_layer_features_caps_and_deadlines(plugin_handlers, monkeypatch):
         srv.get_layer_features("lid")
 
 
-def test_field_calculator_timeout_rolls_back_edit_session(plugin_handlers, monkeypatch):
+def test_field_calculator_timeout_aborts_before_provider_write(plugin_handlers, monkeypatch):
     feat_mod = plugin_handlers.features
     base_mod = plugin_handlers.base
 
     layer = MagicMock()
     layer.type.return_value = base_mod.LAYER_VECTOR
     layer.isEditable.return_value = False
-    layer.startEditing.return_value = True
     layer.fields.return_value.indexOf.return_value = 0
     layer.getFeatures.return_value = [MagicMock(), MagicMock()]
     monkeypatch.setattr(
@@ -488,6 +488,12 @@ def test_field_calculator_timeout_rolls_back_edit_session(plugin_handlers, monke
         def evaluate(self, _ctx):
             return 42
 
+        def needsGeometry(self):
+            return False
+
+        def referencedColumns(self):
+            return set()
+
     monkeypatch.setattr(base_mod, "QgsExpression", _OkExpr)
     monkeypatch.setattr(feat_mod, "QgsExpression", _OkExpr)
 
@@ -500,8 +506,9 @@ def test_field_calculator_timeout_rolls_back_edit_session(plugin_handlers, monke
     with pytest.raises(base_mod.CommandError, match="field_calculator timed out"):
         Server().field_calculator("lid", "calc_col", "1 + 1")
 
-    layer.rollBack.assert_called_once()
-    layer.commitChanges.assert_not_called()
+    layer.dataProvider.return_value.changeAttributeValues.assert_not_called()
+    layer.startEditing.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
 
 
 def test_get_unique_values_caps_and_timeout(plugin_handlers, monkeypatch):
