@@ -409,3 +409,42 @@ async def test_compound_tools_enforce_pydantic_bounds_and_reject_unknown_layout_
         params={"layout_name": "L", "name": "Grid 1", "show_annotations": True, "crs": "EPSG:4326"},
     )
     assert send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_compound_settings_and_batch_reject_sensitive_keys():
+    send = AsyncMock(return_value={"key": "qgis/sketching/sketching_enabled", "value": "true"})
+    confirm = AsyncMock(return_value=True)
+    mcp = FastMCP("compound-settings-security-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=confirm)
+    ctx = make_ctx()
+
+    for blocked_key in (
+        "PostgreSQL/connections/example_conn/password",
+        "qgis/connections-wms/demo/password",
+        "proxy/proxyPassword",
+        "PostgreSQL//connections/demo/Password",
+        "auth/masterpassword",
+    ):
+        with pytest.raises(ToolError, match="sensitive setting key"):
+            await mcp._tool_manager.get_tool("settings").fn(
+                ctx=ctx, action="get", params={"key": blocked_key}
+            )
+        with pytest.raises(ToolError, match="sensitive setting key"):
+            await mcp._tool_manager.get_tool("settings").fn(
+                ctx=ctx, action="set", params={"key": blocked_key, "value": "x"}
+            )
+        with pytest.raises(ToolError, match="sensitive setting key"):
+            await mcp._tool_manager.get_tool("batch").fn(
+                ctx=ctx,
+                action="execute",
+                params={"commands": [{"type": "get_setting", "params": {"key": blocked_key}}]},
+            )
+    send.assert_not_called()
+    confirm.assert_not_awaited()
+
+    res = await mcp._tool_manager.get_tool("settings").fn(
+        ctx=ctx, action="get", params={"key": "qgis/sketching/sketching_enabled"}
+    )
+    assert res["value"] == "true"
+    send.assert_awaited_once_with("get_setting", {"key": "qgis/sketching/sketching_enabled"})

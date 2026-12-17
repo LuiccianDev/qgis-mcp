@@ -1648,3 +1648,43 @@ async def test_pydantic_tool_validation_raises_tool_error(mock_connection):
     with pytest.raises(ToolError):
         await srv.undo_edits(make_ctx(), layer_id="L1", steps=0)
     mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blocked_key",
+    [
+        "PostgreSQL/connections/example_conn/password",
+        "qgis/connections-wms/demo/password",
+        "proxy/proxyPassword",
+        "/proxy/proxyPassword",
+        "PostgreSQL//connections/demo/Password",
+        "auth/masterpassword",
+        "proxy/proxyUser",
+        "qgis/connections-wms/demo/username",
+    ],
+)
+async def test_settings_tools_reject_sensitive_keys_before_socket(mock_connection, blocked_key):
+    ctx = make_ctx()
+    with pytest.raises(ToolError, match="sensitive setting key"):
+        await srv.get_setting(ctx, key=blocked_key)
+    with pytest.raises(ToolError, match="sensitive setting key"):
+        await srv.set_setting(ctx, key=blocked_key, value="x")
+    with pytest.raises(ToolError, match="sensitive setting key"):
+        await srv.batch_commands(
+            ctx, commands=[{"type": "get_setting", "params": {"key": blocked_key}}]
+        )
+    mock_connection.send_command.assert_not_called()
+    ctx.elicit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_settings_tools_allow_benign_keys(mock_connection):
+    mock_connection.returns(
+        {"key": "qgis/sketching/sketching_enabled", "value": "true", "exists": True}
+    )
+    res = await srv.get_setting(make_ctx(), key="qgis/sketching/sketching_enabled")
+    assert res["value"] == "true"
+    mock_connection.send_command.assert_called_once_with(
+        "get_setting", {"key": "qgis/sketching/sketching_enabled"}, timeout=30
+    )

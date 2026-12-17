@@ -5,6 +5,7 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
+from qgis_mcp.validation import SettingKeyParams
 
 
 class SettingsToolset(BaseToolset):
@@ -26,6 +27,7 @@ class SettingsToolset(BaseToolset):
         async def get_setting(
             ctx: Context, key: str, instance: str | None = None
         ) -> dict[str, Any]:
+            self.validate(SettingKeyParams, key=key)
             return await _send("get_setting", {"key": key}, instance=instance)
 
         @mcp.tool(
@@ -36,6 +38,7 @@ class SettingsToolset(BaseToolset):
         async def set_setting(
             ctx: Context, key: str, value: str, instance: str | None = None
         ) -> dict:
+            self.validate(SettingKeyParams, key=key)
             if not await _confirm_destructive(
                 ctx, f"Set QGIS setting '{key}'? Incorrect settings can affect behavior."
             ):

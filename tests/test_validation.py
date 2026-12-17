@@ -24,6 +24,7 @@ from qgis_mcp.validation import (
     ProcessingParams,
     RenderMapParams,
     Screenshot3DParams,
+    SettingKeyParams,
     TransformCoordinatesParams,
     UndoRedoParams,
     validate_params,
@@ -476,3 +477,67 @@ class TestExtendedValidationModels:
             Screenshot3DParams(pitch=95.0)
         with pytest.raises(ValidationError):
             Screenshot3DParams(heading=400.0)
+
+
+class TestSettingKeyParams:
+    """Tests for sensitive QgsSettings key validation."""
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "qgis/sketching/sketching_enabled",
+            "locale/userLocale",
+            "layout/author_name",
+            "qgis/digitizing/default_snap_mode",
+        ],
+    )
+    def test_benign_keys_accepted(self, key):
+        params = SettingKeyParams(key=key)
+        assert params.key == key
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "PostgreSQL/connections/example_conn/password",
+            "PostgreSQL/connections/example_conn/username",
+            "PostgreSQL//connections/demo/Password",
+            r"PostgreSQL\connections\demo\password",
+            "qgis/connections-wms/demo/password",
+            "qgis/connections-wms/demo/username",
+            "proxy/proxyPassword",
+            "/proxy/proxyPassword",
+            "proxy/proxyUser",
+            "proxy/user",
+            "auth/masterpassword",
+            "qgis/auth/db",
+            "my_plugin/authcfg",
+            "my_plugin/api_key",
+            "my_plugin/apiKey",
+            "my_plugin/token",
+            "my_plugin/secret",
+            "my_plugin/pwd",
+            "my_plugin/passwd",
+            "my_plugin/credential",
+            "",
+            "   ",
+            "///",
+            "qgis/bad\x00key",
+        ],
+    )
+    def test_sensitive_or_empty_keys_rejected(self, key):
+        with pytest.raises(ValidationError):
+            SettingKeyParams(key=key)
+        with pytest.raises(ToolError):
+            validate_params(SettingKeyParams, key=key)
+
+    def test_batch_command_item_rejects_sensitive_setting_key(self):
+        with pytest.raises(ValidationError):
+            BatchCommandItem(
+                type="get_setting",
+                params={"key": "proxy/proxyPassword"},
+            )
+        ok = BatchCommandItem(
+            type="get_setting",
+            params={"key": "qgis/sketching/sketching_enabled"},
+        )
+        assert ok.type == "get_setting"

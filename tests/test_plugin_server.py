@@ -1063,3 +1063,123 @@ def test_diagnose_excludes_trailing_backslash_and_cmd_metacharacter_fixes(
     for rejected in ("0.0.1-a", "0.0.1-c", "0.0.1-win"):
         assert rejected not in fixes, (rejected, fixes)
     assert fixes.get("0.0.1-b") == 'uv --directory "/tmp/marker_b --injected-flag marker_val" sync'
+
+
+@pytest.mark.parametrize(
+    "blocked_key",
+    [
+        "PostgreSQL/connections/example_conn/password",
+        "PostgreSQL/connections/example_conn/username",
+        "PostgreSQL//connections/demo/Password",
+        r"PostgreSQL\connections\demo\password",
+        "qgis/connections-wms/demo/password",
+        "qgis/connections-wms/demo/username",
+        "proxy/proxyPassword",
+        "/proxy/proxyPassword",
+        "proxy//proxyUser",
+        "proxy/user",
+        "auth/masterpassword",
+        "qgis/auth/db",
+        "auth/",
+        "qgis/plugins/my_plugin/authcfg",
+        "qgis/plugins/my_plugin/api_key",
+        "qgis/plugins/my_plugin/apiKey",
+        "qgis/plugins/my_plugin/token",
+        "qgis/plugins/my_plugin/secret",
+        "qgis/plugins/my_plugin/pwd",
+        "qgis/plugins/my_plugin/passwd",
+        "qgis/plugins/my_plugin/credential",
+        "",
+        "   ",
+        "///",
+        "qgis/bad\x00key",
+        123,
+    ],
+)
+def test_sensitive_or_invalid_setting_keys_are_blocked_without_touching_qgs_settings(
+    server, server_module, monkeypatch, blocked_key
+):
+    """Blocked keys fail in get_setting, set_setting, and batch before touching QgsSettings."""
+    import qgis_listener.handlers.system as sys_mod
+
+    touched = []
+
+    class RecordingSettings:
+        def value(self, key):
+            touched.append(("value", key))
+            return "LEAKED"
+
+        def contains(self, key):
+            touched.append(("contains", key))
+            return True
+
+        def setValue(self, key, value):
+            touched.append(("setValue", key, value))
+
+    monkeypatch.setattr(sys_mod, "QgsSettings", RecordingSettings)
+
+    get_resp = server._dispatch({"type": "get_setting", "params": {"key": blocked_key}})
+    assert get_resp["status"] == "error"
+
+    set_resp = server._dispatch(
+        {"type": "set_setting", "params": {"key": blocked_key, "value": "x"}}
+    )
+    assert set_resp["status"] == "error"
+
+    batch_resp = server._dispatch(
+        {
+            "type": "batch",
+            "params": {"commands": [{"type": "get_setting", "params": {"key": blocked_key}}]},
+        }
+    )
+    assert batch_resp["status"] == "success"
+    assert batch_resp["result"][0]["status"] == "error"
+
+    assert touched == [], f"QgsSettings was accessed for blocked key {blocked_key!r}: {touched}"
+
+
+@pytest.mark.parametrize(
+    "benign_key",
+    [
+        "qgis/sketching/sketching_enabled",
+        "locale/userLocale",
+        "layout/author_name",
+    ],
+)
+def test_benign_setting_keys_work_in_get_set_and_batch(server, monkeypatch, benign_key):
+    """Normal QGIS preference keys still work across get_setting, set_setting, and batch."""
+    import qgis_listener.handlers.system as sys_mod
+
+    store = {benign_key: "true"}
+
+    class MemorySettings:
+        def value(self, key):
+            return store.get(key)
+
+        def contains(self, key):
+            return key in store
+
+        def setValue(self, key, value):
+            store[key] = value
+
+    monkeypatch.setattr(sys_mod, "QgsSettings", MemorySettings)
+
+    get_resp = server._dispatch({"type": "get_setting", "params": {"key": benign_key}})
+    assert get_resp["status"] == "success"
+    assert get_resp["result"] == {"key": benign_key, "value": "true", "exists": True}
+
+    set_resp = server._dispatch(
+        {"type": "set_setting", "params": {"key": benign_key, "value": "false"}}
+    )
+    assert set_resp["status"] == "success"
+    assert store[benign_key] == "false"
+
+    batch_resp = server._dispatch(
+        {
+            "type": "batch",
+            "params": {"commands": [{"type": "get_setting", "params": {"key": benign_key}}]},
+        }
+    )
+    assert batch_resp["status"] == "success"
+    assert batch_resp["result"][0]["status"] == "success"
+    assert batch_resp["result"][0]["result"]["value"] == "false"

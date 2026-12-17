@@ -3,6 +3,7 @@
 import contextlib
 import io
 import os
+import re
 import sys
 import time
 import traceback
@@ -36,6 +37,66 @@ from ..registry import command
 
 class _CodeDeadline(Exception):
     """Raised by the execute_code trace function once the budget is spent."""
+
+
+_SENSITIVE_SETTING_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "api-key",
+    "credential",
+    "authcfg",
+    "passphrase",
+    "private_key",
+    "privatekey",
+    "private-key",
+)
+
+_SENSITIVE_SETTING_SEGMENTS = frozenset(
+    {
+        "auth",
+        "proxyuser",
+        "proxy_user",
+    }
+)
+
+_CONNECTION_CREDENTIAL_SEGMENTS = frozenset(
+    {
+        "username",
+        "user",
+        "password",
+        "authcfg",
+    }
+)
+
+
+def _check_setting_key(key):
+    """Reject empty, malformed, or sensitive credential QgsSettings keys."""
+    if not isinstance(key, str):
+        raise CommandError("Setting key must be a non-empty string")
+    if re.search(r"[\x00-\x1f]", key):
+        raise CommandError("Setting key must not contain control characters")
+    normalized = re.sub(r"/+", "/", key.strip().replace("\\", "/")).strip("/")
+    segments = [seg.strip().lower() for seg in normalized.split("/") if seg.strip()]
+    if not segments:
+        raise CommandError("Setting key must be a non-empty string")
+    canonical = "/".join(segments)
+    if any(sub in canonical for sub in _SENSITIVE_SETTING_SUBSTRINGS) or any(
+        seg in _SENSITIVE_SETTING_SEGMENTS for seg in segments
+    ):
+        raise CommandError(f"Access to sensitive setting key is not allowed: {key!r}")
+    for idx, seg in enumerate(segments[:-1]):
+        rest = segments[idx + 1 :]
+        if (seg == "connections" or seg.startswith("connections-")) and any(
+            sub in _CONNECTION_CREDENTIAL_SEGMENTS for sub in rest
+        ):
+            raise CommandError(f"Access to sensitive setting key is not allowed: {key!r}")
+        if seg == "proxy" and any(sub in ("user", "username") for sub in rest):
+            raise CommandError(f"Access to sensitive setting key is not allowed: {key!r}")
 
 
 class SystemHandlers:
@@ -309,6 +370,7 @@ class SystemHandlers:
 
     @command
     def get_setting(self, key, **kwargs):
+        _check_setting_key(key)
         settings = QgsSettings()
         value = settings.value(key)
         return {
@@ -319,6 +381,7 @@ class SystemHandlers:
 
     @command
     def set_setting(self, key, value, **kwargs):
+        _check_setting_key(key)
         settings = QgsSettings()
         settings.setValue(key, value)
         return {"ok": True, "key": key}

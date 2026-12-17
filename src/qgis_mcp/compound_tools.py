@@ -34,6 +34,7 @@ from qgis_mcp.validation import (
     LayerPaginationParams,
     PostgreSQLConnectionParams,
     RenderMapParams,
+    SettingKeyParams,
     validate_params,
 )
 
@@ -1310,8 +1311,14 @@ class CompoundToolset:
         ) -> dict[str, Any]:
             return await _dispatch("variables", variables_actions, ctx, action, params)
 
+        async def settings_get(ctx, kwargs):
+            key = kwargs["key"]
+            validate_params(SettingKeyParams, key=key)
+            return await self._send("get_setting", {"key": key})
+
         async def settings_set(ctx, kwargs):
             key = kwargs["key"]
+            validate_params(SettingKeyParams, key=key)
             if not await self._confirm_destructive(
                 ctx, f"Set QGIS setting '{key}'? Incorrect settings can affect behavior."
             ):
@@ -1319,7 +1326,7 @@ class CompoundToolset:
             return await self._send("set_setting", {"key": key, "value": kwargs["value"]})
 
         settings_actions: dict[str, _Action] = {
-            "get": lambda ctx, kwargs: self._send("get_setting", {"key": kwargs["key"]}),
+            "get": settings_get,
             "set": settings_set,
         }
 
