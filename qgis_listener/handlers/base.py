@@ -26,8 +26,15 @@ class HandlerBase:
     """Layer lookup and value conversion used by every other mixin."""
 
     _URI_SECRET_RE = re.compile(
-        r"\b(sslpassword|password|pass|pwd)="
-        r"('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|\S*)",
+        r"(?:\b|(?<=%26)|(?<=%3f))"
+        r"(sslpassword|password|pass|pwd|token|access_token|apikey|api_key|secret)="
+        r"('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|(?:(?!%26)[^\s&#'\"])*)",
+        re.IGNORECASE,
+    )
+    _URI_AUTH_HEADER_RE = re.compile(
+        r"(?:\b|(?<=%26)|(?<=%3f))"
+        r"(http-header(?::|%3a)authorization)="
+        r"('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|(?:(?:Bearer|Basic)\s+)?(?:(?!%26)[^\s&#'\"])*)",
         re.IGNORECASE,
     )
     _URI_USERINFO_RE = re.compile(r"(://[^/\s:@]*:)([^/\s?#]+)(@)")
@@ -35,6 +42,7 @@ class HandlerBase:
     @classmethod
     def _redact_uri(cls, uri):
         redacted = cls._URI_SECRET_RE.sub(r"\1=***", uri or "")
+        redacted = cls._URI_AUTH_HEADER_RE.sub(r"\1=***", redacted)
         return cls._URI_USERINFO_RE.sub(r"\1***\3", redacted)
 
     @staticmethod

@@ -197,11 +197,58 @@ def test_connection_test_never_opens_the_credentials_dialog(handlers, qgis):
             "https://:tok3n@tiles.example.test/{z}/{x}/{y}.png",
             "https://:***@tiles.example.test/{z}/{x}/{y}.png",
         ),
+        (
+            "https://tiles.example.test/map?apikey=KEY_01&token=TOK_02&layer=roads#top",
+            "https://tiles.example.test/map?apikey=***&token=***&layer=roads#top",
+        ),
+        (
+            "https://tiles.example.test/map?apikey=KEY_01%26token=TOK_02%26z=10",
+            "https://tiles.example.test/map?apikey=***%26token=***%26z=10",
+        ),
+        (
+            "https://api.example.test/v1?api_key=AK_01&access_token=AT_02&secret=SEC_03#frag",
+            "https://api.example.test/v1?api_key=***&access_token=***&secret=***#frag",
+        ),
+        (
+            "type=xyz&url=https://tiles.example.test/{z}/{x}/{y}.png&http-header:Authorization=Bearer%20tok123&zmax=18",
+            "type=xyz&url=https://tiles.example.test/{z}/{x}/{y}.png&http-header:Authorization=***&zmax=18",
+        ),
+        (
+            "url=https://wms.example.test/ows http-header:Authorization=Bearer tok123 layers=roads",
+            "url=https://wms.example.test/ows http-header:Authorization=*** layers=roads",
+        ),
+        (
+            "url=https://wms.example.test/ows http-header:Authorization='Basic dXNlcjpwYXNz' layers=roads",
+            "url=https://wms.example.test/ows http-header:Authorization=*** layers=roads",
+        ),
+        (
+            "https://tiles.example.test/map?bypass=true&format=png",
+            "https://tiles.example.test/map?bypass=true&format=png",
+        ),
     ],
 )
 def test_redact_uri_leaves_no_secret_behind(server_class, uri, expected):
     """An escaped quote once ended the match early and leaked the tail of the value."""
     assert server_class._redact_uri(uri) == expected
+
+
+def test_list_connections_redacts_uri_secrets(handlers, qgis):
+    conn = MagicMock()
+    conn.uri.return_value = (
+        "url=https://tiles.example.test/map?apikey=SECRET_KEY_1&access_token=SECRET_TOK_2"
+        "&http-header:Authorization=Bearer%20SECRET_HDR_3&format=png"
+    )
+    qgis.metadata.connections.return_value = {"secured": conn}
+
+    result = qgis.server.list_connections(provider="postgres")
+
+    uri = result["connections"][0]["uri"]
+    for marker in ("SECRET_KEY_1", "SECRET_TOK_2", "SECRET_HDR_3"):
+        assert marker not in uri
+    assert "apikey=***" in uri
+    assert "access_token=***" in uri
+    assert "http-header:Authorization=***" in uri
+    assert "&format=png" in uri
 
 
 @pytest.mark.parametrize(

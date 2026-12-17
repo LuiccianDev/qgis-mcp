@@ -368,3 +368,144 @@ def test_get_layer_info_redacts_embedded_credentials_in_source(server, monkeypat
 
     assert "topsecret" not in info["source"]
     assert "password=***" in info["source"]
+
+
+@pytest.mark.parametrize(
+    ("source", "markers", "preserved"),
+    [
+        (
+            "type=xyz&url=https://tiles.example.test/map?apikey=MARKER_API_KEY_02%26token=MARKER_TOKEN_03",
+            ("MARKER_API_KEY_02", "MARKER_TOKEN_03"),
+            "apikey=***%26token=***",
+        ),
+        (
+            "url=https://api.example.test/wms?api_key=AK_99&access_token=AT_88&secret=SEC_77&layers=roads",
+            ("AK_99", "AT_88", "SEC_77"),
+            "&layers=roads",
+        ),
+        (
+            "type=xyz&url=https://tiles.example.test/{z}/{x}/{y}.png&http-header:Authorization=Bearer%20HDR_66&zmax=18",
+            ("HDR_66",),
+            "&zmax=18",
+        ),
+    ],
+)
+def test_get_layer_info_redacts_extended_uri_secrets(
+    server, monkeypatch, source, markers, preserved
+):
+    layer = MagicMock()
+    layer.id.return_value = "L2"
+    layer.name.return_value = "web_layer"
+    layer.source.return_value = source
+    layer.providerType.return_value = "wms"
+    layer.isValid.return_value = True
+    monkeypatch.setattr(server, "_layer", lambda lid: layer)
+
+    info = server.get_layer_info("L2")
+
+    for marker in markers:
+        assert marker not in info["source"]
+    assert preserved in info["source"]
+
+
+def test_journal_and_export_session_redact_credentials_at_record_time(server, tmp_path):
+    pg_uri = "dbname='gis' host='127.0.0.1' user='u' password='MARKER_PG_PASSWORD_01'"
+    xyz_url = "https://tiles.example.test/map?apikey=MARKER_API_KEY_02%26token=MARKER_TOKEN_03"
+    code = (
+        "uri = \"dbname='gis' password='MARKER_CODE_PASS_05'\"\n"
+        "url = 'https://alice:MARKER_CODE_USERINFO_06@tiles.example.test/m?api_key=MARKER_CODE_KEY_07&z=1'\n"
+    )
+
+    server._dispatch(
+        {
+            "type": "add_vector_layer",
+            "params": {"path": pg_uri, "name": "pg_layer", "provider": "postgres"},
+        }
+    )
+    server._dispatch(
+        {
+            "type": "add_web_layer",
+            "params": {"url": xyz_url, "service": "xyz", "name": "web_layer"},
+        }
+    )
+    server._dispatch(
+        {
+            "type": "set_setting",
+            "params": {
+                "key": "qgis/connections-postgres/prod/password",
+                "value": "MARKER_SETTING_SECRET_04",
+            },
+        }
+    )
+    server._dispatch(
+        {
+            "type": "set_setting",
+            "params": {"key": "qgis/locale/userLocale", "value": "en_US"},
+        }
+    )
+    server._dispatch({"type": "execute_code", "params": {"code": code}})
+    server._record(
+        "execute_processing",
+        {
+            "algorithm": "native:buffer",
+            "parameters": {
+                "INPUT": "https://api.example.test/data?access_token=MARKER_NESTED_08&fmt=json",
+                "EXTRAS": ["secret=MARKER_LIST_09"],
+            },
+        },
+    )
+
+    markers = (
+        "MARKER_PG_PASSWORD_01",
+        "MARKER_API_KEY_02",
+        "MARKER_TOKEN_03",
+        "MARKER_SETTING_SECRET_04",
+        "MARKER_CODE_PASS_05",
+        "MARKER_CODE_USERINFO_06",
+        "MARKER_CODE_KEY_07",
+        "MARKER_NESTED_08",
+        "MARKER_LIST_09",
+    )
+
+    # Secrets must not be stored in memory in self._journal.
+    journal_repr = repr(list(server._journal))
+    for marker in markers:
+        assert marker not in journal_repr
+
+    # Non-sensitive settings and trailing query params stay intact.
+    script = server.export_session()["script"]
+    compile(script, "replay.py", "exec")
+    for marker in markers:
+        assert marker not in script
+    assert "value='en_US'" in script
+    assert "value='***'" in script
+    assert "&fmt=json" in script
+    assert "&z=1" in script
+
+    # Export to disk is equally scrubbed.
+    out_path = tmp_path / "exported.py"
+    server.export_session(path=str(out_path))
+    disk_script = out_path.read_text(encoding="utf-8")
+    for marker in markers:
+        assert marker not in disk_script
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "qgis/connections-postgres/prod/password",
+        "qgis/proxy/proxyPasswd",
+        "plugins/custom/db_pwd",
+        "plugins/custom/client_secret",
+        "plugins/custom/accessToken",
+        "plugins/custom/apikey",
+        "plugins/custom/api_key",
+        "qgis/connections-wms/prod/authcfg",
+        "plugins/custom/aws_credential",
+    ],
+)
+def test_set_setting_masks_sensitive_keys_in_journal(server, key):
+    server._dispatch({"type": "set_setting", "params": {"key": key, "value": "SUPER_SECRET_VALUE"}})
+
+    assert server._journal[-1]["params"]["value"] == "***"
+    assert "SUPER_SECRET_VALUE" not in server.export_session()["script"]
