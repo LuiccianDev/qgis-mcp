@@ -5,6 +5,7 @@ QGIS MCP Server - Exposes QGIS operations as MCP tools, resources, and prompts.
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 from typing import Any
@@ -231,6 +233,11 @@ _locks_guard = threading.Lock()  # guards creation of entries in _qgis_locks
 _async_instance_locks: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
+_instance_executors: dict[str, ThreadPoolExecutor] = {}
+_executors_guard = threading.Lock()  # guards creation/teardown of entries in _instance_executors
+_inflight_instance_workers: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Future[Any]]
+] = weakref.WeakKeyDictionary()
 
 
 def _get_instance_lock(instance: str) -> threading.Lock:
@@ -254,12 +261,38 @@ def _get_async_instance_lock(instance: str) -> asyncio.Lock:
     return lock
 
 
+def _get_instance_executor(instance: str) -> ThreadPoolExecutor:
+    """Return the single-worker ThreadPoolExecutor for *instance*, creating it on first use."""
+    with _executors_guard:
+        executor = _instance_executors.get(instance)
+        if executor is None:
+            executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix=f"qgis-mcp-{instance}",
+            )
+            _instance_executors[instance] = executor
+        return executor
+
+
+def _shutdown_instance_executors() -> None:
+    """Shut down and clear all per-instance executors without blocking the event loop."""
+    with _executors_guard:
+        executors = list(_instance_executors.items())
+        _instance_executors.clear()
+    for name, executor in executors:
+        logger.debug("Shutting down executor for QGIS instance %r", name)
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _get_inflight_workers() -> dict[str, asyncio.Future[Any]]:
+    """Return the per-event-loop map of active in-flight worker futures."""
+    loop = asyncio.get_running_loop()
+    return _inflight_instance_workers.setdefault(loop, {})
+
+
 def _resolve_async_lock_key(instance: str | None) -> str:
-    """Resolve the async lock key without rejecting unknown explicit names early."""
-    if instance is not None:
-        return instance
-    instances = get_instances()
-    return implicit_instance(instances) if instances else DEFAULT_INSTANCE
+    """Validate and resolve the async lock key for *instance*."""
+    return resolve_instance(instance)
 
 
 def get_qgis_connection(instance: str = DEFAULT_INSTANCE) -> QgisMCPClient:
@@ -525,6 +558,47 @@ def _get_error_hint(message: str) -> str | None:
     return None
 
 
+async def _run_instance_worker(
+    name: str,
+    command_type: str,
+    params: dict | None,
+    timeout: int,
+) -> dict:
+    """Run one ``_send_sync`` attempt on *name*'s dedicated single-worker executor.
+
+    If a previous caller for *name* was cancelled while its worker thread stayed
+    blocked in socket I/O, await that prior future asynchronously on the event
+    loop before submitting a new call so no extra threads are queued and the
+    caller still cancels promptly via ``asyncio.shield``.
+    """
+    loop = asyncio.get_running_loop()
+    inflight = _get_inflight_workers()
+
+    while (prior := inflight.get(name)) is not None and not prior.done():
+        with contextlib.suppress(Exception):
+            await asyncio.shield(prior)
+
+    executor = _get_instance_executor(name)
+    ctx = contextvars.copy_context()
+    worker_fut = loop.run_in_executor(
+        executor, ctx.run, _send_sync, command_type, params, timeout, name, 1
+    )
+    inflight[name] = worker_fut
+
+    def _cleanup_worker(fut: asyncio.Future[Any]) -> None:
+        if inflight.get(name) is fut:
+            inflight.pop(name, None)
+        if not fut.cancelled():
+            fut.exception()
+
+    worker_fut.add_done_callback(_cleanup_worker)
+    try:
+        return await asyncio.shield(worker_fut)
+    finally:
+        if worker_fut.done() and inflight.get(name) is worker_fut:
+            inflight.pop(name, None)
+
+
 async def _send(
     command_type: str,
     params: dict | None = None,
@@ -532,21 +606,19 @@ async def _send(
     instance: str | None = None,
     retries: int | None = None,
 ) -> dict:
-    """Send a command via asyncio.to_thread, serialized per instance on the event loop."""
+    """Send a command on the target instance's dedicated executor, serialized on the event loop."""
     try:
-        lock_key = _resolve_async_lock_key(instance)
-        async with _get_async_instance_lock(lock_key):
+        name = resolve_instance(instance)
+        async with _get_async_instance_lock(name):
             last_exc: Exception | None = None
             max_retries, delays = _retry_schedule(retries)
             for attempt in range(max_retries):
                 try:
-                    return await asyncio.to_thread(
-                        _send_sync, command_type, params, timeout, instance, 1
-                    )
+                    return await _run_instance_worker(name, command_type, params, timeout)
                 except _CONNECTION_ERRORS as exc:
                     last_exc = exc
                     delay = _retry_delay_or_raise(
-                        exc, command_type, lock_key, attempt, max_retries, delays
+                        exc, command_type, name, attempt, max_retries, delays
                     )
                     await asyncio.sleep(delay)
             raise last_exc  # type: ignore[misc]  # unreachable, but satisfies type checker
@@ -648,6 +720,7 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
         for name in list(_qgis_connections):
             logger.info(f"Disconnecting from QGIS instance {name!r} on shutdown")
             _invalidate_connection(name)
+        _shutdown_instance_executors()
         logger.info("QgisMCPServer shut down")
 
 

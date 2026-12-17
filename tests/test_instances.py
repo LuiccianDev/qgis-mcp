@@ -13,6 +13,7 @@ import os
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -296,7 +297,10 @@ async def test_every_tool_forwards_instance():
     assert len(tool_fns) == len(tools), "some tools are not module-level functions"
 
     checked, skipped = 0, []
-    with patch("qgis_mcp.server._send_sync", fake_send_sync):
+    with (
+        patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "default=9878,probe=9879"}, clear=True),
+        patch("qgis_mcp.server._send_sync", fake_send_sync),
+    ):
         for fn in tool_fns:
             sig = inspect.signature(fn)
             if "instance" not in sig.parameters:
@@ -841,3 +845,250 @@ async def test_async_send_preserves_retry_schedules_and_error_hints(cold_start):
 
     assert client.send_command.call_count == 1
     mock_async_sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_inflight_calls_does_not_starve_healthy_instance_or_default_executor(
+    connected,
+):
+    """Repeated in-flight cancellations on a blocked instance must not exhaust the default pool."""
+    loop = asyncio.get_running_loop()
+    prev_default_executor = getattr(loop, "_default_executor", None)
+    bounded_default = ThreadPoolExecutor(max_workers=2, thread_name_prefix="test-bounded-default")
+    loop.set_default_executor(bounded_default)
+
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    in_flight = 0
+    max_in_flight = 0
+    worker_threads: set[int] = set()
+    counter_lock = threading.Lock()
+
+    def slow_send(command_type, params=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        with counter_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            worker_threads.add(threading.get_ident())
+        slow_started.set()
+        try:
+            release_slow.wait(timeout=5.0)
+            return {"status": "success", "result": {"cmd": command_type}}
+        finally:
+            with counter_lock:
+                in_flight -= 1
+
+    slow_client = MagicMock(spec=QgisMCPClient)
+    slow_client.socket = MagicMock()
+    slow_client.send_command.side_effect = slow_send
+
+    healthy_client = MagicMock(spec=QgisMCPClient)
+    healthy_client.socket = MagicMock()
+    healthy_client.send_command.return_value = {
+        "status": "success",
+        "result": {"pong": True, "qgis_version": "3.40.0", "profile_folder": "/p/default"},
+    }
+    clients = {"slow": slow_client, "healthy": healthy_client}
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(5)
+    healthy_port = listener.getsockname()[1]
+
+    cache_uri = srv._cache_as_resource({"hello": "world"})
+    cache_id = cache_uri.rsplit("/", 1)[-1]
+
+    try:
+        with (
+            patch.dict(
+                os.environ,
+                {"QGIS_MCP_INSTANCES": f"slow=127.0.0.1:9876,healthy=127.0.0.1:{healthy_port}"},
+                clear=True,
+            ),
+            patch("qgis_mcp.server.get_qgis_connection", side_effect=lambda name: clients[name]),
+            patch(
+                "qgis_mcp.server._probe_instance",
+                side_effect=lambda name, host, port: name == "healthy",
+            ),
+        ):
+            connected("slow", "healthy")
+
+            # Start and cancel more in-flight calls than the bounded default executor has workers.
+            for idx in range(4):
+                task = asyncio.create_task(srv._send(f"render_{idx}", instance="slow"))
+                if idx == 0:
+                    assert await asyncio.to_thread(slow_started.wait, 5.0)
+                else:
+                    await asyncio.sleep(0.01)
+                t0 = time.perf_counter()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                cancel_elapsed = time.perf_counter() - t0
+                assert cancel_elapsed < 0.1, (
+                    f"cancelled caller blocked for {cancel_elapsed * 1000:.1f} ms"
+                )
+
+            # Healthy instance, list_qgis_instances, and cached_resource must stay responsive.
+            t0 = time.perf_counter()
+            ping_res = await asyncio.wait_for(srv._send("ping", instance="healthy"), timeout=0.5)
+            assert ping_res["pong"] is True
+            assert time.perf_counter() - t0 < 0.2
+
+            t0 = time.perf_counter()
+            listed = await asyncio.wait_for(srv.list_qgis_instances(make_ctx()), timeout=0.5)
+            assert listed["count"] == 2
+            assert time.perf_counter() - t0 < 0.2
+
+            t0 = time.perf_counter()
+            cached = await asyncio.wait_for(srv.cached_resource(cache_id), timeout=0.5)
+            assert json.loads(cached) == {"hello": "world"}
+            assert time.perf_counter() - t0 < 0.2
+
+            # Release the blocked worker and confirm a follow-up call uses the same single worker.
+            release_slow.set()
+            followup = await asyncio.wait_for(srv._send("after", instance="slow"), timeout=1.0)
+            assert followup == {"cmd": "after"}
+            assert max_in_flight == 1
+            assert len(worker_threads) == 1
+    finally:
+        release_slow.set()
+        srv._resource_cache.pop(cache_id, None)
+        listener.close()
+        if prev_default_executor is not None:
+            loop.set_default_executor(prev_default_executor)
+            bounded_default.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_followup_after_inflight_cancellation_waits_for_prior_worker_asynchronously(
+    connected,
+):
+    """A follow-up call after in-flight cancellation waits on the prior worker without overlapping."""
+    started = threading.Event()
+    release = threading.Event()
+    in_flight = 0
+    max_in_flight = 0
+    calls: list[str] = []
+    counter_lock = threading.Lock()
+
+    def gated_send(command_type, params=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        with counter_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            calls.append(command_type)
+        try:
+            if command_type == "first":
+                started.set()
+                release.wait(timeout=5.0)
+                raise CommandTimeout("first timed out after caller cancelled")
+            return {"status": "success", "result": {"cmd": command_type}}
+        finally:
+            with counter_lock:
+                in_flight -= 1
+
+    client = MagicMock(spec=QgisMCPClient)
+    client.socket = MagicMock()
+    client.send_command.side_effect = gated_send
+
+    try:
+        with (
+            patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "a=9876"}, clear=True),
+            patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+            patch("qgis_mcp.server._invalidate_connection"),
+        ):
+            connected("a")
+            first = asyncio.create_task(srv._send("first", instance="a"))
+            assert await asyncio.to_thread(started.wait, 5.0)
+
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            # Second caller waits asynchronously on the orphaned worker; cancelling it is prompt too.
+            second = asyncio.create_task(srv._send("second", instance="a"))
+            await asyncio.sleep(0.02)
+            assert not second.done()
+            assert calls == ["first"]
+
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+
+            # Third caller waits for the first worker, ignores its orphaned error, then runs cleanly.
+            third = asyncio.create_task(srv._send("third", instance="a"))
+            await asyncio.sleep(0.02)
+            assert not third.done()
+            assert calls == ["first"]
+
+            release.set()
+            assert await asyncio.wait_for(third, timeout=1.0) == {"cmd": "third"}
+            assert max_in_flight == 1
+            assert calls == ["first", "third"]
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_unknown_instance_names_do_not_allocate_locks_or_executors():
+    """Rejecting unknown instance names in _send must add zero lock or executor entries."""
+    loop = asyncio.get_running_loop()
+    locks_before = set(srv._async_instance_locks.get(loop, ()))
+    inflight_before = set(srv._inflight_instance_workers.get(loop, ()))
+    executors_before = set(srv._instance_executors)
+
+    with patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "a=9876,b=9877"}, clear=True):
+        for name in ["", *(f"unknown_{i}" for i in range(25))]:
+            with pytest.raises(
+                ToolError,
+                match=r"Unknown QGIS instance: .*Configured instances: a, b",
+            ):
+                await srv._send("ping", instance=name)
+
+    assert set(srv._async_instance_locks.get(loop, ())) == locks_before
+    assert set(srv._inflight_instance_workers.get(loop, ())) == inflight_before
+    assert set(srv._instance_executors) == executors_before
+
+
+@pytest.mark.asyncio
+async def test_server_lifespan_shutdown_clears_executors_without_hanging_on_stalled_worker(
+    connected,
+):
+    """server_lifespan teardown shuts down per-instance executors without waiting on stalled sockets."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def stalled_send(command_type, params=None, timeout=30):
+        started.set()
+        release.wait(timeout=5.0)
+        return {"status": "success", "result": {"ok": True}}
+
+    client = MagicMock(spec=QgisMCPClient)
+    client.socket = MagicMock()
+    client.send_command.side_effect = stalled_send
+
+    try:
+        with (
+            patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "stalled=9876"}, clear=True),
+            patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+        ):
+            connected("stalled")
+            t_exit_start = 0.0
+            async with srv.server_lifespan(srv.mcp):
+                task = asyncio.create_task(srv._send("render_map", instance="stalled"))
+                assert await asyncio.to_thread(started.wait, 5.0)
+                assert "stalled" in srv._instance_executors
+
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                t_exit_start = time.perf_counter()
+
+            shutdown_elapsed = time.perf_counter() - t_exit_start
+            assert shutdown_elapsed < 0.2, (
+                f"lifespan shutdown stalled for {shutdown_elapsed * 1000:.1f} ms"
+            )
+            assert srv._instance_executors == {}
+    finally:
+        release.set()
