@@ -37,6 +37,10 @@ TOKEN_FILENAME = "token"  # noqa: S105 - filename, not a credential
 _MIN_TOKEN_BYTES = 32
 
 
+class TokenFileError(RuntimeError):
+    """The shared token file exists but cannot be decoded as valid UTF-8."""
+
+
 def _config_root():
     """The per-user configuration root.
 
@@ -75,6 +79,12 @@ def _file_token():
     try:
         with open(path, encoding="utf-8") as handle:
             return handle.read().strip()
+    except UnicodeDecodeError as exc:
+        raise TokenFileError(
+            f"Token file '{path}' is not valid UTF-8. "
+            "Regenerate or revoke it in the QGIS MCP Configurator, "
+            "or delete the file and restart."
+        ) from exc
     except OSError:
         return ""
 
@@ -145,22 +155,31 @@ def revoke_token():
 def token_status():
     """What the UI needs to describe the current state.
 
-    ``source`` says where ``token`` came from: the environment, the file, or
-    nowhere. ``token`` is the value itself, so the UI can offer to copy it.
+    ``source`` says where ``token`` came from: the environment, the file,
+    nowhere, or ``invalid`` when the token file cannot be decoded. ``token`` is
+    the value itself, so the UI can offer to copy it.
     """
+    error = None
     env_token = _env_token()
     if env_token:
         source, token = "env", env_token
     else:
-        file_token = _file_token()
-        source, token = ("file", file_token) if file_token else ("none", None)
+        try:
+            file_token = _file_token()
+        except TokenFileError as exc:
+            source, token, error = "invalid", None, str(exc)
+        else:
+            source, token = ("file", file_token) if file_token else ("none", None)
     try:
         path = token_path()
     except RuntimeError:
         path = ""
-    return {
+    status = {
         "active": bool(token),
         "source": source,
         "path": path,
         "token": token,
     }
+    if error is not None:
+        status["error"] = error
+    return status

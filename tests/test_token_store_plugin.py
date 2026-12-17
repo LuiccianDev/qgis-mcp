@@ -185,3 +185,41 @@ def test_read_token_survives_an_unresolvable_home(store, monkeypatch):
     monkeypatch.setattr(store, "_config_root", no_home)
     assert store.read_token() is None
     assert store.token_status()["active"] is False
+
+
+def test_invalid_utf8_file_raises_token_file_error(store):
+    target = Path(store.token_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xff\xfeinvalid-utf8")
+
+    with pytest.raises(store.TokenFileError, match="not valid UTF-8") as exc_info:
+        store.read_token()
+    assert str(target) in str(exc_info.value)
+
+
+def test_invalid_utf8_file_reports_invalid_status(store):
+    target = Path(store.token_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\x80\x81\x82")
+
+    status = store.token_status()
+    assert status["active"] is False
+    assert status["source"] == "invalid"
+    assert status["token"] is None
+    assert status["path"] == str(target)
+    assert "not valid UTF-8" in status["error"]
+    assert str(target) in status["error"]
+
+
+def test_env_token_overrides_invalid_utf8_file(store, monkeypatch):
+    target = Path(store.token_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xff\xfe\xfd")
+    monkeypatch.setenv("QGIS_MCP_TOKEN", "env-wins")
+
+    assert store.read_token() == "env-wins"
+    status = store.token_status()
+    assert status["active"] is True
+    assert status["source"] == "env"
+    assert status["token"] == "env-wins"
+    assert "error" not in status
