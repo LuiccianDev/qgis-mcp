@@ -2,7 +2,9 @@
 
 import json
 import re
-from unittest.mock import MagicMock, patch
+import select
+import socket
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -10,8 +12,8 @@ import qgis_mcp.server as srv
 from conftest import make_ctx
 from qgis_mcp import protocol
 from qgis_mcp.helpers import HEADER_STRUCT, enrich_diagnose, get_auth_token
-from qgis_mcp.protocol import CommandTimeout, get_client_version
-from qgis_mcp.server import QgisMCPClient, ToolError, _send_sync
+from qgis_mcp.protocol import CommandTimeout, PostSendConnectionError, get_client_version
+from qgis_mcp.server import QgisMCPClient, ToolError, _send, _send_sync
 
 
 def test_send_unwraps_success_envelope(mock_connection):
@@ -413,3 +415,268 @@ def test_streamable_http_refuses_to_proxy_an_active_shared_token_by_default(monk
     monkeypatch.delenv("QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP", raising=False)
     with pytest.raises(ToolError, match="streamable-http"):
         _send_sync("ping")
+
+
+# ---------------------------------------------------------------------------
+# Socket liveness probe on checkout & pre-send vs post-send retry gating
+# ---------------------------------------------------------------------------
+
+
+def test_get_qgis_connection_replaces_peer_closed_socket_immediately(clean_pool, monkeypatch):
+    """A peer-closed loopback socket in CLOSE_WAIT is replaced on the very next checkout."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    port = listener.getsockname()[1]
+    accepted: list[socket.socket] = []
+
+    try:
+        monkeypatch.setenv("QGIS_MCP_HOST", "127.0.0.1")
+        monkeypatch.setenv("QGIS_MCP_PORT", str(port))
+        monkeypatch.delenv("QGIS_MCP_INSTANCES", raising=False)
+
+        first = srv.get_qgis_connection("default")
+        peer1, _ = listener.accept()
+        accepted.append(peer1)
+
+        # While the peer stays open and idle, the pooled connection is reused.
+        assert first.is_alive() is True
+        assert srv.get_qgis_connection("default") is first
+
+        # Peer closes the socket, putting the client end in CLOSE_WAIT immediately (<5s).
+        peer1.close()
+        # Wait until the FIN reaches our loopback socket so the probe is deterministic.
+        ready, _, _ = select.select([first.socket], [], [], 1.0)
+        assert ready, "peer FIN did not arrive on loopback socket"
+
+        assert first.is_alive() is False
+
+        # The very next checkout detects CLOSE_WAIT and opens a fresh connection.
+        second = srv.get_qgis_connection("default")
+        peer2, _ = listener.accept()
+        accepted.append(peer2)
+
+        assert second is not first
+        assert first.socket is None
+        assert second.is_alive() is True
+    finally:
+        for sock in accepted:
+            sock.close()
+        listener.close()
+
+
+def test_get_qgis_connection_replaces_socket_with_residual_bytes(clean_pool, monkeypatch):
+    """An idle pooled socket with unexpected residual bytes is treated as unhealthy and replaced."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    port = listener.getsockname()[1]
+    accepted: list[socket.socket] = []
+
+    try:
+        monkeypatch.setenv("QGIS_MCP_HOST", "127.0.0.1")
+        monkeypatch.setenv("QGIS_MCP_PORT", str(port))
+        monkeypatch.delenv("QGIS_MCP_INSTANCES", raising=False)
+
+        first = srv.get_qgis_connection("default")
+        peer1, _ = listener.accept()
+        accepted.append(peer1)
+
+        # Unsolicited bytes arrive on an idle socket (e.g. desynced framing).
+        peer1.sendall(b"stale")
+        ready, _, _ = select.select([first.socket], [], [], 1.0)
+        assert ready, "residual bytes did not arrive on loopback socket"
+
+        assert first.is_alive() is False
+
+        second = srv.get_qgis_connection("default")
+        peer2, _ = listener.accept()
+        accepted.append(peer2)
+
+        assert second is not first
+        assert first.socket is None
+        assert second.is_alive() is True
+    finally:
+        for sock in accepted:
+            sock.close()
+        listener.close()
+
+
+def test_client_send_command_raises_pre_send_error_when_sendall_fails():
+    """Writing failure before transmission raises a pre-send ConnectionError, not post-send."""
+    client = QgisMCPClient()
+    sock = MagicMock()
+    sock.sendall.side_effect = BrokenPipeError("[Errno 32] Broken pipe")
+    client.socket = sock
+
+    with pytest.raises(BrokenPipeError) as exc_info:
+        client.send_command("add_features", {"layer_id": "l1", "features": []})
+
+    assert not isinstance(exc_info.value, PostSendConnectionError)
+    assert client.socket is None
+    sock.close.assert_called_once()
+
+
+def test_client_send_command_raises_post_send_error_when_recv_exact_fails():
+    """Disconnects in _recv_exact after sendall raise PostSendConnectionError and disconnect."""
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+    client._recv_exact = MagicMock(side_effect=ConnectionError("Connection closed"))  # type: ignore[method-assign]
+
+    with pytest.raises(PostSendConnectionError, match="verify project state"):
+        client.send_command("add_features", {"layer_id": "l1", "features": []})
+
+    sock.sendall.assert_called_once()
+    assert client.socket is None
+    sock.close.assert_called_once()
+
+
+def test_client_send_command_raises_post_send_error_when_json_loads_fails():
+    """Malformed JSON response after sendall raises PostSendConnectionError and disconnects."""
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+    bad_payload = b"{not valid json"
+    frames = [HEADER_STRUCT.pack(len(bad_payload)), bad_payload]
+    client._recv_exact = MagicMock(side_effect=lambda _n: frames.pop(0))  # type: ignore[method-assign]
+
+    with pytest.raises(PostSendConnectionError, match="Protocol framing error"):
+        client.send_command("execute_code", {"code": "x = 1"})
+
+    sock.sendall.assert_called_once()
+    assert client.socket is None
+    sock.close.assert_called_once()
+
+
+def test_client_send_command_preserves_command_timeout_after_sendall():
+    """TimeoutError during response read still raises CommandTimeout, not PostSendConnectionError."""
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+    client._recv_exact = MagicMock(side_effect=TimeoutError("timed out"))  # type: ignore[method-assign]
+
+    with pytest.raises(CommandTimeout) as exc_info:
+        client.send_command("ping", timeout=5)
+
+    assert not isinstance(exc_info.value, PostSendConnectionError)
+    assert client.socket is None
+
+
+@pytest.mark.parametrize(
+    "command_type",
+    ["add_features", "delete_features", "execute_code", "create_new_project"],
+)
+def test_send_sync_does_not_retry_mutating_commands_on_post_send_disconnect(
+    connected, command_type
+):
+    """Post-send disconnects never re-execute mutating commands."""
+    client = MagicMock(spec=QgisMCPClient)
+    client.send_command.side_effect = PostSendConnectionError(
+        "Connection lost after sending command; verify project state."
+    )
+
+    connected("default")
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+        patch("qgis_mcp.server._invalidate_connection") as mock_invalidate,
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+        pytest.raises(PostSendConnectionError, match="verify project state"),
+    ):
+        _send_sync(command_type, {})
+
+    assert client.send_command.call_count == 1
+    mock_sleep.assert_not_called()
+    mock_invalidate.assert_called_once_with("default")
+
+
+@pytest.mark.parametrize(
+    "command_type",
+    ["add_features", "delete_features", "execute_code", "create_new_project"],
+)
+def test_send_sync_still_retries_mutating_commands_on_pre_send_connect_failure(
+    connected, command_type
+):
+    """Pre-send connect failures still retry mutating commands on the normal schedule."""
+    second_client = MagicMock(spec=QgisMCPClient)
+    second_client.send_command.return_value = {"status": "success", "result": {"ok": True}}
+
+    connected("default")
+    with (
+        patch(
+            "qgis_mcp.server.get_qgis_connection",
+            side_effect=[ConnectionError("Could not connect"), second_client],
+        ) as mock_connect,
+        patch("qgis_mcp.server._invalidate_connection"),
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+    ):
+        result = _send_sync(command_type, {})
+
+    assert result == {"ok": True}
+    assert mock_connect.call_count == 2
+    second_client.send_command.assert_called_once()
+    mock_sleep.assert_called_once_with(0.5)
+
+
+@pytest.mark.parametrize("command_type", ["ping", "get_layers", "get_project_info"])
+def test_send_sync_retries_read_only_commands_on_post_send_disconnect(connected, command_type):
+    """Allowlisted read-only commands recover automatically from post-send disconnects."""
+    first_client = MagicMock(spec=QgisMCPClient)
+    first_client.send_command.side_effect = PostSendConnectionError("Connection lost after send")
+    second_client = MagicMock(spec=QgisMCPClient)
+    second_client.send_command.return_value = {"status": "success", "result": {"ok": True}}
+
+    connected("default")
+    with (
+        patch(
+            "qgis_mcp.server.get_qgis_connection",
+            side_effect=[first_client, second_client],
+        ),
+        patch("qgis_mcp.server._invalidate_connection") as mock_invalidate,
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+    ):
+        result = _send_sync(command_type)
+
+    assert result == {"ok": True}
+    first_client.send_command.assert_called_once()
+    second_client.send_command.assert_called_once()
+    mock_invalidate.assert_called_once_with("default")
+    mock_sleep.assert_called_once_with(0.5)
+
+
+@pytest.mark.asyncio
+async def test_async_send_gates_post_send_retries_for_mutations_and_allows_read_only(connected):
+    """Async _send enforces the same post-send retry gate as _send_sync."""
+    mutating_client = MagicMock(spec=QgisMCPClient)
+    mutating_client.send_command.side_effect = PostSendConnectionError(
+        "Connection lost after sending command; verify project state."
+    )
+
+    connected("default")
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", return_value=mutating_client),
+        patch("qgis_mcp.server._invalidate_connection"),
+        patch("qgis_mcp.server.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        pytest.raises(ToolError, match="verify project state"),
+    ):
+        await _send("add_features", {"layer_id": "l1", "features": []})
+
+    assert mutating_client.send_command.call_count == 1
+    mock_sleep.assert_not_awaited()
+
+    ro_first = MagicMock(spec=QgisMCPClient)
+    ro_first.send_command.side_effect = PostSendConnectionError("Connection lost after send")
+    ro_second = MagicMock(spec=QgisMCPClient)
+    ro_second.send_command.return_value = {"status": "success", "result": {"layers": []}}
+
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", side_effect=[ro_first, ro_second]),
+        patch("qgis_mcp.server._invalidate_connection"),
+        patch("qgis_mcp.server.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+    ):
+        result = await _send("get_layers")
+
+    assert result == {"layers": []}
+    ro_first.send_command.assert_called_once()
+    ro_second.send_command.assert_called_once()
+    mock_sleep.assert_awaited_once_with(0.5)

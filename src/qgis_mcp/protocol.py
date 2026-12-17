@@ -123,6 +123,58 @@ def is_high_risk_processing_command(cmd_type, params):
     return is_high_risk_algorithm(algorithm, params.get("parameters"))
 
 
+# Commands safe to retry after a post-send disconnect. Pinned by tests to the
+# MCP tools' ``readOnlyHint=True`` annotations and to the read-only subset of
+# ``qgis_listener/wire.py``'s ``UNRECORDED_COMMANDS``.
+RETRYABLE_READ_ONLY_COMMANDS = frozenset(
+    {
+        "diagnose",
+        "evaluate_expression",
+        "find_layer",
+        "get_3d_screenshot",
+        "get_active_layer",
+        "get_algorithm_help",
+        "get_bookmarks",
+        "get_canvas_extent",
+        "get_canvas_scale",
+        "get_canvas_screenshot",
+        "get_edit_status",
+        "get_field_statistics",
+        "get_layer_crs",
+        "get_layer_extent",
+        "get_layer_features",
+        "get_layer_labeling",
+        "get_layer_tree",
+        "get_layers",
+        "get_layout_info",
+        "get_map_themes",
+        "get_message_log",
+        "get_plugin_info",
+        "get_processing_job",
+        "get_processing_providers",
+        "get_project_info",
+        "get_project_variables",
+        "get_qgis_info",
+        "get_raster_info",
+        "get_selection",
+        "get_setting",
+        "get_unique_values",
+        "identify_features",
+        "list_checkpoints",
+        "list_connection_tables",
+        "list_connections",
+        "list_layouts",
+        "list_plugins",
+        "list_processing_algorithms",
+        "list_processing_models",
+        "ping",
+        "sample_raster_values",
+        "transform_coordinates",
+        "validate_expression",
+    }
+)
+
+
 class CommandTimeout(ConnectionError):
     """The command reached QGIS but the client gave up waiting for its response.
 
@@ -130,6 +182,16 @@ class CommandTimeout(ConnectionError):
     own type because the two halves mean different things to a caller: failing
     to reach QGIS leaves nothing behind, while abandoning a response leaves the
     command running in QGIS. Retrying the second kind runs it twice.
+    """
+
+
+class PostSendConnectionError(ConnectionError):
+    """The socket disconnected or failed framing after request bytes were sent.
+
+    A ``ConnectionError`` so existing reconnect/invalidation paths still fire,
+    but distinct from pre-send connect/write failures because QGIS may have
+    already received and executed the command. Callers may only retry this for
+    allowlisted read-only commands.
     """
 
 

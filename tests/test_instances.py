@@ -170,12 +170,10 @@ def test_invalidate_connection_only_drops_its_own_instance(clean_pool):
     client_a = MagicMock(spec=QgisMCPClient)
     client_b = MagicMock(spec=QgisMCPClient)
     srv._qgis_connections.update({"a": client_a, "b": client_b})
-    srv._connection_validated_at.update({"a": 1.0, "b": 2.0})
 
     srv._invalidate_connection("a")
 
     assert srv._qgis_connections == {"b": client_b}
-    assert srv._connection_validated_at == {"b": 2.0}
     client_a.disconnect.assert_called_once()
     client_b.disconnect.assert_not_called()
 

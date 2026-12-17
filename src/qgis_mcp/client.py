@@ -9,6 +9,7 @@ big-endian unsigned int indicating the JSON payload size in bytes.
 import contextlib
 import json
 import logging
+import select
 import socket
 
 from qgis_mcp.protocol import (
@@ -19,6 +20,7 @@ from qgis_mcp.protocol import (
     RECV_CHUNK_SIZE,
     TIMEOUT_DEFAULT,
     CommandTimeout,
+    PostSendConnectionError,
     get_auth_token,
     get_client_version,
     get_install_info,
@@ -73,6 +75,28 @@ class QgisMCPClient:
             self.socket = None
             self._current_timeout = None
 
+    def is_alive(self) -> bool:
+        """Return True if the pooled socket is open and idle (no EOF, error, or residual data).
+
+        Uses a cross-platform zero-timeout ``select.select`` probe (works on
+        Linux, macOS, and Windows without POSIX-only flags such as
+        ``MSG_DONTWAIT``). An idle client socket should never be readable:
+        readability indicates either peer EOF (``CLOSE_WAIT``), a reset, or
+        unexpected residual bytes on the wire.
+        """
+        sock = self.socket
+        if sock is None:
+            return False
+        try:
+            if sock.fileno() < 0:
+                return False
+            readable, _, errored = select.select([sock], [], [sock], 0)
+            if readable or errored:
+                return False
+            return sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+        except (OSError, ValueError):
+            return False
+
     # The plugin refuses to frame anything larger, so a bigger cap here would
     # only describe messages that cannot arrive.
     _MAX_RESPONSE_SIZE = MAX_MESSAGE_SIZE
@@ -123,21 +147,42 @@ class QgisMCPClient:
             command["token"] = token
         return command
 
-    def _send_and_recv_frame(self, command, timeout):
-        """Serialize, frame-send, and frame-read a single JSON command exchange."""
+    def _send_frame(self, command, timeout):
+        """Serialize and write a single length-prefixed JSON command frame."""
         data = json.dumps(command).encode("utf-8")
-        header = HEADER_STRUCT.pack(len(data))
+        frame = HEADER_STRUCT.pack(len(data)) + data
         # Arm the timeout before sends as well as reads so a stalled sendall raises TimeoutError.
         self._set_timeout(timeout)
-        self.socket.sendall(header)
-        self.socket.sendall(data)
+        self.socket.sendall(frame)
 
+    def _recv_frame(self):
+        """Read and decode a single length-prefixed JSON response frame."""
         resp_header = self._recv_exact(4)
         resp_len = HEADER_STRUCT.unpack(resp_header)[0]
         resp_data = self._recv_exact(resp_len)
 
         self._set_timeout(None)
         return json.loads(resp_data)
+
+    def _send_and_recv_frame(self, command, timeout):
+        """Serialize, frame-send, and frame-read a single JSON command exchange."""
+        self._send_frame(command, timeout)
+        try:
+            return self._recv_frame()
+        except TimeoutError:
+            raise
+        except ValueError as err:
+            raise PostSendConnectionError(
+                f"Protocol framing error from {self.host}:{self.port}, connection reset. "
+                "Whatever answered there does not speak the QGIS MCP protocol; another "
+                "program may hold the port. Give the QGIS plugin its own port (the "
+                "dropdown next to its toolbar button) and set QGIS_MCP_PORT to match."
+            ) from err
+        except Exception as err:
+            raise PostSendConnectionError(
+                f"Connection lost after sending command to {self.host}:{self.port} ({err}). "
+                "QGIS may have already executed the command; verify project state."
+            ) from err
 
     def send_command(self, command_type, params=None, timeout=TIMEOUT_DEFAULT):
         """Send a command over the connected socket and return the parsed JSON response."""
@@ -154,17 +199,9 @@ class QgisMCPClient:
             logger.warning("Socket operation timed out after %ds", timeout)
             self.disconnect()
             raise CommandTimeout(f"Socket operation timed out after {timeout}s") from err
-        except ValueError as err:
-            self.disconnect()
-            raise ConnectionError(
-                f"Protocol framing error from {self.host}:{self.port}, connection reset. "
-                "Whatever answered there does not speak the QGIS MCP protocol; another "
-                "program may hold the port. Give the QGIS plugin its own port (the "
-                "dropdown next to its toolbar button) and set QGIS_MCP_PORT to match."
-            ) from err
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionError):
             self.disconnect()
-            raise  # Let callers handle reconnection
+            raise  # Preserves pre-send ConnectionError vs PostSendConnectionError for callers
         except Exception as e:
             logger.exception("Error sending command")
             self.disconnect()

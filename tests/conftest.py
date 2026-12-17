@@ -449,8 +449,6 @@ def cold_start():
 def clean_pool():
     """Run with an empty connection pool and leave it empty (and closed) afterwards."""
     srv._qgis_connections.clear()
-    srv._connection_validated_at.clear()
     yield srv
     for name in list(srv._qgis_connections):
         srv._invalidate_connection(name)
-    srv._connection_validated_at.clear()

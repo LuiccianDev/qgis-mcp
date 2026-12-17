@@ -45,9 +45,11 @@ from qgis_mcp.helpers import (
     DEFAULT_HOST,
     DEFAULT_PORT,
     LLMS_CONTEXT_TEXT,
+    RETRYABLE_READ_ONLY_COMMANDS,
     TIMEOUT_DEFAULT,
     TIMEOUT_LONG,
     CommandTimeout,
+    PostSendConnectionError,
     ToolError,
     code_failure_message,
     enrich_diagnose,
@@ -221,8 +223,6 @@ def resolve_instance(instance: str | None) -> str:
 # ---------------------------------------------------------------------------
 
 _qgis_connections: dict[str, QgisMCPClient] = {}
-_connection_validated_at: dict[str, float] = {}
-_CONNECTION_TTL: float = 5.0  # seconds between getpeername() validations
 # One lock per instance: concurrent asyncio.to_thread calls to the SAME instance
 # must not interleave frames on its shared socket, but two instances have
 # separate sockets and must not serialize against each other.
@@ -265,27 +265,24 @@ def _resolve_async_lock_key(instance: str | None) -> str:
 def get_qgis_connection(instance: str = DEFAULT_INSTANCE) -> QgisMCPClient:
     """Get or create the persistent QGIS connection for *instance*.
 
-    Uses a TTL cache for connection validation: getpeername() is only
-    called at most once per _CONNECTION_TTL seconds, avoiding a syscall
-    on every tool invocation. The TTL is tracked per instance.
+    Probes the pooled socket with a non-blocking readiness check on every
+    checkout so peer-closed sockets (e.g. ``CLOSE_WAIT``) or sockets with
+    unexpected residual bytes are replaced before any command bytes are written.
     """
     conn = _qgis_connections.get(instance)
     if conn is not None:
-        now = time.monotonic()
-        if now - _connection_validated_at.get(instance, 0.0) < _CONNECTION_TTL:
-            return conn
         try:
-            conn.socket.getpeername()
-            _connection_validated_at[instance] = now
-            return conn
+            alive = bool(conn.is_alive())
         except Exception:
-            logger.warning(
-                "Existing connection to instance %r is no longer valid, reconnecting", instance
-            )
-            with contextlib.suppress(Exception):
-                conn.disconnect()
-            _qgis_connections.pop(instance, None)
-            _connection_validated_at.pop(instance, None)
+            alive = False
+        if alive:
+            return conn
+        logger.warning(
+            "Existing connection to instance %r is no longer valid, reconnecting", instance
+        )
+        with contextlib.suppress(Exception):
+            conn.disconnect()
+        _qgis_connections.pop(instance, None)
 
     instances = get_instances()
     if instance not in instances:
@@ -301,7 +298,6 @@ def get_qgis_connection(instance: str = DEFAULT_INSTANCE) -> QgisMCPClient:
             "Make sure the QGIS plugin is running."
         ) from conn.last_error
     _qgis_connections[instance] = conn
-    _connection_validated_at[instance] = time.monotonic()
     logger.info(f"Created new persistent connection to QGIS instance {instance!r} at {host}:{port}")
     return conn
 
@@ -333,7 +329,6 @@ def _invalidate_connection(instance: str = DEFAULT_INSTANCE) -> None:
     if conn is not None:
         with contextlib.suppress(Exception):
             conn.disconnect()
-    _connection_validated_at.pop(instance, None)
 
 
 _CONNECTION_ERRORS = (OSError, ConnectionError)
@@ -385,6 +380,21 @@ def _retry_delay_or_raise(
         if log_terminal:
             logger.warning(
                 "Command %r timed out on instance %r - not retrying (%s)",
+                command_type,
+                name,
+                exc,
+            )
+        raise exc
+    if (
+        isinstance(exc, PostSendConnectionError)
+        and command_type not in RETRYABLE_READ_ONLY_COMMANDS
+    ):
+        # Request bytes were already handed to the socket before the disconnect
+        # or framing error. Retrying a non-read-only command risks executing a
+        # mutation twice; fail fast so the caller can verify project state.
+        if log_terminal:
+            logger.warning(
+                "Command %r failed after send on instance %r - not retrying (%s)",
                 command_type,
                 name,
                 exc,
