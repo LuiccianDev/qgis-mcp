@@ -503,10 +503,33 @@ def test_add_vector_layer_rejects_disallowed_providers(
         "/tmp/roads.gpkg|authcfg=marker123",
         "/tmp/roads.gpkg|%61uthcfg=marker123",
         "/tmp/roads.gpkg|%2561uthcfg%253Dmarker123",
+        "/tmp/roads.gpkg|&#97;uthcfg&#61;marker123",
+        "/tmp/roads.gpkg|&#x61;uthcfg&#x3d;marker123",
         "https://example.invalid/roads.geojson",
+        "http&#58;//192.0.2.1/probe.tif",
+        "https&#x3a;//192.0.2.1/probe.geojson",
         "/vsicurl/https://example.invalid/dem.tif",
+        "&#47;vsicurl&#47;http&#58;//192.0.2.1/probe.geojson",
+        "&#x2f;vsicurl&#x2f;https&#x3a;//192.0.2.1/probe.tif",
         "/vsis3/my-bucket/dem.tif",
         "PG:dbname=gis host=db.invalid password=secret",
+        "OAPIF:https://example.invalid/collections",
+        "esrijson:https://example.invalid/query",
+        "EEDA:projects/example/assets/img",
+        "NGW:https://example.invalid/resource/1",
+        "STACIT:https://example.invalid/stac",
+        "STACTA:https://example.invalid/stac.json",
+        "http:example.invalid/data.tif",
+        "https:example.invalid/data.tif",
+        "ftp:example.invalid/data.tif",
+        "<GDAL_WMS><Service name='WMS'><ServerUrl>http&#58;//192.0.2.1/probe</ServerUrl></Service></GDAL_WMS>",
+        "  <VRTDataset rasterXSize='1' rasterYSize='1'></VRTDataset>",
+        "<OGRVRTDataSource><OGRVRTLayer name='p'><SrcDataSource>&#47;vsicurl&#47;http&#58;//192.0.2.1/probe.geojson</SrcDataSource></OGRVRTLayer></OGRVRTDataSource>",
+        "<OGRVRTDataSource><OGRVRTLayer name='p'><SrcDataSource>&#x2f;vsicurl&#x2f;http&#x3a;//192.0.2.1/probe.geojson</SrcDataSource></OGRVRTLayer></OGRVRTDataSource>",
+        "&lt;GDAL_WMS&gt;&lt;Service name='WMS'&gt;&lt;/Service&gt;&lt;/GDAL_WMS&gt;",
+        r"\\192.0.2.1\share\probe.gpkg",
+        "//192.0.2.1/share/probe.gpkg",
+        "&#47;&#47;192.0.2.1/share/probe.gpkg",
     ],
 )
 def test_local_layer_handlers_reject_authcfg_and_remote_sources(
@@ -546,14 +569,24 @@ def test_local_layer_handlers_accept_allowed_providers_case_insensitively(
     monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
 
     server.add_vector_layer(path="/tmp/roads.gpkg", provider="OGR")
+    server.add_vector_layer(path="/data/roads.gpkg|layername=streets", provider="ogr")
+    server.add_vector_layer(path=r"C:\data\roads.gpkg", provider="ogr")
     server.add_vector_layer(
         path="file:///tmp/points.csv?delimiter=,&xField=x&yField=y", provider="DelimitedText"
     )
+    server.add_vector_layer(path="Point?crs=epsg:4326&field=id:integer", provider="memory")
     server.add_raster_layer(path="/tmp/dem.tif", provider="GDAL")
+    server.add_raster_layer(path="/tmp/mosaic.vrt", provider="gdal")
+    server.add_raster_layer(path=r"C:\data\dem.tif", provider="gdal")
 
     assert vector_ctor.call_args_list[0].args[2] == "ogr"
-    assert vector_ctor.call_args_list[1].args[2] == "delimitedtext"
+    assert vector_ctor.call_args_list[1].args[2] == "ogr"
+    assert vector_ctor.call_args_list[2].args[2] == "ogr"
+    assert vector_ctor.call_args_list[3].args[2] == "delimitedtext"
+    assert vector_ctor.call_args_list[4].args[2] == "memory"
     assert raster_ctor.call_args_list[0].args[2] == "gdal"
+    assert raster_ctor.call_args_list[1].args[2] == "gdal"
+    assert raster_ctor.call_args_list[2].args[2] == "gdal"
 
 
 def test_dispatch_blocks_all_provider_and_encoded_authcfg_bypasses(
@@ -878,6 +911,13 @@ def test_add_web_layer_allows_public_hostname_and_local_opt_in_still_blocks_meta
         "file:///etc/passwd",
         "data:image/svg+xml,<svg/>",
         "//169.254.169.254/latest/meta-data/marker",
+        r"\\192.0.2.1\share\logo.svg",
+        r"\\?\UNC\192.0.2.1\share\logo.svg",
+        r"\\.\pipe\test",
+        r"\/192.0.2.1\share\logo.svg",
+        r"/\192.0.2.1\share\logo.svg",
+        r"  \\192.0.2.1\share\logo.svg",
+        r"\\?\C:\logo.svg",
     ],
 )
 def test_add_layout_picture_rejects_remote_urls(server, plugin_handlers, monkeypatch, bad_path):

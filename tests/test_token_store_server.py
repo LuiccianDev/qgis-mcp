@@ -94,3 +94,41 @@ def test_preexisting_tmp_symlink_is_not_followed_on_posix(store, tmp_path):
     assert canary.read_text(encoding="utf-8") == "untouched"
     assert store.read_token() == "marker_token_symlink_check"
     assert stat.S_IMODE(os.stat(target_path).st_mode) == 0o600
+
+
+def test_invalid_utf8_file_raises_token_file_error(store):
+    target = Path(store.token_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xff\xfeinvalid-utf8")
+
+    with pytest.raises(store.TokenFileError, match="not valid UTF-8") as exc_info:
+        store.read_token()
+    assert str(target) in str(exc_info.value)
+
+
+def test_invalid_utf8_file_reports_invalid_status(store):
+    target = Path(store.token_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\x80\x81\x82")
+
+    status = store.token_status()
+    assert status["active"] is False
+    assert status["source"] == "invalid"
+    assert status["token"] is None
+    assert status["path"] == str(target)
+    assert "not valid UTF-8" in status["error"]
+    assert str(target) in status["error"]
+
+
+def test_env_token_overrides_invalid_utf8_file(store, monkeypatch):
+    target = Path(store.token_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xff\xfe\xfd")
+    monkeypatch.setenv("QGIS_MCP_TOKEN", "env-wins")
+
+    assert store.read_token() == "env-wins"
+    status = store.token_status()
+    assert status["active"] is True
+    assert status["source"] == "env"
+    assert status["token"] == "env-wins"
+    assert "error" not in status
