@@ -5,7 +5,6 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import MessageLogParams
 
 
 class DebugToolset(BaseToolset):
@@ -32,8 +31,7 @@ class DebugToolset(BaseToolset):
             limit: int = 100,
             instance: str | None = None,
         ) -> dict[str, Any]:
-            validated = self.validate(MessageLogParams, limit=limit)
-            params: dict[str, Any] = {"limit": validated.limit}
+            params: dict[str, Any] = {"limit": limit}
             if level:
                 params["level"] = level
             if tag:

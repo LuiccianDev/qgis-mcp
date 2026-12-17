@@ -5,12 +5,7 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import (
-    LayoutExportParams,
-    LayoutGridParams,
-    RemoveLayoutItemParams,
-    UpdateLayoutItemParams,
-)
+from qgis_mcp.validation import RemoveLayoutItemParams
 
 
 class LayoutToolset(BaseToolset):
@@ -46,16 +41,13 @@ class LayoutToolset(BaseToolset):
             dpi: int = 300,
             instance: str | None = None,
         ) -> dict:
-            validated = self.validate(
-                LayoutExportParams, layout_name=layout_name, path=path, dpi=dpi
-            )
             return await _send(
                 "export_layout",
                 {
-                    "layout_name": validated.layout_name,
-                    "path": validated.path,
+                    "layout_name": layout_name,
+                    "path": path,
                     "format": format,
-                    "dpi": validated.dpi,
+                    "dpi": dpi,
                 },
                 instance=instance,
             )
@@ -372,19 +364,18 @@ class LayoutToolset(BaseToolset):
             crs: str | None = None,
             instance: str | None = None,
         ) -> dict:
-            v = self.validate(
-                LayoutGridParams,
-                layout_name=layout_name,
-                map_item_id=map_item_id,
-                interval_x=interval_x,
-                interval_y=interval_y,
-                name=name,
-                show_annotations=show_annotations,
-                crs=crs,
-            )
-            return await _send(
-                "add_layout_grid", v.model_dump(exclude_none=True), instance=instance
-            )
+            params: dict[str, Any] = {
+                "layout_name": layout_name,
+                "interval_x": interval_x,
+                "interval_y": interval_y,
+                "name": name,
+                "show_annotations": show_annotations,
+            }
+            if map_item_id is not None:
+                params["map_item_id"] = map_item_id
+            if crs is not None:
+                params["crs"] = crs
+            return await _send("add_layout_grid", params, instance=instance)
 
         @mcp.tool(
             title="Update Layout Item",
@@ -403,20 +394,18 @@ class LayoutToolset(BaseToolset):
             visible: bool | None = None,
             instance: str | None = None,
         ) -> dict:
-            v = self.validate(
-                UpdateLayoutItemParams,
-                layout_name=layout_name,
-                item_id=item_id,
-                x=x,
-                y=y,
-                width=width,
-                height=height,
-                text=text,
-                visible=visible,
-            )
-            return await _send(
-                "update_layout_item", v.model_dump(exclude_none=True), instance=instance
-            )
+            params: dict[str, Any] = {"layout_name": layout_name, "item_id": item_id}
+            for key, value in (
+                ("x", x),
+                ("y", y),
+                ("width", width),
+                ("height", height),
+                ("text", text),
+                ("visible", visible),
+            ):
+                if value is not None:
+                    params[key] = value
+            return await _send("update_layout_item", params, instance=instance)
 
         @mcp.tool(
             title="Remove Layout Item",

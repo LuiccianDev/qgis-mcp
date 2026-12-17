@@ -5,7 +5,6 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import FieldCalculatorParams
 
 
 class VectorAnalysisToolset(BaseToolset):
@@ -39,24 +38,15 @@ class VectorAnalysisToolset(BaseToolset):
             precision: int = 0,
             instance: str | None = None,
         ) -> dict:
-            validated = self.validate(
-                FieldCalculatorParams,
-                layer_id=layer_id,
-                field_name=field_name,
-                expression=expression,
-                field_type=field_type,
-                field_length=length,
-                field_precision=precision,
-            )
             return await _send(
                 "field_calculator",
                 {
-                    "layer_id": validated.layer_id,
-                    "field_name": validated.field_name,
-                    "expression": validated.expression,
-                    "field_type": validated.field_type,
-                    "length": validated.field_length,
-                    "precision": validated.field_precision,
+                    "layer_id": layer_id,
+                    "field_name": field_name,
+                    "expression": expression,
+                    "field_type": field_type,
+                    "length": length,
+                    "precision": precision,
                 },
                 instance=instance,
             )

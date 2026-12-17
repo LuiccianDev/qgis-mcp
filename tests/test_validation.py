@@ -563,3 +563,232 @@ class TestSettingKeyParams:
             params={"key": "qgis/sketching/sketching_enabled"},
         )
         assert ok.type == "get_setting"
+
+
+class TestCommandSchemaRegistry:
+    """Tests for the centralized COMMAND_SCHEMAS registry and batch validation."""
+
+    def test_registry_covers_existing_and_new_commands(self):
+        from qgis_mcp.validation import COMMAND_SCHEMAS
+
+        expected_commands = {
+            # Previously validated commands
+            "get_layer_features",
+            "execute_processing",
+            "transform_coordinates",
+            "render_map_base64",
+            "set_canvas_extent",
+            "set_canvas_scale",
+            "create_memory_layer",
+            "set_layer_style",
+            "export_layout",
+            "add_layout_grid",
+            "update_layout_item",
+            "remove_layout_item",
+            "create_postgresql_connection",
+            "get_layers",
+            "get_message_log",
+            "field_calculator",
+            "undo_edits",
+            "redo_edits",
+            "get_3d_screenshot",
+            "add_vector_layer",
+            "add_raster_layer",
+            "get_setting",
+            "set_setting",
+            # Newly validated numeric, spatial, layout, and bulk-data commands
+            "export_atlas",
+            "create_layout",
+            "add_layout_map",
+            "add_layout_label",
+            "add_layout_legend",
+            "add_layout_scalebar",
+            "add_layout_picture",
+            "add_layout_table",
+            "configure_atlas",
+            "set_raster_style",
+            "set_layer_labeling",
+            "add_bookmark",
+            "identify_features",
+            "execute_sql",
+            "execute_connection_sql",
+            "add_features",
+            "update_features",
+            "update_feature_geometry",
+            "delete_features",
+            "select_features",
+            "add_field",
+            "get_unique_values",
+            "spatial_join",
+            "zonal_statistics",
+            "sample_raster_values",
+            "add_web_layer",
+            "set_layer_order",
+            "execute_code",
+            "execute_processing_batch",
+            "create_processing_model",
+        }
+        missing = expected_commands - set(COMMAND_SCHEMAS)
+        assert not missing, f"Missing commands in COMMAND_SCHEMAS: {sorted(missing)}"
+
+    def test_validate_command_params_preserves_omitted_fields_and_normalizes_provided(self):
+        from qgis_mcp.validation import validate_command_params
+
+        # Optional omitted fields should NOT be injected with defaults.
+        out = validate_command_params("export_atlas", {"layout_name": "L", "output_path": "/tmp/a"})
+        assert out == {"layout_name": "L", "output_path": "/tmp/a"}
+        assert "dpi" not in out
+
+        # Provided fields are normalized (e.g., provider lowercased).
+        out_vec = validate_command_params(
+            "add_vector_layer", {"path": "/tmp/a.gpkg", "provider": "OGR"}
+        )
+        assert out_vec == {"path": "/tmp/a.gpkg", "provider": "ogr"}
+
+    @pytest.mark.parametrize(
+        ("command_type", "bad_params", "expected_fragment"),
+        [
+            ("export_atlas", {"layout_name": "L", "output_path": "/tmp/a", "dpi": 100000}, "dpi"),
+            (
+                "export_atlas",
+                {"layout_name": "L", "output_path": "/tmp/a", "format": "bmp"},
+                "format",
+            ),
+            ("export_atlas", {"layout_name": "L", "output_path": "   "}, "output_path"),
+            ("create_layout", {"name": "L", "page_size": "   "}, "page_size"),
+            ("create_layout", {"name": "L", "orientation": "diagonal"}, "orientation"),
+            ("add_layout_map", {"layout_name": "L", "scale": -100}, "scale"),
+            ("add_layout_label", {"layout_name": "L", "text": "hi", "font_size": 0}, "font_size"),
+            ("add_layout_label", {"layout_name": "L", "text": "hi", "width": 0}, "width"),
+            ("add_layout_legend", {"layout_name": "L", "width": 0}, "width"),
+            ("add_layout_scalebar", {"layout_name": "L", "height": 0}, "height"),
+            ("add_layout_picture", {"layout_name": "L", "path": "/a.png", "width": 0}, "width"),
+            ("add_layout_table", {"layout_name": "L", "layer_id": "L1", "max_rows": 0}, "max_rows"),
+            ("configure_atlas", {"layout_name": "L", "coverage_layer": ""}, "coverage_layer"),
+            ("set_raster_style", {"layer_id": "L1", "style_type": "invalid"}, "style_type"),
+            (
+                "set_raster_style",
+                {"layer_id": "L1", "style_type": "singleband_gray", "band": 0},
+                "band",
+            ),
+            ("set_layer_labeling", {"layer_id": "L1", "font_size": 0}, "font_size"),
+            ("set_layer_labeling", {"layer_id": "L1", "color": "   "}, "color"),
+            ("add_bookmark", {"name": "   ", "xmin": 0, "ymin": 0, "xmax": 10, "ymax": 10}, "name"),
+            ("identify_features", {"point": [1.0]}, "point"),
+            ("identify_features", {"point": [float("nan"), 0.0]}, "finite"),
+            ("execute_sql", {"query": "SELECT 1", "limit": -2}, "limit"),
+            (
+                "execute_connection_sql",
+                {"provider": "postgres", "connection": "c", "sql": "SELECT 1", "limit": 999999},
+                "limit",
+            ),
+            ("add_features", {"layer_id": "L1", "features": []}, "features"),
+            ("update_features", {"layer_id": "L1", "updates": []}, "updates"),
+            ("update_feature_geometry", {"layer_id": "L1", "updates": []}, "updates"),
+            ("delete_features", {"layer_id": ""}, "layer_id"),
+            ("select_features", {"layer_id": ""}, "layer_id"),
+            (
+                "add_field",
+                {"layer_id": "L1", "field_name": "f", "field_type": "bigint"},
+                "field_type",
+            ),
+            ("get_unique_values", {"layer_id": "L1", "field": "f", "limit": -2}, "limit"),
+            ("spatial_join", {"target_layer": "L1", "join_layer": "L2", "method": 99}, "method"),
+            ("zonal_statistics", {"polygon_layer": "L1", "raster_layer": "R1", "band": 0}, "band"),
+            ("sample_raster_values", {"raster_layer": "R1", "points": []}, "points"),
+            ("add_web_layer", {"url": "https://example.com", "service": "ftp"}, "service"),
+            ("set_layer_order", {"layer_ids": []}, "layer_ids"),
+            ("execute_code", {"code": "x = 1", "timeout": 0}, "timeout"),
+            (
+                "execute_processing_batch",
+                {"algorithm": "native:buffer", "parameters_list": []},
+                "parameters_list",
+            ),
+            ("create_processing_model", {"name": "m", "steps": []}, "steps"),
+        ],
+    )
+    def test_validate_command_params_rejects_invalid_payloads(
+        self, command_type, bad_params, expected_fragment
+    ):
+        from qgis_mcp.validation import validate_command_params
+
+        with pytest.raises(ToolError) as exc_info:
+            validate_command_params(command_type, bad_params)
+        err = str(exc_info.value).lower()
+        assert command_type in err
+        assert expected_fragment.lower() in err
+
+    def test_validate_batch_commands_validates_container_and_subcommands(self):
+        from qgis_mcp.validation import validate_batch_commands
+
+        for bad in (123, "ping", {"type": "ping"}, None):
+            with pytest.raises(ToolError, match="must be a list"):
+                validate_batch_commands(bad)
+
+        with pytest.raises(ToolError, match="export_atlas"):
+            validate_batch_commands(
+                [
+                    {
+                        "type": "export_atlas",
+                        "params": {"layout_name": "L", "output_path": "/a", "dpi": 100000},
+                    }
+                ]
+            )
+
+        with pytest.raises(ToolError, match="set_layer_style"):
+            validate_batch_commands(
+                [{"type": "set_layer_style", "params": {"layer_id": "L1", "opacity": 2.0}}]
+            )
+
+        valid = validate_batch_commands(
+            [
+                {"type": "ping"},
+                {
+                    "type": "export_atlas",
+                    "params": {"layout_name": "L", "output_path": "/a", "dpi": 300},
+                },
+            ]
+        )
+        assert len(valid) == 2
+
+
+class TestServerSendValidation:
+    """Tests that server._send enforces COMMAND_SCHEMAS before contacting QGIS."""
+
+    @pytest.mark.asyncio
+    async def test_export_atlas_invalid_dpi_rejected_before_send_sync(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import qgis_mcp.server as srv
+
+        ctx = MagicMock(info=AsyncMock(), report_progress=AsyncMock())
+        with patch("qgis_mcp.server._send_sync") as mock_send_sync:
+            with pytest.raises(ToolError, match=r"(?s)export_atlas.*dpi"):
+                await srv.export_atlas(
+                    ctx=ctx, layout_name="AtlasLayout", output_path="/tmp/atlas.pdf", dpi=100000
+                )
+            mock_send_sync.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_batch_commands_rejects_invalid_subcommand_before_send_sync(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import qgis_mcp.server as srv
+
+        ctx = MagicMock(info=AsyncMock(), report_progress=AsyncMock())
+        with patch("qgis_mcp.server._send_sync") as mock_send_sync:
+            with pytest.raises(ToolError, match=r"(?s)export_atlas.*dpi"):
+                await srv.batch_commands(
+                    ctx=ctx,
+                    commands=[
+                        {
+                            "type": "export_atlas",
+                            "params": {
+                                "layout_name": "AtlasLayout",
+                                "output_path": "/tmp/atlas.pdf",
+                                "dpi": 100000,
+                            },
+                        }
+                    ],
+                )
+            mock_send_sync.assert_not_called()

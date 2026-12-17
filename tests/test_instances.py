@@ -278,7 +278,23 @@ async def test_every_tool_forwards_instance():
         seen.append((command_type, instance))
         return {}
 
-    def dummy(annotation):
+    sample_by_name = {
+        "service": "wms",
+        "field_type": "string",
+        "style_type": "singleband_gray",
+        "point": [0.0, 0.0],
+        "points": [[0.0, 0.0]],
+        "features": [{"attributes": {"name": "a"}}],
+        "updates": [{"fid": 1, "attributes": {"name": "a"}, "geometry": "POINT(0 0)"}],
+        "parameters_list": [{}],
+        "steps": [{"algorithm": "native:buffer"}],
+        "layer_ids": ["L1"],
+        "commands": [{"type": "ping"}],
+    }
+
+    def dummy(name, annotation):
+        if name in sample_by_name:
+            return sample_by_name[name]
         text = str(annotation)
         for needle, value in (
             ("list", []),
@@ -303,7 +319,7 @@ async def test_every_tool_forwards_instance():
                 skipped.append(fn.__name__)
                 continue
             kwargs = {
-                name: dummy(p.annotation)
+                name: dummy(name, p.annotation)
                 for name, p in sig.parameters.items()
                 if name not in ("ctx", "instance") and p.default is inspect.Parameter.empty
             }

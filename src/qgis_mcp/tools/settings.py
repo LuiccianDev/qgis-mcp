@@ -27,7 +27,6 @@ class SettingsToolset(BaseToolset):
         async def get_setting(
             ctx: Context, key: str, instance: str | None = None
         ) -> dict[str, Any]:
-            self.validate(SettingKeyParams, key=key)
             return await _send("get_setting", {"key": key}, instance=instance)
 
         @mcp.tool(

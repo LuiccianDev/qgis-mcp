@@ -31,14 +31,9 @@ from qgis_mcp.helpers import (
 )
 from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
-    AddRasterLayerParams,
-    AddVectorLayerParams,
-    BatchCommandItem,
-    FeatureQueryParams,
-    LayerPaginationParams,
-    PostgreSQLConnectionParams,
-    RenderMapParams,
     SettingKeyParams,
+    validate_batch_commands,
+    validate_command_params,
     validate_params,
 )
 
@@ -159,26 +154,38 @@ async def _dispatch(
     handler = actions.get(action)
     if handler is None:
         raise ToolError(f"Unknown {group} action: {action}")
+    if params is not None and not isinstance(params, dict):
+        raise ToolError(
+            f"{group} action '{action}': 'params' must be an object, got {type(params).__name__}"
+        )
     token = _current_params.set(_Params(group, action, params or {}))
     try:
         return await handler(ctx, _current_params.get())
+    except ToolError:
+        raise
+    except TypeError as exc:
+        raise ToolError(f"{group} action '{action}': invalid parameter type ({exc})") from exc
     finally:
         _current_params.reset(token)
 
 
 def _checked_send(send):
-    """*send*, refusing first when the action left a parameter unread.
+    """*send*, refusing first when the action left a parameter unread or invalid.
 
     Every handler reads its params while building the payload and sends once,
-    so by the time it sends, a key it never looked at is one it ignores. The
-    check runs before the command reaches QGIS, never after it has acted.
+    so by the time it sends, a key it never looked at is one it ignores. Both
+    the unread-key check and the shared command schema registry run before the
+    command reaches QGIS, never after it has acted.
     """
 
-    async def checked(*args, **kwargs):
-        params = _current_params.get()
-        if params is not None:
-            params.check_all_read()
-        return await send(*args, **kwargs)
+    async def checked(command_type: str, params: dict | None = None, *args, **kwargs):
+        current = _current_params.get()
+        if current is not None:
+            current.check_all_read()
+        validated_params = validate_command_params(command_type, params)
+        if params is None and not args and not kwargs:
+            return await send(command_type)
+        return await send(command_type, validated_params, *args, **kwargs)
 
     return checked
 
@@ -316,19 +323,13 @@ class CompoundToolset:
 
     def _layer_mutation_actions(self) -> dict[str, _Action]:
         async def layer_add_vector(ctx, kwargs):
-            validated = validate_params(
-                AddVectorLayerParams, provider=kwargs.get("provider", "ogr")
-            )
-            payload = {"path": kwargs["path"], "provider": validated.provider}
+            payload = {"path": kwargs["path"], "provider": kwargs.get("provider", "ogr")}
             if "name" in kwargs:
                 payload["name"] = kwargs["name"]
             return make_layer_response(await self._send("add_vector_layer", payload))
 
         async def layer_add_raster(ctx, kwargs):
-            validated = validate_params(
-                AddRasterLayerParams, provider=kwargs.get("provider", "gdal")
-            )
-            payload = {"path": kwargs["path"], "provider": validated.provider}
+            payload = {"path": kwargs["path"], "provider": kwargs.get("provider", "gdal")}
             if "name" in kwargs:
                 payload["name"] = kwargs["name"]
             return make_layer_response(await self._send("add_raster_layer", payload))
@@ -387,12 +388,10 @@ class CompoundToolset:
 
     def _layer_query_actions(self) -> dict[str, _Action]:
         async def layer_list(ctx, kwargs):
-            v = validate_params(
-                LayerPaginationParams,
-                limit=kwargs.get("limit", 50),
-                offset=kwargs.get("offset", 0),
+            return await self._send(
+                "get_layers",
+                {"limit": kwargs.get("limit", 50), "offset": kwargs.get("offset", 0)},
             )
-            return await self._send("get_layers", {"limit": v.limit, "offset": v.offset})
 
         return {
             "list": layer_list,
@@ -520,11 +519,10 @@ class CompoundToolset:
                 and (refusal := feature_limit_error(limit))
             ):
                 raise ToolError(refusal)
-            v = validate_params(FeatureQueryParams, limit=limit, offset=kwargs.get("offset", 0))
             payload = {
                 "layer_id": kwargs["layer_id"],
-                "limit": v.limit,
-                "offset": v.offset,
+                "limit": limit,
+                "offset": kwargs.get("offset", 0),
                 "include_geometry": kwargs.get("include_geometry", False),
             }
             if "expression" in kwargs:
@@ -733,27 +731,17 @@ class CompoundToolset:
             )
 
         async def connection_create(ctx, kwargs):
-            v = validate_params(
-                PostgreSQLConnectionParams,
-                name=kwargs["name"],
-                port=kwargs.get("port"),
-                ssl_mode=kwargs.get("ssl_mode", "prefer"),
-                host=kwargs.get("host"),
-                database=kwargs.get("database"),
-                service=kwargs.get("service"),
-                auth_config_id=kwargs.get("auth_config_id"),
-            )
             return await self._send(
                 "create_postgresql_connection",
                 {
-                    "name": v.name,
+                    "name": kwargs["name"],
                     "connection_mode": kwargs["connection_mode"],
-                    "host": v.host,
-                    "port": v.port,
-                    "database": v.database,
-                    "auth_config_id": v.auth_config_id,
-                    "ssl_mode": v.ssl_mode,
-                    "service": v.service,
+                    "host": kwargs.get("host"),
+                    "port": kwargs.get("port"),
+                    "database": kwargs.get("database"),
+                    "auth_config_id": kwargs.get("auth_config_id"),
+                    "ssl_mode": kwargs.get("ssl_mode", "prefer"),
+                    "service": kwargs.get("service"),
                 },
                 timeout=TIMEOUT_LONG,
             )
@@ -926,20 +914,17 @@ class CompoundToolset:
 
     def _register_render(self) -> None:
         async def render_map(ctx, kwargs):
-            v = validate_params(
-                RenderMapParams,
-                width=kwargs.get("width", 800),
-                height=kwargs.get("height", 600),
-            )
-            await ctx.info("Rendering map...")
-            await ctx.report_progress(0, 100)
-            payload: dict[str, Any] = {"width": v.width, "height": v.height}
+            width = kwargs.get("width", 800)
+            height = kwargs.get("height", 600)
+            payload: dict[str, Any] = {"width": width, "height": height}
             path = kwargs.get("path")
             if path:
                 payload["path"] = path
+            await ctx.info("Rendering map...")
+            await ctx.report_progress(0, 100)
             result = await self._send("render_map_base64", payload, timeout=TIMEOUT_LONG)
             await ctx.report_progress(100, 100)
-            return make_render_response(result, v.width, v.height, path)
+            return make_render_response(result, width, height, path)
 
         async def render_remove_layout(ctx, kwargs):
             name = kwargs["layout_name"]
@@ -1076,6 +1061,11 @@ class CompoundToolset:
     ) -> dict[str, Any]:
         algorithm = kwargs["algorithm"]
         runs = kwargs["parameters_list"]
+        if not isinstance(runs, list):
+            raise ToolError(
+                f"processing action 'execute_batch': 'parameters_list' must be a list, "
+                f"got {type(runs).__name__}"
+            )
         if is_high_risk_processing_command(
             "execute_processing_batch",
             {"algorithm": algorithm, "parameters_list": runs},
@@ -1113,6 +1103,11 @@ class CompoundToolset:
         self, ctx: Context, kwargs: dict[str, Any]
     ) -> dict[str, Any]:
         steps = kwargs["steps"]
+        if not isinstance(steps, list):
+            raise ToolError(
+                f"processing action 'create_model': 'steps' must be a list, "
+                f"got {type(steps).__name__}"
+            )
         high_risk_steps = [
             step.get("algorithm")
             for step in steps
@@ -1267,23 +1262,7 @@ class CompoundToolset:
             return await _dispatch("code", code_actions, ctx, action, params)
 
         async def batch_execute(ctx, kwargs):
-            commands = kwargs["commands"]
-            for cmd in commands:
-                if not isinstance(cmd, dict):
-                    raise ToolError(f"Each command must be an object, got {type(cmd).__name__}")
-                validate_params(BatchCommandItem, **cmd)
-                cmd_type = cmd.get("type", "")
-                if cmd_type in BATCH_BLOCKED_COMMANDS:
-                    raise ToolError(
-                        f"Command {cmd_type!r} is not allowed in batch, "
-                        "call it individually so confirmation can be requested"
-                    )
-                if is_high_risk_processing_command(cmd_type, cmd.get("params")):
-                    alg = (cmd.get("params") or {}).get("algorithm", "")
-                    raise ToolError(
-                        f"High-risk processing algorithm {alg!r} in {cmd_type!r} is not allowed "
-                        "in batch, call it individually so confirmation can be requested"
-                    )
+            commands = validate_batch_commands(kwargs["commands"])
             return await self._send("batch", {"commands": commands}, timeout=TIMEOUT_LONG)
 
         batch_actions: dict[str, _Action] = {"execute": batch_execute}
@@ -1388,9 +1367,7 @@ class CompoundToolset:
             return await _dispatch("variables", variables_actions, ctx, action, params)
 
         async def settings_get(ctx, kwargs):
-            key = kwargs["key"]
-            validate_params(SettingKeyParams, key=key)
-            return await self._send("get_setting", {"key": key})
+            return await self._send("get_setting", {"key": kwargs["key"]})
 
         async def settings_set(ctx, kwargs):
             key = kwargs["key"]

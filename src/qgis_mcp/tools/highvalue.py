@@ -5,7 +5,6 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import CanvasScaleParams
 
 
 class HighValueToolset(BaseToolset):
@@ -59,8 +58,7 @@ class HighValueToolset(BaseToolset):
         ) -> dict:
             params: dict[str, Any] = {}
             if scale is not None:
-                validated = self.validate(CanvasScaleParams, scale=scale)
-                params["scale"] = validated.scale
+                params["scale"] = scale
             if rotation is not None:
                 params["rotation"] = rotation
             return await _send("set_canvas_scale", params, instance=instance)

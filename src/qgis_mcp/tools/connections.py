@@ -5,7 +5,6 @@ from typing import Any, Literal
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import PostgreSQLConnectionParams
 
 
 class ConnectionsToolset(BaseToolset):
@@ -60,27 +59,17 @@ class ConnectionsToolset(BaseToolset):
             service: str | None = None,
             instance: str | None = None,
         ) -> dict[str, Any]:
-            validated = self.validate(
-                PostgreSQLConnectionParams,
-                name=name,
-                port=port,
-                ssl_mode=ssl_mode,
-                host=host,
-                database=database,
-                service=service,
-                auth_config_id=auth_config_id,
-            )
             return await _send(
                 "create_postgresql_connection",
                 {
-                    "name": validated.name,
+                    "name": name,
                     "connection_mode": connection_mode,
-                    "host": validated.host,
-                    "port": validated.port,
-                    "database": validated.database,
-                    "auth_config_id": validated.auth_config_id,
-                    "ssl_mode": validated.ssl_mode,
-                    "service": validated.service,
+                    "host": host,
+                    "port": port,
+                    "database": database,
+                    "auth_config_id": auth_config_id,
+                    "ssl_mode": ssl_mode,
+                    "service": service,
                 },
                 timeout=timeout_long,
                 instance=instance,

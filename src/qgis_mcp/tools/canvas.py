@@ -6,7 +6,6 @@ from mcp.types import ToolAnnotations
 
 from qgis_mcp.helpers import make_image_response
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import CanvasExtentParams, Screenshot3DParams
 
 
 class CanvasToolset(BaseToolset):
@@ -41,14 +40,11 @@ class CanvasToolset(BaseToolset):
             crs: str | None = None,
             instance: str | None = None,
         ) -> dict:
-            validated = self.validate(
-                CanvasExtentParams, xmin=xmin, ymin=ymin, xmax=xmax, ymax=ymax
-            )
             params: dict[str, Any] = {
-                "xmin": validated.xmin,
-                "ymin": validated.ymin,
-                "xmax": validated.xmax,
-                "ymax": validated.ymax,
+                "xmin": xmin,
+                "ymin": ymin,
+                "xmax": xmax,
+                "ymax": ymax,
             }
             if crs:
                 params["crs"] = crs
@@ -85,23 +81,15 @@ class CanvasToolset(BaseToolset):
             heading: float | None = None,
             instance: str | None = None,
         ) -> list:
-            validated = self.validate(
-                Screenshot3DParams,
-                view_index=view_index,
-                dpi=dpi,
-                pitch=pitch,
-                distance=distance,
-                heading=heading,
-            )
             params: dict[str, Any] = {
-                "view_index": validated.view_index,
-                "dpi": validated.dpi,
+                "view_index": view_index,
+                "dpi": dpi,
             }
-            if validated.pitch is not None:
-                params["pitch"] = validated.pitch
-            if validated.distance is not None:
-                params["distance"] = validated.distance
-            if validated.heading is not None:
-                params["heading"] = validated.heading
+            if pitch is not None:
+                params["pitch"] = pitch
+            if distance is not None:
+                params["distance"] = distance
+            if heading is not None:
+                params["heading"] = heading
             result = await _send("get_3d_screenshot", params, instance=instance)
             return make_image_response(result)

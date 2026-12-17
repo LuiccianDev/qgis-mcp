@@ -5,7 +5,6 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import UndoRedoParams
 
 
 class EditSessionToolset(BaseToolset):
@@ -66,10 +65,9 @@ class EditSessionToolset(BaseToolset):
         async def undo_edits(
             ctx: Context, layer_id: str, steps: int = 1, instance: str | None = None
         ) -> dict:
-            validated = self.validate(UndoRedoParams, layer_id=layer_id, steps=steps)
             return await _send(
                 "undo_edits",
-                {"layer_id": validated.layer_id, "steps": validated.steps},
+                {"layer_id": layer_id, "steps": steps},
                 instance=instance,
             )
 
@@ -80,9 +78,8 @@ class EditSessionToolset(BaseToolset):
         async def redo_edits(
             ctx: Context, layer_id: str, steps: int = 1, instance: str | None = None
         ) -> dict:
-            validated = self.validate(UndoRedoParams, layer_id=layer_id, steps=steps)
             return await _send(
                 "redo_edits",
-                {"layer_id": validated.layer_id, "steps": validated.steps},
+                {"layer_id": layer_id, "steps": steps},
                 instance=instance,
             )

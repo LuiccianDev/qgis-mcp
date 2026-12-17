@@ -253,7 +253,47 @@ _NUMBER_PARAM = re.compile(
 _NOT_PARAMS = {"str", "int", "list", "dict", "float", "bool", "extension", "models"}
 
 
+_ENUM_PLACEHOLDERS = {
+    "service": "wms",
+    "field_type": "string",
+    "style_type": "singleband_gray",
+    "format": "pdf",
+    "orientation": "landscape",
+    "classification": "quantile",
+    "geometry_type": "Point",
+    "provider": "ogr",
+    "placement": "around",
+    "alignment": "left",
+    "units": "km",
+    "style": "single_box",
+    "resize_mode": "zoom",
+    "join_type": "one_to_many",
+    "behavior": "set",
+    "order": "asc",
+    "connection_mode": "explicit",
+    "sslmode": "prefer",
+    "source": "project",
+    "mode": "simple",
+}
+
+
 def _placeholder(name):
+    if name in _ENUM_PLACEHOLDERS:
+        return _ENUM_PLACEHOLDERS[name]
+    if name == "commands":
+        return [{"type": "ping"}]
+    if name == "features":
+        return [{"attributes": {"name": "a"}}]
+    if name == "updates":
+        return [{"fid": 1, "attributes": {"name": "a"}, "geometry": "POINT(0 0)"}]
+    if name == "points":
+        return [[0.0, 0.0]]
+    if name == "steps":
+        return [{"algorithm": "native:buffer"}]
+    if name == "parameters_list":
+        return [{}]
+    if name == "layer_ids":
+        return ["L1"]
     if _LIST_PARAM.search(name):
         return []
     if name in ("parameters", "attributes", "variables"):
@@ -547,3 +587,118 @@ async def test_compound_processing_destructive_gate_and_batch_block():
         with pytest.raises(ToolError, match="not allowed in batch"):
             await batch_fn(ctx=ctx, action="execute", params={"commands": [cmd]})
     assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_compound_centralized_validation_parity():
+    """Compound actions enforce the same COMMAND_SCHEMAS rules as granular tools."""
+    send = AsyncMock(return_value={"ok": True})
+    mcp = FastMCP("compound-centralized-validation-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+    ctx = make_ctx()
+
+    cases = (
+        (
+            "render",
+            "export_atlas",
+            {"layout_name": "L", "output_path": "/tmp/a.pdf", "dpi": 100000},
+        ),
+        (
+            "render",
+            "export_layout",
+            {"layout_name": "L", "output_path": "/tmp/a.pdf", "dpi": 100000},
+        ),
+        ("render", "add_grid", {"layout_name": "L", "interval_x": 0}),
+        ("render", "update_item", {"layout_name": "L", "item_id": "i1", "width": 0}),
+        ("style", "set", {"layer_id": "L1", "opacity": 2.0}),
+        ("style", "set_raster", {"layer_id": "L1", "style_type": "bogus"}),
+        ("canvas", "set_extent", {"xmin": float("nan"), "ymin": 0, "xmax": 10, "ymax": 10}),
+        ("canvas", "set_scale", {"scale": -500}),
+        ("canvas", "screenshot_3d", {"dpi": 100000}),
+        ("layer", "add_web", {"url": "https://example.com", "service": "ftp"}),
+        ("features", "add_field", {"layer_id": "L1", "field_name": "f", "field_type": "bigint"}),
+        ("features", "identify", {"point": [1.0]}),
+    )
+    for tool_name, action, bad_params in cases:
+        with pytest.raises(ToolError):
+            await mcp._tool_manager.get_tool(tool_name).fn(
+                ctx=ctx, action=action, params=bad_params
+            )
+    send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_compound_non_list_sequence_guards_raise_tool_error():
+    """Non-list inputs for parameters_list, steps, and commands raise ToolError, not TypeError."""
+    send = AsyncMock(return_value={"ok": True})
+    mcp = FastMCP("compound-sequence-guard-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+    ctx = make_ctx()
+    proc_fn = mcp._tool_manager.get_tool("processing").fn
+    batch_fn = mcp._tool_manager.get_tool("batch").fn
+
+    for bad_seq in (123, "not-a-list", {"a": 1}):
+        with pytest.raises(ToolError, match="parameters_list"):
+            await proc_fn(
+                ctx=ctx,
+                action="execute_batch",
+                params={"algorithm": "native:buffer", "parameters_list": bad_seq},
+            )
+        with pytest.raises(ToolError, match="steps"):
+            await proc_fn(
+                ctx=ctx,
+                action="create_model",
+                params={"name": "m", "steps": bad_seq},
+            )
+        with pytest.raises(ToolError, match="commands"):
+            await batch_fn(ctx=ctx, action="execute", params={"commands": bad_seq})
+    send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_compound_dispatch_converts_unexpected_type_error_to_tool_error():
+    """Unexpected TypeError inside _dispatch becomes a clear ToolError instead of leaking."""
+    from qgis_mcp.compound_tools import _dispatch
+
+    async def broken_handler(_ctx, _params):
+        return len(123)  # type: ignore[arg-type]
+
+    with pytest.raises(ToolError, match=r"broken action 'run': invalid parameter type"):
+        await _dispatch("broken", {"run": broken_handler}, make_ctx(), "run", {"x": 1})
+
+    with pytest.raises(ToolError, match=r"'params' must be an object"):
+        await _dispatch("broken", {"run": broken_handler}, make_ctx(), "run", "not-a-dict")
+
+
+@pytest.mark.asyncio
+async def test_compound_batch_validates_subcommand_schemas():
+    """Batch execute validates each sub-command's params against COMMAND_SCHEMAS."""
+    send = AsyncMock(return_value={"results": []})
+    mcp = FastMCP("compound-batch-subcommand-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+    ctx = make_ctx()
+    batch_fn = mcp._tool_manager.get_tool("batch").fn
+
+    for cmd, expected in (
+        (
+            {
+                "type": "export_atlas",
+                "params": {"layout_name": "L", "output_path": "/tmp/a.pdf", "dpi": 100000},
+            },
+            "export_atlas",
+        ),
+        (
+            {"type": "set_layer_style", "params": {"layer_id": "L1", "opacity": 2.0}},
+            "set_layer_style",
+        ),
+        (
+            {
+                "type": "set_canvas_extent",
+                "params": {"xmin": float("inf"), "ymin": 0, "xmax": 10, "ymax": 10},
+            },
+            "set_canvas_extent",
+        ),
+    ):
+        with pytest.raises(ToolError, match=expected):
+            await batch_fn(ctx=ctx, action="execute", params={"commands": [cmd]})
+    send.assert_not_called()

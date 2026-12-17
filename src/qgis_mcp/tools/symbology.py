@@ -1,7 +1,6 @@
 """Symbology tools."""
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import LayerStyleParams
 
 
 class SymbologyToolset(BaseToolset):
@@ -35,26 +34,19 @@ class SymbologyToolset(BaseToolset):
             size: float | None = None,
             instance: str | None = None,
         ) -> dict:
-            validated = self.validate(
-                LayerStyleParams,
-                opacity=opacity,
-                classes=classes,
-                color=color,
-                size=size,
-            )
             params: dict = {
                 "layer_id": layer_id,
                 "style_type": style_type,
-                "classes": validated.classes,
+                "classes": classes,
                 "color_ramp": color_ramp,
-                "opacity": validated.opacity,
+                "opacity": opacity,
             }
             if field:
                 params["field"] = field
-            if validated.color is not None:
-                params["color"] = validated.color
-            if validated.size is not None:
-                params["size"] = validated.size
+            if color is not None:
+                params["color"] = color
+            if size is not None:
+                params["size"] = size
             return await _send("set_layer_style", params, instance=instance)
 
         @mcp.tool(

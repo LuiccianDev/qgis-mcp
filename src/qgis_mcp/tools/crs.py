@@ -5,7 +5,6 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import TransformCoordinatesParams
 
 
 class CrsToolset(BaseToolset):
@@ -36,22 +35,14 @@ class CrsToolset(BaseToolset):
             bbox: dict | None = None,
             instance: str | None = None,
         ) -> dict[str, Any]:
-            validated = self.validate(
-                TransformCoordinatesParams,
-                source_crs=source_crs,
-                target_crs=target_crs,
-                point=point,
-                points=points,
-                bbox=bbox,
-            )
             params: dict[str, Any] = {
-                "source_crs": validated.source_crs,
-                "target_crs": validated.target_crs,
+                "source_crs": source_crs,
+                "target_crs": target_crs,
             }
-            if point:
+            if point is not None:
                 params["point"] = point
-            if points:
+            if points is not None:
                 params["points"] = points
-            if bbox:
+            if bbox is not None:
                 params["bbox"] = bbox
             return await _send("transform_coordinates", params, instance=instance)

@@ -5,12 +5,6 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import (
-    AddRasterLayerParams,
-    AddVectorLayerParams,
-    LayerPaginationParams,
-    MemoryLayerParams,
-)
 
 
 class LayerToolset(BaseToolset):
@@ -37,10 +31,9 @@ class LayerToolset(BaseToolset):
             offset: int = 0,
             instance: str | None = None,
         ) -> dict[str, Any]:
-            validated = self.validate(LayerPaginationParams, limit=limit, offset=offset)
             return await _send(
                 "get_layers",
-                {"limit": validated.limit, "offset": validated.offset},
+                {"limit": limit, "offset": offset},
                 instance=instance,
             )
 
@@ -55,8 +48,7 @@ class LayerToolset(BaseToolset):
             name: str | None = None,
             instance: str | None = None,
         ) -> list:
-            validated = self.validate(AddVectorLayerParams, provider=provider)
-            params = {"path": path, "provider": validated.provider}
+            params = {"path": path, "provider": provider}
             if name:
                 params["name"] = name
             result = await _send("add_vector_layer", params, instance=instance)
@@ -73,8 +65,7 @@ class LayerToolset(BaseToolset):
             name: str | None = None,
             instance: str | None = None,
         ) -> list:
-            validated = self.validate(AddRasterLayerParams, provider=provider)
-            params = {"path": path, "provider": validated.provider}
+            params = {"path": path, "provider": provider}
             if name:
                 params["name"] = name
             result = await _send("add_raster_layer", params, instance=instance)
@@ -120,16 +111,15 @@ class LayerToolset(BaseToolset):
             fields: list[dict] | None = None,
             instance: str | None = None,
         ) -> list:
-            validated = self.validate(MemoryLayerParams, name=name, geometry_type=geometry_type)
             params: dict[str, Any] = {
-                "name": validated.name,
-                "geometry_type": validated.geometry_type,
+                "name": name,
+                "geometry_type": geometry_type,
                 "crs": crs,
             }
             if fields:
                 params["fields"] = fields
             result = await _send("create_memory_layer", params, instance=instance)
-            return make_layer_response(result, fallback_name=validated.name)
+            return make_layer_response(result, fallback_name=name.strip())
 
     def _register_extended_layer_tools(self) -> None:
         mcp = self.mcp

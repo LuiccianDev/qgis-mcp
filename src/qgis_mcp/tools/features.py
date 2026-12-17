@@ -5,7 +5,6 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import FeatureQueryParams
 
 
 class FeatureToolset(BaseToolset):
@@ -37,11 +36,10 @@ class FeatureToolset(BaseToolset):
             include_geometry: bool = False,
             instance: str | None = None,
         ) -> dict[str, Any]:
-            validated = self.validate(FeatureQueryParams, limit=limit, offset=offset)
             params: dict[str, Any] = {
                 "layer_id": layer_id,
-                "limit": validated.limit,
-                "offset": validated.offset,
+                "limit": limit,
+                "offset": offset,
                 "include_geometry": include_geometry,
             }
             if expression:

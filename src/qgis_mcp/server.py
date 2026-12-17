@@ -58,6 +58,7 @@ from qgis_mcp.helpers import (
 )
 from qgis_mcp.tools import ConnectivityToolset, ServerContext, register_toolsets
 from qgis_mcp.tools.base import Context, FastMCP
+from qgis_mcp.validation import validate_command_params
 
 
 def _setup_logging() -> logging.Logger:
@@ -534,6 +535,7 @@ async def _send(
 ) -> dict:
     """Send a command via asyncio.to_thread, serialized per instance on the event loop."""
     try:
+        params = validate_command_params(command_type, params)
         lock_key = _resolve_async_lock_key(instance)
         async with _get_async_instance_lock(lock_key):
             last_exc: Exception | None = None
