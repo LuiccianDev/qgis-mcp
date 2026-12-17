@@ -18,6 +18,7 @@ PUBLIC = (
     "ENV_VAR",
     "APP_DIR_NAME",
     "TOKEN_FILENAME",
+    "TokenFileError",
     "token_path",
     "read_token",
     "generate_token",

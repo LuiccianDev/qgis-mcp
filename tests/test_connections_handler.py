@@ -157,10 +157,12 @@ def test_duplicate_name_and_connect_failure(qgis):
 
 def test_connection_test_never_opens_the_credentials_dialog(handlers, qgis):
     """QgsPostgresConn prompts on any libpq refusal; the quiet instance must be in place during the test."""
+    import qgis_listener.credentials as creds_mod
+
     seen = []
 
     def create_connection(*_):
-        seen.append(handlers.QgsCredentials.instance())
+        seen.append(creds_mod.QgsCredentials.instance())
         return MagicMock()
 
     qgis.metadata.createConnection.side_effect = create_connection
@@ -168,13 +170,13 @@ def test_connection_test_never_opens_the_credentials_dialog(handlers, qgis):
         name="fresh", connection_mode="service_only", service="s"
     )
     assert isinstance(seen[0], handlers._QuietCredentials)
-    assert handlers.QgsCredentials.instance() == "gui-dialog"
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
     qgis.metadata.createConnection.side_effect = RuntimeError("refused")
     with pytest.raises(qgis.error, match="refused"):
         qgis.server.create_postgresql_connection(
             name="fresh", connection_mode="service_only", service="s"
         )
-    assert handlers.QgsCredentials.instance() == "gui-dialog"
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
 
 
 @pytest.mark.parametrize(
@@ -274,3 +276,106 @@ def test_table_layer_uri_names_the_geometry_column(handlers, qgis, params, geome
     handlers.QgsVectorLayer.assert_called_once_with(
         qgis.uri.uri.return_value, "regions", "postgres"
     )
+
+
+def test_list_connection_tables_catches_provider_connection_exception(handlers, qgis):
+    conn = MagicMock()
+    conn.capabilities.return_value = 0
+    conn.tables.side_effect = handlers.QgsProviderConnectionException("password expired")
+    qgis.server._connection = lambda *_: conn
+
+    with pytest.raises(qgis.error, match=r"Failed to list tables from 'pg'.*password expired"):
+        qgis.server.list_connection_tables(provider="postgres", connection="pg")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "method_name", "expected_target"),
+    [
+        ({"sql": "SELECT 1"}, "createSqlVectorLayer", "query 'SELECT 1'"),
+        ({"table": "regions"}, "tableUri", "table 'regions'"),
+    ],
+)
+def test_add_layer_from_connection_catches_provider_connection_exception(
+    handlers, qgis, kwargs, method_name, expected_target
+):
+    conn = MagicMock()
+    conn.capabilities.return_value = handlers.CONN_CAP_SQL_LAYERS
+    getattr(conn, method_name).side_effect = handlers.QgsProviderConnectionException(
+        "FATAL: authentication failed"
+    )
+    qgis.server._connection = lambda *_: conn
+
+    with pytest.raises(
+        qgis.error, match=f"Failed to load {expected_target}.*authentication failed"
+    ):
+        qgis.server.add_layer_from_connection(provider="postgres", connection="pg", **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("layer_error", "expected_suffix"),
+    [
+        ("connection refused", ": connection refused"),
+        ("", ""),
+    ],
+)
+def test_add_layer_from_connection_handles_none_data_provider(
+    handlers, qgis, layer_error, expected_suffix
+):
+    conn = MagicMock()
+    conn.providerKey.return_value = "ogr"
+    conn.tableUri.return_value = "/tmp/missing.gpkg|layername=regions"
+    qgis.server._connection = lambda *_: conn
+
+    invalid_layer = MagicMock()
+    invalid_layer.isValid.return_value = False
+    invalid_layer.dataProvider.return_value = None
+    invalid_layer.error.return_value.summary.return_value = layer_error
+    handlers.QgsVectorLayer.return_value = invalid_layer
+
+    try:
+        with pytest.raises(qgis.error) as exc_info:
+            qgis.server.add_layer_from_connection(
+                provider="ogr", connection="gpkg", table="regions"
+            )
+    finally:
+        handlers.QgsVectorLayer.return_value = MagicMock()
+
+    assert str(exc_info.value) == f"Failed to load table 'regions' from 'gpkg'{expected_suffix}"
+
+
+def test_add_layer_from_connection_handles_none_layer(handlers, qgis):
+    conn = MagicMock()
+    conn.capabilities.return_value = handlers.CONN_CAP_SQL_LAYERS
+    conn.createSqlVectorLayer.return_value = None
+    qgis.server._connection = lambda *_: conn
+
+    with pytest.raises(qgis.error, match=r"^Failed to load query 'SELECT 1' from 'pg'$"):
+        qgis.server.add_layer_from_connection(provider="postgres", connection="pg", sql="SELECT 1")
+
+
+def test_probe_connection_adds_auth_hint_when_credentials_refused(handlers, qgis):
+    import qgis_listener.credentials as creds_mod
+
+    def refuse_creds(*_):
+        ok, _, _ = creds_mod.QgsCredentials.instance().request("pg", "", "", "Login required")
+        assert ok is False
+        raise RuntimeError("no password supplied")
+
+    qgis.metadata.createConnection.side_effect = refuse_creds
+    with pytest.raises(qgis.error, match="credential prompt was suppressed"):
+        qgis.server.create_postgresql_connection(
+            name="fresh", connection_mode="service_only", service="s"
+        )
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+    def refuse_master(*_):
+        ok, _ = creds_mod.QgsCredentials.instance().requestMasterPassword("")
+        assert ok is False
+        raise RuntimeError("auth db locked")
+
+    qgis.metadata.createConnection.side_effect = refuse_master
+    with pytest.raises(qgis.error, match="master password prompt was suppressed"):
+        qgis.server.create_postgresql_connection(
+            name="fresh", connection_mode="service_only", service="s"
+        )
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
