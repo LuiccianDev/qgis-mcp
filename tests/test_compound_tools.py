@@ -547,3 +547,50 @@ async def test_compound_processing_destructive_gate_and_batch_block():
         with pytest.raises(ToolError, match="not allowed in batch"):
             await batch_fn(ctx=ctx, action="execute", params={"commands": [cmd]})
     assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_compound_raster_exact_stats_forwarding():
+    """layer:get_raster_info and style:set_raster default exact_stats=False and forward True."""
+    send = AsyncMock(return_value={"ok": True})
+    mcp = FastMCP("compound-raster-stats-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+
+    await mcp.call_tool("layer", {"action": "get_raster_info", "params": {"layer_id": "dem"}})
+    assert send.call_args[0][:2] == (
+        "get_raster_info",
+        {"layer_id": "dem", "exact_stats": False},
+    )
+
+    await mcp.call_tool(
+        "layer",
+        {"action": "get_raster_info", "params": {"layer_id": "dem", "exact_stats": True}},
+    )
+    assert send.call_args[0][:2] == (
+        "get_raster_info",
+        {"layer_id": "dem", "exact_stats": True},
+    )
+
+    await mcp.call_tool(
+        "style",
+        {
+            "action": "set_raster",
+            "params": {"layer_id": "dem", "style_type": "singleband_pseudocolor"},
+        },
+    )
+    assert send.call_args[0][0] == "set_raster_style"
+    assert send.call_args[0][1]["exact_stats"] is False
+
+    await mcp.call_tool(
+        "style",
+        {
+            "action": "set_raster",
+            "params": {
+                "layer_id": "dem",
+                "style_type": "multiband_color",
+                "exact_stats": True,
+            },
+        },
+    )
+    assert send.call_args[0][0] == "set_raster_style"
+    assert send.call_args[0][1]["exact_stats"] is True

@@ -30,8 +30,10 @@ from ..compat import (
     CONTRAST_NONE,
     CONTRAST_STRETCH_CLIP_MINMAX,
     CONTRAST_STRETCH_MINMAX,
+    DEFAULT_RASTER_STATS_SAMPLE_SIZE,
     GRAY_BLACK_TO_WHITE,
     GRAY_WHITE_TO_BLACK,
+    RASTER_STATS_MIN_MAX,
     SHADER_CLASS_CONTINUOUS,
     SHADER_CLASS_EQUAL_INTERVAL,
     SHADER_CLASS_QUANTILE,
@@ -187,11 +189,12 @@ class StyleHandlers:
         "white_to_black": GRAY_WHITE_TO_BLACK,
     }
 
-    def _band_range(self, provider, band, min_value, max_value):
+    def _band_range(self, provider, band, min_value, max_value, exact_stats=False):
         """Resolve a band's min/max, falling back to its statistics."""
         if min_value is not None and max_value is not None:
             return float(min_value), float(max_value)
-        stats = band_statistics(provider, band)
+        sample_size = 0 if exact_stats else DEFAULT_RASTER_STATS_SAMPLE_SIZE
+        stats = band_statistics(provider, band, stats=RASTER_STATS_MIN_MAX, sample_size=sample_size)
         lo = stats.minimumValue if min_value is None else float(min_value)
         hi = stats.maximumValue if max_value is None else float(max_value)
         return float(lo), float(hi)
@@ -219,7 +222,9 @@ class StyleHandlers:
 
     def _raster_pseudocolor(self, provider, check_band, opts):
         band = check_band(opts["band"], "band")
-        lo, hi = self._band_range(provider, band, opts["min_value"], opts["max_value"])
+        lo, hi = self._band_range(
+            provider, band, opts["min_value"], opts["max_value"], exact_stats=opts["exact_stats"]
+        )
         classes = int(opts["classes"])
         shader_fn = QgsColorRampShader(
             lo,
@@ -243,7 +248,9 @@ class StyleHandlers:
 
     def _raster_gray(self, provider, check_band, opts):
         band = check_band(opts["band"], "band")
-        lo, hi = self._band_range(provider, band, opts["min_value"], opts["max_value"])
+        lo, hi = self._band_range(
+            provider, band, opts["min_value"], opts["max_value"], exact_stats=opts["exact_stats"]
+        )
         renderer = QgsSingleBandGrayRenderer(provider, band)
         renderer.setGradient(self._pick(self._GRAY_GRADIENTS, opts["gradient"], "gradient"))
         renderer.setContrastEnhancement(
@@ -272,7 +279,13 @@ class StyleHandlers:
         )
         ranges = []
         for setter, band in zip_strict(setters, bands):
-            lo, hi = self._band_range(provider, band, opts["min_value"], opts["max_value"])
+            lo, hi = self._band_range(
+                provider,
+                band,
+                opts["min_value"],
+                opts["max_value"],
+                exact_stats=opts["exact_stats"],
+            )
             setter(self._contrast_enhancement(provider, band, lo, hi, opts["contrast"]))
             ranges.append({"band": band, "min": lo, "max": hi})
         return renderer, {"bands": ranges, "contrast": opts["contrast"]}
@@ -311,6 +324,7 @@ class StyleHandlers:
         azimuth=315.0,
         altitude=45.0,
         z_factor=1.0,
+        exact_stats=False,
         **kwargs,
     ):
         layer = self._get_raster_layer(layer_id)
@@ -342,6 +356,7 @@ class StyleHandlers:
             "azimuth": azimuth,
             "altitude": altitude,
             "z_factor": z_factor,
+            "exact_stats": bool(exact_stats),
         }
         builder = self._pick(self._RASTER_STYLES, style_type, "style_type")
         renderer, used = getattr(self, builder)(provider, check_band, opts)

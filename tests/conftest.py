@@ -37,6 +37,7 @@ PLUGIN_TESTS = (
     "test_plugin_zip.py",
     "test_processing_handler.py",
     "test_py39_compat.py",
+    "test_raster_stats.py",
     "test_rebrand.py",
     "test_session.py",
     "test_silent_success.py",

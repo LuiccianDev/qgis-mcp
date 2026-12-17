@@ -1327,6 +1327,32 @@ async def test_set_raster_style_defaults(mock_connection):
     assert params["color_ramp"] == "Viridis"
     # Unset bounds must stay None so the plugin falls back to band statistics.
     assert params["min_value"] is None and params["max_value"] is None
+    assert params["exact_stats"] is False
+
+
+@pytest.mark.asyncio
+async def test_set_raster_style_exact_stats_forwarded(mock_connection):
+    mock_connection.returns({"ok": True})
+    await srv.set_raster_style(
+        make_ctx(), layer_id="dem", style_type="singleband_gray", exact_stats=True
+    )
+    params = mock_connection.send_command.call_args[0][1]
+    assert params["exact_stats"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_raster_info_exact_stats_default_and_override(mock_connection):
+    mock_connection.returns({"width": 100, "height": 100, "stats_approximate": True, "bands": []})
+    await srv.get_raster_info(make_ctx(), layer_id="dem")
+    mock_connection.send_command.assert_called_with(
+        "get_raster_info", {"layer_id": "dem", "exact_stats": False}, timeout=30
+    )
+
+    mock_connection.returns({"width": 100, "height": 100, "stats_approximate": False, "bands": []})
+    await srv.get_raster_info(make_ctx(), layer_id="dem", exact_stats=True)
+    mock_connection.send_command.assert_called_with(
+        "get_raster_info", {"layer_id": "dem", "exact_stats": True}, timeout=30
+    )
 
 
 @pytest.mark.asyncio

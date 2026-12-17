@@ -416,7 +416,8 @@ class CompoundToolset:
                 "get_layer_extent", {"layer_id": kwargs["layer_id"]}
             ),
             "get_raster_info": lambda ctx, kwargs: self._send(
-                "get_raster_info", {"layer_id": kwargs["layer_id"]}
+                "get_raster_info",
+                {"layer_id": kwargs["layer_id"], "exact_stats": kwargs.get("exact_stats", False)},
             ),
             "get_crs": lambda ctx, kwargs: self._send(
                 "get_layer_crs", {"layer_id": kwargs["layer_id"]}
@@ -480,7 +481,7 @@ class CompoundToolset:
                 "- get_info: layer_id (str)\n"
                 "- get_schema: layer_id (str)\n"
                 "- get_extent: layer_id (str)\n"
-                "- get_raster_info: layer_id (str)\n"
+                "- get_raster_info: layer_id (str), exact_stats (bool, default false - full-resolution scan)\n"
                 "- get_crs: layer_id (str)\n"
                 "- set_crs: layer_id (str), crs (str)\n"
                 "- get_labeling: layer_id (str)\n"
@@ -845,6 +846,7 @@ class CompoundToolset:
                     "azimuth": kwargs.get("azimuth", 315.0),
                     "altitude": kwargs.get("altitude", 45.0),
                     "z_factor": kwargs.get("z_factor", 1.0),
+                    "exact_stats": kwargs.get("exact_stats", False),
                 },
             ),
         }
@@ -866,7 +868,8 @@ class CompoundToolset:
                 "gradient (str: black_to_white|white_to_black), "
                 "contrast (str: none|stretch|clip|stretch_clip), "
                 "red_band/green_band/blue_band (int, multiband_color), "
-                "azimuth/altitude/z_factor (float, hillshade)"
+                "azimuth/altitude/z_factor (float, hillshade), "
+                "exact_stats (bool, default false - full-resolution scan)"
                 f"{_PARAMS_NOTE}"
             ),
         )

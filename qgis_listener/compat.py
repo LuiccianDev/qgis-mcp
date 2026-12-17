@@ -92,8 +92,28 @@ GEOM_POLYGON = _enum((Qgis, "GeometryType.Polygon"), (QgsWkbTypes, "PolygonGeome
 GEOM_LINE = _enum((Qgis, "GeometryType.Line"), (QgsWkbTypes, "LineGeometry"))
 GEOM_UNKNOWN = _enum((Qgis, "GeometryType.Unknown"), (QgsWkbTypes, "UnknownGeometry"))
 
+
+def _combine_flags(*flags):
+    """Combine resolved enum flags with ``|``, returning None if any failed to resolve."""
+    combined = None
+    for flag in flags:
+        if flag is None:
+            return None
+        combined = flag if combined is None else combined | flag
+    return combined
+
+
 # ── Raster stats ─────────────────────────────────────────────────────
+DEFAULT_RASTER_STATS_SAMPLE_SIZE = 250_000
 RASTER_STATS_ALL = _enum((Qgis, "RasterBandStatistic.All"), (QgsRasterBandStats, "All"))
+RASTER_STATS_MIN = _enum((Qgis, "RasterBandStatistic.Min"), (QgsRasterBandStats, "Min"))
+RASTER_STATS_MAX = _enum((Qgis, "RasterBandStatistic.Max"), (QgsRasterBandStats, "Max"))
+RASTER_STATS_MEAN = _enum((Qgis, "RasterBandStatistic.Mean"), (QgsRasterBandStats, "Mean"))
+RASTER_STATS_STDEV = _enum((Qgis, "RasterBandStatistic.StdDev"), (QgsRasterBandStats, "StdDev"))
+RASTER_STATS_MIN_MAX = _combine_flags(RASTER_STATS_MIN, RASTER_STATS_MAX)
+RASTER_STATS_BASIC = _combine_flags(
+    RASTER_STATS_MIN, RASTER_STATS_MAX, RASTER_STATS_MEAN, RASTER_STATS_STDEV
+)
 RASTER_ALPHA_BAND = _enum((Qgis, "RasterColorInterpretation.AlphaBand"), (QgsRaster, "AlphaBand"))
 
 # ── Layout export result ─────────────────────────────────────────────
@@ -327,9 +347,16 @@ def make_field(name, type_key, type_name="", length=0, precision=0):
         return QgsField(name, _FIELD_QVAR_TYPES[type_key], type_name, length or 0, precision or 0)
 
 
-def band_statistics(provider, band):
-    """Compute all band statistics without triggering QGIS 3.40's int-overload DeprecationWarning."""
+def band_statistics(provider, band, stats=None, sample_size=DEFAULT_RASTER_STATS_SAMPLE_SIZE):
+    """Compute band statistics with optional stat mask and pixel sample budget.
+
+    Defaults to bounded sampling (``DEFAULT_RASTER_STATS_SAMPLE_SIZE`` pixels) so
+    large rasters do not freeze the QGIS main thread; pass ``sample_size=0`` for
+    an exact full-resolution scan. Uses ``Qgis.RasterBandStatistic`` flags when
+    available to avoid QGIS 3.40's int-overload DeprecationWarning.
+    """
+    mask = RASTER_STATS_ALL if stats is None else stats
     try:
-        return provider.bandStatistics(band)
+        return provider.bandStatistics(band, mask, QgsRectangle(), sample_size)
     except TypeError:
-        return provider.bandStatistics(band, RASTER_STATS_ALL, QgsRectangle(), 0)
+        return provider.bandStatistics(band, int(mask), QgsRectangle(), sample_size)

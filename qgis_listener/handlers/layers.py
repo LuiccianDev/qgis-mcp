@@ -26,11 +26,13 @@ from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtXml import QDomDocument
 
 from ..compat import (
+    DEFAULT_RASTER_STATS_SAMPLE_SIZE,
     LAYER_RASTER,
     LAYER_VECTOR,
     MSG_INFO,
     MSG_WARNING,
     RASTER_ALPHA_BAND,
+    RASTER_STATS_BASIC,
     RENDER_UNIT_POINTS,
     band_statistics,
 )
@@ -249,11 +251,13 @@ class LayerHandlers:
         return {"visible": visible}
 
     @command
-    def get_raster_info(self, layer_id, **kwargs):
+    def get_raster_info(self, layer_id, exact_stats=False, **kwargs):
         layer = self._get_raster_layer(layer_id)
 
         dp = layer.dataProvider()
         extent = layer.extent()
+        exact = bool(exact_stats)
+        sample_size = 0 if exact else DEFAULT_RASTER_STATS_SAMPLE_SIZE
 
         # Phase 1B: Stripped layer_id, name
         info = {
@@ -262,13 +266,14 @@ class LayerHandlers:
             "band_count": layer.bandCount(),
             "crs": layer.crs().authid(),
             "extent": self._extent_dict(extent),
+            "stats_approximate": not exact,
             "bands": [],
         }
 
         for band in range(1, layer.bandCount() + 1):
             band_info = {"band": band}
             try:
-                stats = band_statistics(dp, band)
+                stats = band_statistics(dp, band, stats=RASTER_STATS_BASIC, sample_size=sample_size)
                 band_info.update(
                     {
                         "min": stats.minimumValue,
