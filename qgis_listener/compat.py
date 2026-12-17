@@ -95,6 +95,10 @@ GEOM_UNKNOWN = _enum((Qgis, "GeometryType.Unknown"), (QgsWkbTypes, "UnknownGeome
 # ── Raster stats ─────────────────────────────────────────────────────
 RASTER_STATS_ALL = _enum((Qgis, "RasterBandStatistic.All"), (QgsRasterBandStats, "All"))
 RASTER_ALPHA_BAND = _enum((Qgis, "RasterColorInterpretation.AlphaBand"), (QgsRaster, "AlphaBand"))
+RASTER_IDENTIFY_VALUE = _enum(
+    (Qgis, "RasterIdentifyFormat.Value"),
+    (QgsRaster, "IdentifyFormatValue"),
+)
 
 # ── Layout export result ─────────────────────────────────────────────
 LAYOUT_SUCCESS = _enum((Qgis, "LayoutResult.Success"), (QgsLayoutExporter, "Success"))
