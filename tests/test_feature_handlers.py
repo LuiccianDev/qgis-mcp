@@ -27,6 +27,7 @@ class FakeExpression:
 
     parse_error = ""
     prepare_error = ""
+    needs_geometry = False
 
     def __init__(self, text):
         self.text = text
@@ -46,6 +47,9 @@ class FakeExpression:
     def evalErrorString(self):
         return self.prepare_error
 
+    def needsGeometry(self):
+        return self.needs_geometry
+
 
 @pytest.fixture
 def features(plugin_handlers, monkeypatch):
@@ -55,6 +59,7 @@ def features(plugin_handlers, monkeypatch):
     monkeypatch.setattr(base, "QgsExpression", FakeExpression)
     monkeypatch.setattr(FakeExpression, "parse_error", "")
     monkeypatch.setattr(FakeExpression, "prepare_error", "")
+    monkeypatch.setattr(FakeExpression, "needs_geometry", False)
     monkeypatch.setattr(features, "QgsFeatureRequest", MagicMock())
     monkeypatch.setattr(features, "QgsVectorLayer", MagicMock())
     return features
@@ -99,6 +104,86 @@ def test_get_layer_features_without_an_expression_matches_the_layer(server, laye
 
     assert result["matched"] == result["feature_count"] == 42
     assert layer.getFeatures.call_count == 1  # no second pass to count
+
+
+def _make_feature_requests(features):
+    """Configure QgsFeatureRequest() to return distinct page and counter mocks."""
+    page_req = MagicMock(name="page_request")
+    counter_req = MagicMock(name="counter_request")
+    counter_req.setFilterExpression.return_value = counter_req
+    features.QgsFeatureRequest.side_effect = [page_req, counter_req]
+    return page_req, counter_req
+
+
+def test_get_layer_features_sets_no_geometry_limit_and_caches_fields(server, features, layer):
+    page_req, counter_req = _make_feature_requests(features)
+    name_field = MagicMock(**{"name.return_value": "name"})
+    layer.fields.return_value = [name_field]
+    layer.featureCount.return_value = 100
+    rows = [
+        MagicMock(**{"id.return_value": i, "attribute.return_value": f"r{i}"}) for i in range(4)
+    ]
+    layer.getFeatures.side_effect = [rows, rows]
+
+    result = server.get_layer_features(
+        "lid", limit=2, offset=1, expression="name != ''", include_geometry=False
+    )
+
+    counter_req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    page_req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    page_req.setLimit.assert_called_once_with(3)
+    assert layer.fields.call_count == 1
+    assert [f["_fid"] for f in result["features"]] == [1, 2]
+    assert result["matched"] == 4
+
+
+def test_get_layer_features_keeps_geometry_when_expression_needs_it(
+    server, features, layer, monkeypatch
+):
+    page_req, counter_req = _make_feature_requests(features)
+    monkeypatch.setattr(FakeExpression, "needs_geometry", True)
+    layer.fields.return_value = []
+    layer.featureCount.return_value = 10
+    layer.getFeatures.side_effect = [[], []]
+
+    server.get_layer_features("lid", limit=5, offset=2, expression="$area > 100")
+
+    counter_req.setFlags.assert_not_called()
+    page_req.setFlags.assert_not_called()
+    page_req.setLimit.assert_called_once_with(7)
+
+
+def test_get_layer_features_keeps_page_geometry_when_include_geometry_is_true(
+    server, features, layer
+):
+    page_req, counter_req = _make_feature_requests(features)
+    layer.fields.return_value = []
+    layer.featureCount.return_value = 10
+    layer.getFeatures.side_effect = [[], []]
+
+    server.get_layer_features(
+        "lid", limit=5, offset=0, expression="population > 10", include_geometry=True
+    )
+
+    counter_req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    page_req.setFlags.assert_not_called()
+    page_req.setLimit.assert_called_once_with(5)
+
+
+def test_get_layer_features_skips_set_flags_when_no_geometry_flag_is_none(
+    server, features, layer, monkeypatch
+):
+    page_req, counter_req = _make_feature_requests(features)
+    monkeypatch.setattr(features, "FEATURE_REQ_NO_GEOMETRY", None)
+    layer.fields.return_value = []
+    layer.featureCount.return_value = 10
+    layer.getFeatures.side_effect = [[], []]
+
+    server.get_layer_features("lid", limit=0, offset=3, expression="population > 10")
+
+    counter_req.setFlags.assert_not_called()
+    page_req.setFlags.assert_not_called()
+    page_req.setLimit.assert_called_once_with(3)
 
 
 def test_distinct_values_are_sorted_before_the_slice(server, layer):

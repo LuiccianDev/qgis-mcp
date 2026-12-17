@@ -21,6 +21,7 @@ from qgis.core import (
     QgsColorRampShader,
     QgsContrastEnhancement,
     QgsDataSourceUri,
+    QgsFeatureRequest,
     QgsField,
     QgsLayoutExporter,
     QgsMapLayer,
@@ -293,6 +294,12 @@ URI_SSL_VERIFY_FULL = _enum(
 EXPORT_SUCCESS = _enum(
     (Qgis, "VectorExportResult.Success"),
     (QgsVectorLayerExporter, "NoError"),
+)
+
+# ── Feature request flags ────────────────────────────────────────────
+FEATURE_REQ_NO_GEOMETRY = _enum(
+    (QgsFeatureRequest, "Flag.NoGeometry"),
+    (QgsFeatureRequest, "NoGeometry"),
 )
 
 # ── QgsField construction (QMetaType.Type on QGIS 3.38+ / Qt6, QVariant fallback) ─

@@ -35,6 +35,7 @@ from ..compat import (
     AGG_MIN,
     AGG_STDEV,
     AGG_SUM,
+    FEATURE_REQ_NO_GEOMETRY,
     FIELD_TYPE_NAMES,
     GEOM_LINE,
     GEOM_POLYGON,
@@ -146,14 +147,22 @@ class FeatureHandlers:
 
         request = QgsFeatureRequest()
         matched = feature_count
+        needs_geometry = False
         if expression:
-            self._check_filter_expression(layer, expression)
+            expr = self._check_filter_expression(layer, expression)
+            needs_geometry = bool(expr.needsGeometry())
             request.setFilterExpression(expression)
             # featureCount() is the whole layer. Report what the expression
             # selects too, since that is what limit and offset page through.
             counter = QgsFeatureRequest().setFilterExpression(expression)
             counter.setNoAttributes()
+            if not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
+                counter.setFlags(FEATURE_REQ_NO_GEOMETRY)
             matched = sum(1 for _ in layer.getFeatures(counter))
+
+        if not include_geometry and not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
+            request.setFlags(FEATURE_REQ_NO_GEOMETRY)
+        request.setLimit(offset + limit)
 
         # Decimals for point WKT: 3 is a millimetre in metres but ~55 m in
         # degrees, so geographic coordinates keep 7 (~1 cm).
@@ -169,8 +178,8 @@ class FeatureHandlers:
 
             # Phase 1C: Flatten to {"_fid": id, ...attrs} instead of nested "attributes"
             feature_obj = {"_fid": feature.id()}
-            for field in layer.fields():
-                feature_obj[field.name()] = self._convert_attribute(feature.attribute(field.name()))
+            for field_name in field_names:
+                feature_obj[field_name] = self._convert_attribute(feature.attribute(field_name))
 
             if include_geometry and feature.hasGeometry():
                 feature_obj["_geometry"] = self._serialize_feature_geometry(
