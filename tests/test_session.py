@@ -5,7 +5,10 @@ journaled, what a restore rewinds, what a finished job reports - not QGIS itself
 """
 
 import ast
+import json
 import sys
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -767,6 +770,205 @@ def test_add_web_layer_allows_public_hostname_and_local_opt_in_still_blocks_meta
     ):
         with pytest.raises(plugin_handlers.layers.CommandError):
             server.add_web_layer(url=blocked, service="wms")
+
+
+def test_add_web_layer_dns_timeout_fails_closed_on_daemon_thread(
+    server, plugin_handlers, monkeypatch
+):
+    release = threading.Event()
+    worker_info = {}
+
+    def hanging_getaddrinfo(host, port, **kw):
+        t = threading.current_thread()
+        worker_info["daemon"] = t.daemon
+        worker_info["is_main"] = t is threading.main_thread()
+        release.wait(timeout=5.0)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 0.12)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_PUMP_INTERVAL", 0.02)
+    monkeypatch.setattr(
+        plugin_handlers.base.HandlerBase, "_dns_slots", threading.BoundedSemaphore(2)
+    )
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", hanging_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(plugin_handlers.layers.CommandError, match="timed out") as exc_info:
+            server.add_web_layer(
+                url="https://slow.example.test/tiles?api_key=supersecret", service="xyz"
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        assert "supersecret" not in str(exc_info.value)
+        assert worker_info == {"daemon": True, "is_main": False}
+    finally:
+        release.set()
+
+
+def test_add_web_layer_pumps_qt_events_without_nested_dispatch(
+    server, plugin_handlers, monkeypatch
+):
+    main_thread = threading.current_thread()
+    pump_threads = []
+    nested_executed = []
+
+    def slow_getaddrinfo(host, port, **kw):
+        time.sleep(0.15)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    def fake_process_events():
+        pump_threads.append(threading.current_thread())
+        assert server._in_dispatch is True
+        # Simulate Qt timer firing process_server while a DNS lookup is in flight.
+        server.process_server()
+
+    fake_layer = MagicMock()
+    fake_layer.isValid.return_value = True
+    fake_layer.id.return_value = "web_pump"
+    fake_layer.name.return_value = "Public Tiles"
+    fake_layer.type.return_value = plugin_handlers.layers.LAYER_RASTER
+    fake_layer.crs.return_value.authid.return_value = "EPSG:3857"
+
+    _, provider, default_name, prefix = server._WEB_SERVICES["xyz"]
+    monkeypatch.setitem(
+        server._WEB_SERVICES, "xyz", (lambda *a, **kw: fake_layer, provider, default_name, prefix)
+    )
+    monkeypatch.setattr(
+        plugin_handlers.layers,
+        "QgsProject",
+        MagicMock(**{"instance.return_value": MagicMock()}),
+    )
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 1.0)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_PUMP_INTERVAL", 0.02)
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", slow_getaddrinfo)
+    monkeypatch.setattr(
+        plugin_handlers.base,
+        "QCoreApplication",
+        MagicMock(processEvents=fake_process_events),
+    )
+    monkeypatch.setattr(server, "_accept_clients", lambda: nested_executed.append("accept"))
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    fake_sock = MagicMock()
+    server.running = True
+    server.clients = [fake_sock]
+    responses = []
+    monkeypatch.setattr(server, "_send_response", lambda sock, resp: responses.append(resp))
+
+    msg = json.dumps(
+        {
+            "type": "add_web_layer",
+            "params": {"url": "https://tiles.example.test/{z}/{x}/{y}.png", "service": "xyz"},
+        }
+    ).encode("utf-8")
+    assert server._handle_request(fake_sock, msg) is True
+    assert responses and responses[0]["status"] == "success"
+    assert len(pump_threads) >= 2
+    assert all(t is main_thread for t in pump_threads)
+    assert nested_executed == []
+    assert server._in_dispatch is False
+
+
+def test_validate_web_source_deduplicates_host_and_port_pairs(server, plugin_handlers, monkeypatch):
+    calls = []
+
+    def tracking_getaddrinfo(host, port, **kw):
+        calls.append((host, port))
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", tracking_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    uri = (
+        "layers=a"
+        "&url=https://gis.example.test/wms"
+        "&url=https://GIS.EXAMPLE.TEST:443/wms2"
+        "&url=https://gis.example.test/wms3"
+        "&url=https://gis.example.test:8443/wms4"
+    )
+    server._validate_web_source("wms", uri)
+
+    assert calls == [("gis.example.test", 443), ("gis.example.test", 8443)]
+
+
+def test_validate_web_source_rejects_excessive_distinct_hosts_immediately(
+    server, plugin_handlers, monkeypatch
+):
+    calls = []
+
+    def tracking_getaddrinfo(host, port, **kw):
+        calls.append((host, port))
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", tracking_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    uri = "&".join(f"url=https://h{i}.example.test/wms" for i in range(1, 6))
+    with pytest.raises(plugin_handlers.layers.CommandError, match="too many distinct hosts"):
+        server._validate_web_source("wms", uri)
+
+    assert calls == []
+
+
+def test_validate_web_source_enforces_shared_total_dns_budget(server, plugin_handlers, monkeypatch):
+    calls = []
+
+    def slow_getaddrinfo(host, port, **kw):
+        calls.append(host)
+        time.sleep(0.12)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 0.5)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TOTAL_BUDGET", 0.2)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_PUMP_INTERVAL", 0.02)
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", slow_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    uri = (
+        "url=https://h1.example.test/wms"
+        "&url=https://h2.example.test/wms"
+        "&url=https://h3.example.test/wms"
+    )
+    started = time.monotonic()
+    with pytest.raises(plugin_handlers.layers.CommandError, match=r"timed out|budget exceeded"):
+        server._validate_web_source("wms", uri)
+    assert time.monotonic() - started < 0.8
+    assert len(calls) < 3
+
+
+def test_validate_http_url_fails_closed_when_dns_worker_slots_exhausted(
+    server, plugin_handlers, monkeypatch
+):
+    release = threading.Event()
+    calls = []
+
+    def hanging_getaddrinfo(host, port, **kw):
+        calls.append(host)
+        release.wait(timeout=5.0)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 0.06)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_PUMP_INTERVAL", 0.02)
+    monkeypatch.setattr(
+        plugin_handlers.base.HandlerBase, "_dns_slots", threading.BoundedSemaphore(1)
+    )
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", hanging_getaddrinfo)
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    try:
+        with pytest.raises(plugin_handlers.layers.CommandError, match="timed out"):
+            server._validate_http_url("https://hung1.example.test/tiles")
+
+        # Worker slot is still held by the lingering lookup; second lookup must fail immediately.
+        started = time.monotonic()
+        with pytest.raises(plugin_handlers.layers.CommandError, match="Too many pending DNS"):
+            server._validate_http_url("https://hung2.example.test/tiles")
+        assert time.monotonic() - started < 0.05
+        assert calls == ["hung1.example.test"]
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize(

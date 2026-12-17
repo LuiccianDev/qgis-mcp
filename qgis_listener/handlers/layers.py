@@ -9,6 +9,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from typing import ClassVar
 from urllib.parse import unquote
 
@@ -694,11 +695,25 @@ class LayerHandlers:
         if service == "wms" and re.search(r"(^|[&\s])type\s*=\s*xyz\b", url, re.IGNORECASE):
             raise CommandError("Use service='xyz' for XYZ tile layers")
         url_params = re.findall(r"(?:^|[&\s])url\s*=\s*('[^']*'|\"[^\"]*\"|[^\s&]+)", url, re.I)
-        if url_params:
-            for raw in url_params:
-                cls._validate_http_url(raw.strip("'\""))
-        else:
+        if not url_params:
             cls._validate_http_url(url)
+            return
+
+        targets = [raw.strip("'\"") for raw in url_params]
+        distinct_hosts = set()
+        for target in targets:
+            hostname, port, _ = cls._parse_http_url(target)
+            distinct_hosts.add((hostname.lower(), port))
+            if len(distinct_hosts) > cls._DNS_MAX_DISTINCT_HOSTS:
+                raise CommandError(
+                    f"Web layer URL contains too many distinct hosts "
+                    f"(maximum {cls._DNS_MAX_DISTINCT_HOSTS})"
+                )
+
+        deadline = time.monotonic() + cls._DNS_TOTAL_BUDGET
+        resolved_hosts = set()
+        for target in targets:
+            cls._validate_http_url(target, deadline=deadline, resolved_hosts=resolved_hosts)
 
     def _web_layer_uri(self, service, url, crs, prefix):
         """Build the provider uri, applying *crs* where the service accepts one."""
