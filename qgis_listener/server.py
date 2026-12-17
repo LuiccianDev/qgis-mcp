@@ -120,6 +120,10 @@ class QgisMCPServer(
 
     MAX_CLIENTS: ClassVar[int] = 10
 
+    # Cap accepted/rejected sockets per tick so a flood at MAX_CLIENTS cannot
+    # starve the Qt event loop.
+    MAX_ACCEPTS_PER_TICK: ClassVar[int] = 16
+
     # A client that keeps announcing new version strings must not grow this set
     # without bound, nor produce a warning per string.
     MAX_TRACKED_VERSIONS: ClassVar[int] = 10
@@ -509,23 +513,25 @@ class QgisMCPServer(
         """Enable or disable a client's Write notifier."""
         notifier = self._write_notifiers.get(client_sock)
         if notifier is not None:
-            notifier.setEnabled(bool(enabled) and not self._in_dispatch)
+            notifier.setEnabled(bool(enabled))
 
     def _pause_notifiers(self):
-        """Disable all active notifiers while a handler is executing."""
+        """Disable inbound notifiers while a handler is executing.
+
+        Write notifiers stay active so queued outbound responses continue
+        draining while a long handler pumps the Qt event loop.
+        """
         if self._listen_notifier is not None:
             self._listen_notifier.setEnabled(False)
         for notifier in self._read_notifiers.values():
             notifier.setEnabled(False)
-        for notifier in self._write_notifiers.values():
-            notifier.setEnabled(False)
 
     def _resume_notifiers(self):
-        """Re-enable notifiers according to current capacity and outbound state."""
+        """Re-enable notifiers according to current outbound state."""
         if not self.running:
             return
         if self._listen_notifier is not None:
-            self._listen_notifier.setEnabled(len(self.clients) < self.MAX_CLIENTS)
+            self._listen_notifier.setEnabled(True)
         for notifier in self._read_notifiers.values():
             notifier.setEnabled(True)
         for client_sock, notifier in self._write_notifiers.items():
@@ -565,9 +571,6 @@ class QgisMCPServer(
         if not self.running:
             self._sync_outbound_timer()
             return
-        if self._in_dispatch:
-            self._deferred_io = True
-            return
         self._flush_outbound()
 
     def _disconnect_client(self, client_sock, message="Client disconnected", level=MSG_INFO):
@@ -579,12 +582,7 @@ class QgisMCPServer(
         self.outbound.pop(client_sock, None)
         self._auth_failures.pop(client_sock, None)
         self._sync_outbound_timer()
-        if (
-            self._listen_notifier is not None
-            and self.running
-            and not self._in_dispatch
-            and len(self.clients) < self.MAX_CLIENTS
-        ):
+        if self._listen_notifier is not None and self.running and not self._in_dispatch:
             self._listen_notifier.setEnabled(True)
         QgsMessageLog.logMessage(f"{message} ({len(self.clients)} active)", self.LOG_TAG, level)
         self._notify_clients_changed()
@@ -720,11 +718,36 @@ class QgisMCPServer(
         self._send_response(client_sock, response)
         return True
 
+    def _reject_excess_client(self, client_sock, address):
+        """Send a best-effort capacity error frame and close an excess socket."""
+        payload = frame(
+            json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Server at maximum client capacity ({self.MAX_CLIENTS})",
+                }
+            ).encode("utf-8")
+        )
+        try:
+            with contextlib.suppress(OSError):
+                client_sock.setblocking(False)
+                with contextlib.suppress(OSError):
+                    client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client_sock.send(payload)
+        finally:
+            with contextlib.suppress(Exception):
+                client_sock.close()
+        QgsMessageLog.logMessage(
+            f"Rejected client {address}: max clients ({self.MAX_CLIENTS}) reached",
+            self.LOG_TAG,
+            MSG_WARNING,
+        )
+
     def _accept_clients(self):
-        """Accept pending client connections up to MAX_CLIENTS."""
+        """Accept pending client connections, rejecting excess clients at MAX_CLIENTS."""
         if not self.socket:
             return
-        while len(self.clients) < self.MAX_CLIENTS:
+        for _ in range(self.MAX_ACCEPTS_PER_TICK):
             try:
                 client_sock, address = self.socket.accept()
             except BlockingIOError:
@@ -734,6 +757,9 @@ class QgisMCPServer(
                     f"Error accepting connection: {e!s}", self.LOG_TAG, MSG_WARNING
                 )
                 break
+            if len(self.clients) >= self.MAX_CLIENTS:
+                self._reject_excess_client(client_sock, address)
+                continue
             client_sock.setblocking(False)
             with contextlib.suppress(OSError):
                 client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -746,8 +772,6 @@ class QgisMCPServer(
                 MSG_INFO,
             )
             self._notify_clients_changed()
-        if self._listen_notifier is not None and len(self.clients) >= self.MAX_CLIENTS:
-            self._listen_notifier.setEnabled(False)
 
     def _service_client_read(self, client_sock):
         """Drain inbound frames from *client_sock* and handle socket errors."""
@@ -784,9 +808,6 @@ class QgisMCPServer(
         """QSocketNotifier Write callback for a connected client socket."""
         if not self.running or client_sock not in self.clients:
             return
-        if self._in_dispatch:
-            self._deferred_io = True
-            return
         self._flush_client_outbound(client_sock)
 
     def process_server(self):
@@ -795,9 +816,10 @@ class QgisMCPServer(
             return
 
         # A handler is on the stack and is pumping the event loop to keep the
-        # GUI alive. Doing anything here would run a second command inside the
-        # first; the outer handler resumes this loop when it returns.
+        # GUI alive. Flush already-queued outbound responses, then defer inbound
+        # work so a second command never executes inside the first.
         if self._in_dispatch:
+            self._flush_outbound()
             self._deferred_io = True
             return
 

@@ -413,3 +413,84 @@ def test_streamable_http_refuses_to_proxy_an_active_shared_token_by_default(monk
     monkeypatch.delenv("QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP", raising=False)
     with pytest.raises(ToolError, match="streamable-http"):
         _send_sync("ping")
+
+
+@pytest.mark.asyncio
+async def test_server_lifespan_waits_for_active_send_sync_before_disconnecting(monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    in_send = threading.Event()
+    release_send = threading.Event()
+    disconnected = threading.Event()
+    events: list[str] = []
+
+    client = MagicMock(spec=QgisMCPClient)
+    client.socket = MagicMock()
+    client.socket.getpeername.return_value = ("localhost", 9878)
+
+    def blocking_send_command(command_type, params=None, timeout=30):
+        in_send.set()
+        assert release_send.wait(timeout=5.0)
+        events.append("send_done")
+        return {"status": "success", "result": {"ok": True}}
+
+    def record_disconnect():
+        events.append("disconnect")
+        disconnected.set()
+
+    client.send_command.side_effect = blocking_send_command
+    client.disconnect.side_effect = record_disconnect
+
+    monkeypatch.setitem(srv._qgis_connections, "default", client)
+    monkeypatch.setitem(srv._connection_validated_at, "default", time.monotonic())
+
+    send_task = asyncio.create_task(asyncio.to_thread(_send_sync, "ping", None, 30, "default", 1))
+    assert await asyncio.to_thread(in_send.wait, 5.0)
+
+    async def run_lifespan():
+        async with srv.server_lifespan(srv.mcp):
+            pass
+
+    shutdown_task = asyncio.create_task(run_lifespan())
+    await asyncio.sleep(0.05)
+    assert not disconnected.is_set()
+    assert not shutdown_task.done()
+
+    release_send.set()
+    result, _ = await asyncio.gather(send_task, shutdown_task)
+    assert result == {"ok": True}
+    assert events == ["send_done", "disconnect"]
+    assert "default" not in srv._qgis_connections
+
+
+@pytest.mark.parametrize("bad_transport", ["sse", "http", "", "   "])
+def test_main_rejects_unknown_transport(monkeypatch, bad_transport):
+    monkeypatch.setenv("QGIS_MCP_TRANSPORT", bad_transport)
+    run_mock = MagicMock()
+    monkeypatch.setattr(srv.mcp, "run", run_mock)
+
+    with pytest.raises(SystemExit) as exc_info:
+        srv.main()
+
+    msg = str(exc_info.value)
+    assert repr(bad_transport.strip()) in msg
+    assert "stdio" in msg
+    assert "streamable-http" in msg
+    run_mock.assert_not_called()
+
+
+def test_main_strips_whitespace_on_valid_transports(monkeypatch):
+    monkeypatch.setattr(srv, "get_auth_token", lambda: None)
+    run_mock = MagicMock()
+    monkeypatch.setattr(srv.mcp, "run", run_mock)
+
+    monkeypatch.setenv("QGIS_MCP_TRANSPORT", "  stdio  ")
+    srv.main()
+    run_mock.assert_called_once_with()
+
+    run_mock.reset_mock()
+    monkeypatch.setenv("QGIS_MCP_TRANSPORT", "  streamable-http  ")
+    srv.main()
+    run_mock.assert_called_once_with(transport="streamable-http")

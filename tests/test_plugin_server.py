@@ -670,13 +670,33 @@ def test_write_notifier_toggles_only_while_outbound_buffer_is_pending(server_mod
         srv.stop()
 
 
-def test_in_dispatch_pauses_notifiers_and_schedules_deferred_drain(
+def test_in_dispatch_pauses_inbound_notifiers_while_flushing_outbound(
     server_module, fake_qt, monkeypatch
 ):
     _, fake_timer = fake_qt
     srv = server_module.QgisMCPServer(host="127.0.0.1", port=0)
     assert srv.start() is True
     try:
+
+        class _PartialSocket:
+            def __init__(self):
+                self.chunks = []
+                self.allow_bytes = 4
+
+            def fileno(self):
+                return 4243
+
+            def send(self, data):
+                if self.allow_bytes <= 0:
+                    raise BlockingIOError
+                n = min(len(data), self.allow_bytes)
+                self.chunks.append(bytes(data[:n]))
+                self.allow_bytes -= n
+                return n
+
+            def close(self):
+                pass
+
         port = srv.socket.getsockname()[1]
         c1 = socket.create_connection(("127.0.0.1", port), timeout=1)
         try:
@@ -684,14 +704,48 @@ def test_in_dispatch_pauses_notifiers_and_schedules_deferred_drain(
             (s1,) = srv.clients
             read_n = srv._read_notifiers[s1]
             write_n = srv._write_notifiers[s1]
+
+            pending_sock = _PartialSocket()
+            srv.clients[pending_sock] = bytearray()
+            srv._attach_client_notifiers(pending_sock)
+            pending_read_n = srv._read_notifiers[pending_sock]
+            pending_write_n = srv._write_notifiers[pending_sock]
+            expected_payload = {"status": "success", "data": "x" * 200}
+            srv._send_response(pending_sock, expected_payload)
+            assert pending_sock in srv.outbound
+            assert pending_write_n.enabled is True
+
             observed = {}
+            dispatch_calls = 0
 
             def slow_execute(req):
+                nonlocal dispatch_calls
+                dispatch_calls += 1
                 observed["in_dispatch"] = srv._in_dispatch
                 observed["listen_enabled"] = srv._listen_notifier.enabled
                 observed["read_enabled"] = read_n.enabled
-                observed["write_enabled"] = write_n.enabled
-                # Simulate an event arriving while the handler pumps the Qt event loop.
+                observed["pending_read_enabled"] = pending_read_n.enabled
+                observed["pending_write_enabled"] = pending_write_n.enabled
+
+                # Outbound callbacks must flush queued responses while in dispatch.
+                before_write = sum(len(c) for c in pending_sock.chunks)
+                pending_sock.allow_bytes = 20
+                pending_write_n.activated.emit(pending_write_n.fd)
+                after_write = sum(len(c) for c in pending_sock.chunks)
+                observed["flushed_via_write_notifier"] = after_write > before_write
+                observed["write_still_enabled_after_partial"] = pending_write_n.enabled
+
+                pending_sock.allow_bytes = 20
+                srv._on_outbound_safety_tick()
+                after_safety = sum(len(c) for c in pending_sock.chunks)
+                observed["flushed_via_safety_tick"] = after_safety > after_write
+
+                pending_sock.allow_bytes = 10_000
+                srv.process_server()
+                observed["drained_via_process_server"] = pending_sock not in srv.outbound
+                observed["write_disabled_after_drain"] = pending_write_n.enabled is False
+
+                # Simulate an inbound event arriving while the handler pumps the Qt event loop.
                 srv._on_accept_ready(srv._listen_notifier.fd)
                 return {"status": "success", "result": {"pong": True}}
 
@@ -701,12 +755,23 @@ def test_in_dispatch_pauses_notifiers_and_schedules_deferred_drain(
             assert readable == [s1]
             read_n.activated.emit(read_n.fd)
 
+            assert dispatch_calls == 1
             assert observed == {
                 "in_dispatch": True,
                 "listen_enabled": False,
                 "read_enabled": False,
-                "write_enabled": False,
+                "pending_read_enabled": False,
+                "pending_write_enabled": True,
+                "flushed_via_write_notifier": True,
+                "write_still_enabled_after_partial": True,
+                "flushed_via_safety_tick": True,
+                "drained_via_process_server": True,
+                "write_disabled_after_drain": True,
             }
+            raw_pending = b"".join(pending_sock.chunks)
+            frame_len = server_module.HEADER_STRUCT.unpack_from(raw_pending, 0)[0]
+            assert json.loads(raw_pending[4 : 4 + frame_len].decode("utf-8")) == expected_payload
+
             assert srv._in_dispatch is False
             assert srv._listen_notifier.enabled is True
             assert read_n.enabled is True
@@ -723,7 +788,7 @@ def test_in_dispatch_pauses_notifiers_and_schedules_deferred_drain(
         srv.stop()
 
 
-def test_max_clients_disables_listen_notifier_until_disconnect(server_module, fake_qt, monkeypatch):
+def test_max_clients_rejects_excess_clients_immediately(server_module, fake_qt, monkeypatch):
     srv = server_module.QgisMCPServer(host="127.0.0.1", port=0)
     monkeypatch.setattr(srv, "MAX_CLIENTS", 2)
     assert srv.start() is True
@@ -736,18 +801,54 @@ def test_max_clients_disables_listen_notifier_until_disconnect(server_module, fa
             srv._listen_notifier.activated.emit(srv._listen_notifier.fd)
 
         assert len(srv.clients) == 2
-        assert srv._listen_notifier.enabled is False
+        assert srv._listen_notifier.enabled is True
 
+        # Excess client is accepted, sent a framed capacity error, and closed immediately.
+        excess = socket.create_connection(("127.0.0.1", port), timeout=1)
+        peers.append(excess)
+        srv._listen_notifier.activated.emit(srv._listen_notifier.fd)
+        assert len(srv.clients) == 2
+        assert srv._listen_notifier.enabled is True
+
+        rejection = _read_frame(excess)
+        assert rejection["status"] == "error"
+        assert "capacity" in rejection["message"].lower()
+        assert "2" in rejection["message"]
+        excess.settimeout(1.0)
+        assert excess.recv(1) == b""
+
+        # Non-blocking send failure on rejection still closes the socket cleanly.
+        class _BlockedRejectSocket:
+            def __init__(self):
+                self.closed = False
+
+            def setblocking(self, flag):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def send(self, data):
+                raise BlockingIOError
+
+            def close(self):
+                self.closed = True
+
+        blocked = _BlockedRejectSocket()
+        srv._reject_excess_client(blocked, ("127.0.0.1", 12345))
+        assert blocked.closed is True
+
+        # Disconnecting an active client frees a slot for a new connection.
         first_client_sock = next(iter(srv.clients))
         srv._disconnect_client(first_client_sock)
         assert len(srv.clients) == 1
         assert srv._listen_notifier.enabled is True
 
-        c3 = socket.create_connection(("127.0.0.1", port), timeout=1)
-        peers.append(c3)
+        c4 = socket.create_connection(("127.0.0.1", port), timeout=1)
+        peers.append(c4)
         srv._listen_notifier.activated.emit(srv._listen_notifier.fd)
         assert len(srv.clients) == 2
-        assert srv._listen_notifier.enabled is False
+        assert srv._listen_notifier.enabled is True
     finally:
         for p in peers:
             p.close()

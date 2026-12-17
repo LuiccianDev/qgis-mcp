@@ -336,6 +336,12 @@ def _invalidate_connection(instance: str = DEFAULT_INSTANCE) -> None:
     _connection_validated_at.pop(instance, None)
 
 
+def _invalidate_connection_locked(instance: str = DEFAULT_INSTANCE) -> None:
+    """Acquire the instance socket lock before invalidating its cached connection."""
+    with _get_instance_lock(instance):
+        _invalidate_connection(instance)
+
+
 _CONNECTION_ERRORS = (OSError, ConnectionError)
 _MAX_RETRIES = 3
 _RETRY_DELAYS = (0.5, 1.0)  # seconds between retries (last retry has no delay after)
@@ -452,7 +458,7 @@ def _http_unauth_allowed() -> bool:
 
 def _ensure_http_transport_safe() -> None:
     if (
-        os.environ.get("QGIS_MCP_TRANSPORT", "stdio") == "streamable-http"
+        os.environ.get("QGIS_MCP_TRANSPORT", "stdio").strip() == "streamable-http"
         and get_auth_token()
         and not _http_unauth_allowed()
     ):
@@ -647,7 +653,8 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     finally:
         for name in list(_qgis_connections):
             logger.info(f"Disconnecting from QGIS instance {name!r} on shutdown")
-            _invalidate_connection(name)
+            async with _get_async_instance_lock(name):
+                await asyncio.to_thread(_invalidate_connection_locked, name)
         logger.info("QgisMCPServer shut down")
 
 
@@ -1033,8 +1040,11 @@ def style_map_prompt(layer_id: str, field: str) -> list[UserMessage]:
 # ===========================================================================
 
 
+_SUPPORTED_TRANSPORTS = ("stdio", "streamable-http")
+
+
 def main():
-    transport = os.environ.get("QGIS_MCP_TRANSPORT", "stdio")
+    transport = os.environ.get("QGIS_MCP_TRANSPORT", "stdio").strip()
     if transport == "streamable-http":
         if get_auth_token() and not _http_unauth_allowed():
             raise SystemExit(
@@ -1044,8 +1054,13 @@ def main():
                 "proxy in front and set QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP=1, or revoke the token."
             )
         mcp.run(transport="streamable-http")
-    else:
+    elif transport == "stdio":
         mcp.run()
+    else:
+        supported = ", ".join(_SUPPORTED_TRANSPORTS)
+        raise SystemExit(
+            f"Invalid QGIS_MCP_TRANSPORT={transport!r}; supported transports are: {supported}"
+        )
 
 
 if __name__ == "__main__":
