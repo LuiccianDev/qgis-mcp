@@ -4,9 +4,11 @@ Uses Pydantic to validate common parameters before they reach the plugin,
 catching invalid inputs early with clear ToolError messages.
 """
 
+import html
 import math
 import re
 from typing import Any
+from urllib.parse import unquote
 
 from pydantic import (
     AliasChoices,
@@ -262,26 +264,72 @@ def _validate_local_provider(v: str, allowed: frozenset[str], kind: str) -> str:
     return normalized
 
 
+def _validate_local_layer_path(v: str | None) -> str | None:
+    """Validate a local layer path, rejecting empty, control-char, inline XML, and UNC values."""
+    if v is None:
+        return None
+    if re.search(r"[\x00-\x1f]", v):
+        raise ValueError("Layer path must not contain control characters")
+    if not v.strip():
+        raise ValueError("Layer path must not be empty")
+    current = v
+    for _ in range(6):
+        cand_stripped = current.strip()
+        if cand_stripped.startswith("<"):
+            raise ValueError("Inline XML layer definitions are not allowed for local layers")
+        if cand_stripped.startswith(("\\\\", "//")):
+            raise ValueError("UNC or network share paths are not allowed for local layers")
+        decoded = html.unescape(unquote(current))
+        if decoded == current:
+            break
+        current = decoded
+    return v
+
+
 class AddVectorLayerParams(BaseModel):
     """Validation for add_vector_layer parameters."""
 
+    path: str | None = Field(default=None, description="Local vector layer path or URI")
     provider: str = Field(default="ogr", min_length=1, description="Local vector provider")
+
+    @field_validator("path")
+    @classmethod
+    def path_valid(cls, v: str | None) -> str | None:
+        return _validate_local_layer_path(v)
 
     @field_validator("provider")
     @classmethod
     def provider_allowed(cls, v: str) -> str:
         return _validate_local_provider(v, LOCAL_VECTOR_PROVIDERS, "vector")
 
+    @model_validator(mode="after")
+    def check_path_not_none(self) -> "AddVectorLayerParams":
+        if "path" in self.model_fields_set and self.path is None:
+            raise ValueError("Layer path must be a non-empty string")
+        return self
+
 
 class AddRasterLayerParams(BaseModel):
     """Validation for add_raster_layer parameters."""
 
+    path: str | None = Field(default=None, description="Local raster layer path or URI")
     provider: str = Field(default="gdal", min_length=1, description="Local raster provider")
+
+    @field_validator("path")
+    @classmethod
+    def path_valid(cls, v: str | None) -> str | None:
+        return _validate_local_layer_path(v)
 
     @field_validator("provider")
     @classmethod
     def provider_allowed(cls, v: str) -> str:
         return _validate_local_provider(v, LOCAL_RASTER_PROVIDERS, "raster")
+
+    @model_validator(mode="after")
+    def check_path_not_none(self) -> "AddRasterLayerParams":
+        if "path" in self.model_fields_set and self.path is None:
+            raise ValueError("Layer path must be a non-empty string")
+        return self
 
 
 class LayerStyleParams(BaseModel):

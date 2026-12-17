@@ -500,7 +500,22 @@ async def test_compound_layer_add_rejects_disallowed_providers():
     for action, bad_params in (
         ("add_vector", {"path": "/tmp/a.gpkg", "provider": "WFS"}),
         ("add_vector", {"path": "/tmp/a.gpkg", "provider": "postgres"}),
+        (
+            "add_vector",
+            {
+                "path": "<OGRVRTDataSource><OGRVRTLayer name='p'><SrcDataSource>&#47;vsicurl&#47;http&#58;//192.0.2.1/probe.geojson</SrcDataSource></OGRVRTLayer></OGRVRTDataSource>",
+            },
+        ),
+        ("add_vector", {"path": r"\\192.0.2.1\share\probe.gpkg"}),
+        ("add_vector", {"path": None}),
         ("add_raster", {"path": "/tmp/a.tif", "provider": "wms"}),
+        (
+            "add_raster",
+            {
+                "path": "<GDAL_WMS><Service name='WMS'><ServerUrl>http&#58;//192.0.2.1/probe</ServerUrl></Service></GDAL_WMS>",
+            },
+        ),
+        ("add_raster", {"path": "//192.0.2.1/share/probe.tif"}),
     ):
         with pytest.raises(ToolError):
             await mcp._tool_manager.get_tool("layer").fn(ctx=ctx, action=action, params=bad_params)
