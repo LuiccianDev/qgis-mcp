@@ -664,26 +664,42 @@ mcp = FastMCP(
 # ---------------------------------------------------------------------------
 
 _CACHE_MAX_ENTRIES = 32
+
+
+class _CachedResourceEntry:
+    """Deferred JSON cache entry storing the raw payload until first read."""
+
+    __slots__ = ("payload", "serialized")
+
+    def __init__(self, payload: Any) -> None:
+        self.payload = payload
+        self.serialized: str | None = None
+
+
 # Bounded and ordered: entries are never read back in most sessions, so an
 # unbounded dict would hold every large result until the process exits.
-_resource_cache: OrderedDict[str, str] = OrderedDict()
+_resource_cache: OrderedDict[str, _CachedResourceEntry] = OrderedDict()
 
 
 def _cache_as_resource(data: Any) -> str:
-    """Generate a random ID, store data as JSON, and return a URI."""
+    """Generate a random ID, store data lazily for resource reads, and return a URI."""
     cache_id = secrets.token_hex(8)
-    _resource_cache[cache_id] = json.dumps(data)
+    _resource_cache[cache_id] = _CachedResourceEntry(data)
     while len(_resource_cache) > _CACHE_MAX_ENTRIES:
         _resource_cache.popitem(last=False)
     return f"qgis://cache/{cache_id}"
 
 
 @mcp.resource("qgis://cache/{cache_id}", name="cached_resource", description="Cached large result")
-def cached_resource(cache_id: str) -> str:
+async def cached_resource(cache_id: str) -> str:
     """Register an MCP resource handler for cached data."""
-    if cache_id not in _resource_cache:
+    entry = _resource_cache.get(cache_id)
+    if entry is None:
         raise ToolError(f"Cache ID not found: {cache_id}")
-    return _resource_cache[cache_id]
+    if entry.serialized is None:
+        entry.serialized = await asyncio.to_thread(json.dumps, entry.payload)
+        entry.payload = None
+    return entry.serialized
 
 
 # ===========================================================================

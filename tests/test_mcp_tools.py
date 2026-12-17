@@ -1429,6 +1429,52 @@ def test_resource_cache_evicts_oldest_past_the_cap():
     srv._resource_cache.clear()
 
 
+@pytest.mark.asyncio
+async def test_resource_cache_defers_and_memoizes_json_serialization():
+    """Cache writes skip json.dumps; first read serializes once and memoizes."""
+    assert inspect.iscoroutinefunction(srv.cached_resource)
+    srv._resource_cache.clear()
+    try:
+        payload = [{"_fid": i, "name": f"feat-{i}"} for i in range(25)]
+        with patch("qgis_mcp.server.json.dumps", wraps=json.dumps) as dumps_spy:
+            uri = srv._cache_as_resource(payload)
+            assert uri.startswith("qgis://cache/")
+            dumps_spy.assert_not_called()
+
+            cache_id = uri.rsplit("/", 1)[1]
+            first = await srv.cached_resource(cache_id)
+            assert dumps_spy.call_count == 1
+            assert json.loads(first) == payload
+
+            second = await srv.cached_resource(cache_id)
+            assert dumps_spy.call_count == 1
+            assert second == first
+    finally:
+        srv._resource_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_resource_cache_serializes_raw_string_payloads():
+    """A cached raw string must still be JSON-encoded, not returned unquoted."""
+    srv._resource_cache.clear()
+    try:
+        uri = srv._cache_as_resource("plain text")
+        cache_id = uri.rsplit("/", 1)[1]
+        rendered = await srv.cached_resource(cache_id)
+        assert rendered == '"plain text"'
+        assert json.loads(rendered) == "plain text"
+    finally:
+        srv._resource_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_cached_resource_raises_tool_error_for_missing_id():
+    """Reading an unknown or evicted cache ID raises ToolError."""
+    srv._resource_cache.clear()
+    with pytest.raises(ToolError, match="Cache ID not found: nonexistent"):
+        await srv.cached_resource("nonexistent")
+
+
 def test_connections_toolset_registers_all_six_tools():
     from qgis_mcp.server import FastMCP
     from qgis_mcp.tools.base import ServerContext
