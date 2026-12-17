@@ -494,3 +494,69 @@ def test_main_strips_whitespace_on_valid_transports(monkeypatch):
     monkeypatch.setenv("QGIS_MCP_TRANSPORT", "  streamable-http  ")
     srv.main()
     run_mock.assert_called_once_with(transport="streamable-http")
+
+
+def test_client_send_command_raises_token_file_error_without_touching_socket(monkeypatch, tmp_path):
+    from qgis_mcp import token_store
+
+    monkeypatch.delenv("QGIS_MCP_TOKEN", raising=False)
+    monkeypatch.setattr(token_store, "_config_root", lambda: tmp_path / "config")
+    target = tmp_path / "config" / "qgis-mcp" / "token"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xff\xfe\xfd")
+
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+
+    with pytest.raises(protocol.TokenFileError, match="not valid UTF-8"):
+        client.send_command("ping")
+
+    sock.sendall.assert_not_called()
+    sock.close.assert_not_called()
+    assert client.socket is sock
+
+
+@pytest.mark.asyncio
+async def test_send_surfaces_token_file_error_as_tool_error_without_retrying(
+    connected, monkeypatch
+):
+    client = MagicMock(spec=QgisMCPClient)
+    client.socket = MagicMock()
+    client.socket.getpeername.return_value = ("localhost", 9876)
+    client.send_command.side_effect = protocol.TokenFileError("Token file '/x' is not valid UTF-8.")
+
+    connected("default")
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+        patch("qgis_mcp.server._invalidate_connection") as mock_invalidate,
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+        pytest.raises(ToolError, match="not valid UTF-8"),
+    ):
+        await srv._send("ping")
+
+    assert client.send_command.call_count == 1
+    mock_invalidate.assert_not_called()
+    mock_sleep.assert_not_called()
+
+
+def test_streamable_http_fails_closed_on_invalid_utf8_token_file(monkeypatch, tmp_path):
+    from qgis_mcp import token_store
+
+    monkeypatch.delenv("QGIS_MCP_TOKEN", raising=False)
+    monkeypatch.setenv("QGIS_MCP_TRANSPORT", "streamable-http")
+    monkeypatch.delenv("QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP", raising=False)
+    monkeypatch.setattr(token_store, "_config_root", lambda: tmp_path / "config")
+    target = tmp_path / "config" / "qgis-mcp" / "token"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xff\xfe\xfd")
+
+    run_mock = MagicMock()
+    monkeypatch.setattr(srv.mcp, "run", run_mock)
+
+    with pytest.raises(SystemExit, match="not valid UTF-8"):
+        srv.main()
+    run_mock.assert_not_called()
+
+    with pytest.raises(ToolError, match="not valid UTF-8"):
+        _send_sync("ping")

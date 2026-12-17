@@ -5,6 +5,7 @@ Layer *content* (features, fields, expressions) lives in ``features``; layer
 """
 
 import fnmatch
+import html
 import math
 import os
 import re
@@ -74,16 +75,17 @@ class LayerHandlers:
         re.IGNORECASE,
     )
     _REMOTE_DRIVER_PREFIX_RE: ClassVar[re.Pattern] = re.compile(
-        r"^\s*(?:pg|wfs|wms|wcs|oci|mysql|mssql)\s*:", re.IGNORECASE
+        r"^\s*(?:pg|wfs|wms|wcs|oci|mysql|mssql|oapif|esrijson|eeda|ngw|stacit|stacta|http|https|ftp)\s*:",
+        re.IGNORECASE,
     )
 
     @classmethod
     def _iter_unquoted(cls, value):
-        """Yield *value* and up to ``_MAX_UNQUOTE_PASSES`` percent-decoded forms."""
+        """Yield *value* and up to ``_MAX_UNQUOTE_PASSES`` percent/entity-decoded forms."""
         current = value
         yield current
         for _ in range(cls._MAX_UNQUOTE_PASSES):
-            decoded = unquote(current)
+            decoded = html.unescape(unquote(current))
             if decoded == current:
                 break
             current = decoded
@@ -113,7 +115,7 @@ class LayerHandlers:
 
     @classmethod
     def _validate_local_source(cls, path):
-        """Validate that a local layer *path* does not inject authcfg or remote URIs."""
+        """Validate that a local layer *path* does not inject authcfg, XML, UNC, or remote URIs."""
         if (
             not isinstance(path, str)
             or not path.strip()
@@ -122,6 +124,17 @@ class LayerHandlers:
             raise CommandError("Invalid layer path")
         cls._reject_authcfg(path, "Layer source")
         for candidate in cls._iter_unquoted(path):
+            stripped = candidate.strip()
+            if stripped.startswith("<"):
+                raise CommandError(
+                    "Inline XML layer definitions are not allowed for local layers. "
+                    "Use add_web_layer for web services or add_layer_from_connection for databases."
+                )
+            if stripped.startswith(("\\\\", "//")):
+                raise CommandError(
+                    "UNC or network share paths are not allowed for local layers. "
+                    "Use add_web_layer for web services or add_layer_from_connection for databases."
+                )
             for scheme in cls._URI_SCHEME_RE.findall(candidate):
                 if scheme.lower() != "file":
                     raise CommandError(

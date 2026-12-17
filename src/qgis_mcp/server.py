@@ -48,6 +48,7 @@ from qgis_mcp.helpers import (
     TIMEOUT_DEFAULT,
     TIMEOUT_LONG,
     CommandTimeout,
+    TokenFileError,
     ToolError,
     code_failure_message,
     enrich_diagnose,
@@ -457,11 +458,13 @@ def _http_unauth_allowed() -> bool:
 
 
 def _ensure_http_transport_safe() -> None:
-    if (
-        os.environ.get("QGIS_MCP_TRANSPORT", "stdio").strip() == "streamable-http"
-        and get_auth_token()
-        and not _http_unauth_allowed()
-    ):
+    if os.environ.get("QGIS_MCP_TRANSPORT", "stdio").strip() != "streamable-http":
+        return
+    try:
+        has_token = bool(get_auth_token())
+    except TokenFileError as exc:
+        raise ToolError(str(exc)) from exc
+    if has_token and not _http_unauth_allowed():
         raise ToolError(
             "Refusing to proxy streamable-http command while a shared QGIS_MCP_TOKEN / token "
             "file is active without QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP=1."
@@ -1046,7 +1049,11 @@ _SUPPORTED_TRANSPORTS = ("stdio", "streamable-http")
 def main():
     transport = os.environ.get("QGIS_MCP_TRANSPORT", "stdio").strip()
     if transport == "streamable-http":
-        if get_auth_token() and not _http_unauth_allowed():
+        try:
+            has_token = bool(get_auth_token())
+        except TokenFileError as exc:
+            raise SystemExit(str(exc)) from exc
+        if has_token and not _http_unauth_allowed():
             raise SystemExit(
                 "Refusing to start unauthenticated streamable-http transport while a shared "
                 "QGIS_MCP_TOKEN / token file is active (the HTTP endpoint would proxy commands "
