@@ -4,8 +4,9 @@ Owns the listening socket, the length-prefixed framing, the optional shared-secr
 auth gate and command dispatch. The commands themselves are the mixins in
 :mod:`qgis_listener.handlers`; nothing in this module knows what any of them do.
 
-Non-blocking sockets driven by a ``QTimer`` inside QGIS's own event loop: no
-thread touches the PyQGIS API, which is not thread-safe.
+Non-blocking sockets driven by Qt ``QSocketNotifier`` readiness events inside
+QGIS's own event loop (falling back to a ``QTimer`` if notifiers are
+unavailable): no thread touches the PyQGIS API, which is not thread-safe.
 """
 
 import contextlib
@@ -22,9 +23,10 @@ from collections import deque
 from typing import ClassVar
 
 from qgis.core import QgsApplication, QgsMessageLog, QgsProject
+from qgis.PyQt import QtCore as _QtCore
 from qgis.PyQt.QtCore import QObject, QTimer
 
-from .compat import MSG_CRITICAL, MSG_INFO, MSG_WARNING
+from .compat import MSG_CRITICAL, MSG_INFO, MSG_WARNING, SOCKET_READ, SOCKET_WRITE
 from .constants import (
     ADDR_IN_USE,
     DEFAULT_HOST,
@@ -60,6 +62,9 @@ from .wire import (
     OutboundOverflow,
     frame,
 )
+
+QSocketNotifier = getattr(_QtCore, "QSocketNotifier", None)
+POLL_INTERVAL_MS = 25
 
 # Returned by execute_command on a rejected token, and matched in
 # process_server, which is where the client socket is in scope to count
@@ -154,17 +159,24 @@ class QgisMCPServer(
         self.clients: dict[socket.socket, bytearray] = {}
         # Unsent response bytes per client. Sockets are non-blocking, so a large
         # response may not fit the kernel buffer in one call; the remainder is
-        # queued here and drained on later timer ticks.
+        # queued here and drained when the socket becomes writable.
         self.outbound: dict[socket.socket, OutboundBuffer] = {}
         # Consecutive auth failures per client, reset by any accepted command.
         self._auth_failures: dict[socket.socket, int] = {}
         self.timer = None
+        self._outbound_timer = None
+        self._use_notifiers = False
+        self._listen_notifier = None
+        self._read_notifiers: dict[socket.socket, object] = {}
+        self._write_notifiers: dict[socket.socket, object] = {}
+        self._deferred_io = False
+        self._drain_scheduled = False
         self._message_log = deque(maxlen=1000)
         self.start_error = None  # why start() failed, for the UI to report
         # Guards against re-entrant dispatch. Long handlers (render_map, and
         # processing via its feedback hook) pump the Qt event loop so the GUI
-        # stays responsive, which re-fires this server's timer. Without the
-        # guard a second client's command could execute *inside* the first
+        # stays responsive, which can re-fire socket callbacks or timers. Without
+        # the guard a second client's command could execute *inside* the first
         # one's handler, interleaving edit sessions and project state.
         self._in_dispatch = False
         # Background processing jobs by id (ProcessingHandlers).
@@ -305,10 +317,7 @@ class QgisMCPServer(
             self.socket.bind((self.host, self.port))
             self.socket.listen(5)
             self.socket.setblocking(False)
-
-            self.timer = QTimer()
-            self.timer.timeout.connect(self.process_server)
-            self.timer.start(25)  # 25ms interval
+            self._start_io()
 
             msg_log = QgsApplication.messageLog()
             # QGIS 4.x routes messages through messageReceivedWithFormat only;
@@ -359,9 +368,7 @@ class QgisMCPServer(
             else:
                 msg_log.messageReceived.disconnect(self._capture_message)
 
-        if self.timer:
-            self.timer.stop()
-            self.timer = None
+        self._stop_io()
 
         if self.socket:
             self.socket.close()
@@ -380,13 +387,198 @@ class QgisMCPServer(
         self.socket = None
         QgsMessageLog.logMessage("Luiccian QGIS MCP server stopped", self.LOG_TAG, MSG_INFO)
 
+    def _create_notifier(self, sock, event_type, callback, enabled=True):
+        """Construct and wire a QSocketNotifier for *sock*, or raise."""
+        if QSocketNotifier is None or event_type is None:
+            raise RuntimeError("QSocketNotifier unavailable")
+        fd = int(sock.fileno())
+        if fd < 0:
+            raise OSError("Cannot attach notifier to closed socket")
+        notifier = QSocketNotifier(fd, event_type, self)
+        try:
+            notifier.setEnabled(enabled)
+            notifier.activated.connect(callback)
+        except Exception:
+            self._detach_notifier(notifier)
+            raise
+        return notifier
+
+    @staticmethod
+    def _detach_notifier(notifier):
+        """Disable and detach a QSocketNotifier before its socket is closed."""
+        if notifier is None:
+            return
+        with contextlib.suppress(Exception):
+            notifier.setEnabled(False)
+        with contextlib.suppress(Exception):
+            notifier.activated.disconnect()
+        with contextlib.suppress(Exception):
+            notifier.setParent(None)
+        with contextlib.suppress(Exception):
+            notifier.deleteLater()
+
+    def _start_poll_timer(self):
+        """Start the fallback polling timer when QSocketNotifier is unavailable."""
+        if self.timer is None:
+            self.timer = QTimer()
+            self.timer.timeout.connect(self.process_server)
+            self.timer.start(POLL_INTERVAL_MS)
+
+    def _start_io(self):
+        """Attach the listening socket notifier, falling back to a QTimer."""
+        try:
+            self._listen_notifier = self._create_notifier(
+                self.socket, SOCKET_READ, self._on_accept_ready, enabled=True
+            )
+            self._use_notifiers = True
+        except Exception:
+            self._listen_notifier = None
+            self._use_notifiers = False
+            self._start_poll_timer()
+
+    def _stop_io(self):
+        """Stop timers and detach every notifier before closing any socket."""
+        if self.timer is not None:
+            self.timer.stop()
+            self.timer = None
+        if self._outbound_timer is not None:
+            self._outbound_timer.stop()
+            self._outbound_timer = None
+        self._use_notifiers = False
+        self._deferred_io = False
+        self._drain_scheduled = False
+
+        if self._listen_notifier is not None:
+            self._detach_notifier(self._listen_notifier)
+            self._listen_notifier = None
+        for client_sock in list(set(self._read_notifiers) | set(self._write_notifiers)):
+            self._detach_client_notifiers(client_sock)
+
+    def _enable_poll_fallback(self):
+        """Tear down active notifiers and switch to the fallback polling timer."""
+        if self._outbound_timer is not None:
+            self._outbound_timer.stop()
+            self._outbound_timer = None
+        self._use_notifiers = False
+        if self._listen_notifier is not None:
+            self._detach_notifier(self._listen_notifier)
+            self._listen_notifier = None
+        for client_sock in list(set(self._read_notifiers) | set(self._write_notifiers)):
+            self._detach_client_notifiers(client_sock)
+        if self.running:
+            self._start_poll_timer()
+
+    def _attach_client_notifiers(self, client_sock):
+        """Attach Read (enabled) and Write (disabled) notifiers for a client."""
+        read_n = None
+        write_n = None
+        try:
+            read_n = self._create_notifier(
+                client_sock,
+                SOCKET_READ,
+                lambda _fd=None, s=client_sock: self._on_client_readable(s),
+                enabled=not self._in_dispatch,
+            )
+            write_n = self._create_notifier(
+                client_sock,
+                SOCKET_WRITE,
+                lambda _fd=None, s=client_sock: self._on_client_writable(s),
+                enabled=False,
+            )
+        except Exception:
+            self._detach_notifier(read_n)
+            self._detach_notifier(write_n)
+            self._enable_poll_fallback()
+            return
+        self._read_notifiers[client_sock] = read_n
+        self._write_notifiers[client_sock] = write_n
+
+    def _detach_client_notifiers(self, client_sock):
+        """Disable and remove both notifiers for *client_sock*."""
+        self._detach_notifier(self._read_notifiers.pop(client_sock, None))
+        self._detach_notifier(self._write_notifiers.pop(client_sock, None))
+
+    def _set_write_notifier(self, client_sock, enabled):
+        """Enable or disable a client's Write notifier."""
+        notifier = self._write_notifiers.get(client_sock)
+        if notifier is not None:
+            notifier.setEnabled(bool(enabled) and not self._in_dispatch)
+
+    def _pause_notifiers(self):
+        """Disable all active notifiers while a handler is executing."""
+        if self._listen_notifier is not None:
+            self._listen_notifier.setEnabled(False)
+        for notifier in self._read_notifiers.values():
+            notifier.setEnabled(False)
+        for notifier in self._write_notifiers.values():
+            notifier.setEnabled(False)
+
+    def _resume_notifiers(self):
+        """Re-enable notifiers according to current capacity and outbound state."""
+        if not self.running:
+            return
+        if self._listen_notifier is not None:
+            self._listen_notifier.setEnabled(len(self.clients) < self.MAX_CLIENTS)
+        for notifier in self._read_notifiers.values():
+            notifier.setEnabled(True)
+        for client_sock, notifier in self._write_notifiers.items():
+            buf = self.outbound.get(client_sock)
+            notifier.setEnabled(bool(buf is not None and buf.pending))
+
+    def _schedule_deferred_drain(self):
+        """Schedule a zero-delay drain on the Qt event loop if not already queued."""
+        if self._drain_scheduled or not self.running:
+            return
+        self._drain_scheduled = True
+        try:
+            QTimer.singleShot(0, self._run_deferred_drain)
+        except Exception:
+            self._drain_scheduled = False
+
+    def _run_deferred_drain(self):
+        """Execute a deferred drain scheduled when I/O arrived during dispatch."""
+        self._drain_scheduled = False
+        self.process_server()
+
+    def _sync_outbound_timer(self):
+        """Keep a short safety timer running only while outbound bytes are queued."""
+        if not self._use_notifiers or not self.running or not self.outbound:
+            if self._outbound_timer is not None:
+                self._outbound_timer.stop()
+                self._outbound_timer = None
+            return
+        if self._outbound_timer is None:
+            timer = QTimer()
+            timer.timeout.connect(self._on_outbound_safety_tick)
+            timer.start(POLL_INTERVAL_MS)
+            self._outbound_timer = timer
+
+    def _on_outbound_safety_tick(self):
+        """Safety flush for platforms (Windows) where Write events are edge-triggered."""
+        if not self.running:
+            self._sync_outbound_timer()
+            return
+        if self._in_dispatch:
+            self._deferred_io = True
+            return
+        self._flush_outbound()
+
     def _disconnect_client(self, client_sock, message="Client disconnected", level=MSG_INFO):
         """Close and remove a client socket."""
+        self._detach_client_notifiers(client_sock)
         with contextlib.suppress(Exception):
             client_sock.close()
         self.clients.pop(client_sock, None)
         self.outbound.pop(client_sock, None)
         self._auth_failures.pop(client_sock, None)
+        self._sync_outbound_timer()
+        if (
+            self._listen_notifier is not None
+            and self.running
+            and not self._in_dispatch
+            and len(self.clients) < self.MAX_CLIENTS
+        ):
+            self._listen_notifier.setEnabled(True)
         QgsMessageLog.logMessage(f"{message} ({len(self.clients)} active)", self.LOG_TAG, level)
         self._notify_clients_changed()
 
@@ -398,7 +590,7 @@ class QgisMCPServer(
         routinely are) would raise ``BlockingIOError`` having already written a
         partial frame. The caller's framing would then be desynced for every
         subsequent message. Anything not accepted now stays queued and is
-        flushed by :meth:`_flush_outbound` on the next tick.
+        flushed by :meth:`_flush_outbound` when the socket becomes writable.
         """
         try:
             payload = json.dumps(_json_safe(response))
@@ -421,17 +613,32 @@ class QgisMCPServer(
         buf.append(frame(resp_bytes))
         if buf.flush(client_sock):
             # Fully written - drop the entry so the common case leaves nothing
-            # for _flush_outbound to walk on every tick.
+            # pending and keeps the Write notifier disabled.
             self.outbound.pop(client_sock, None)
+            self._set_write_notifier(client_sock, False)
+        elif buf.pending:
+            self._set_write_notifier(client_sock, True)
+        self._sync_outbound_timer()
+
+    def _flush_client_outbound(self, client_sock):
+        """Drain queued outbound bytes for a single client socket."""
+        buf = self.outbound.get(client_sock)
+        if buf is None:
+            self._set_write_notifier(client_sock, False)
+            self._sync_outbound_timer()
+            return
+        try:
+            if buf.flush(client_sock):
+                self.outbound.pop(client_sock, None)
+                self._set_write_notifier(client_sock, False)
+                self._sync_outbound_timer()
+        except Exception as e:
+            self._disconnect_client(client_sock, f"Error writing to client: {e!s}", MSG_WARNING)
 
     def _flush_outbound(self):
         """Drain queued responses for every client with pending bytes."""
-        for client_sock, buf in list(self.outbound.items()):
-            try:
-                if buf.flush(client_sock):
-                    self.outbound.pop(client_sock, None)
-            except Exception as e:
-                self._disconnect_client(client_sock, f"Error writing to client: {e!s}", MSG_WARNING)
+        for client_sock in list(self.outbound):
+            self._flush_client_outbound(client_sock)
 
     def _read_frames(self, client_sock, data):
         """Yield each complete message payload in this client's buffer.
@@ -475,10 +682,18 @@ class QgisMCPServer(
             return True
 
         self._in_dispatch = True
+        self._pause_notifiers()
         try:
             response = self.execute_command(request)
         finally:
             self._in_dispatch = False
+            self._resume_notifiers()
+            if self._deferred_io and self.running:
+                self._deferred_io = False
+                self._schedule_deferred_drain()
+
+        if not self.running or client_sock not in self.clients:
+            return False
 
         if response.get("message") == AUTH_FAILED_MESSAGE:
             failures = self._auth_failures.get(client_sock, 0) + 1
@@ -493,8 +708,77 @@ class QgisMCPServer(
         self._send_response(client_sock, response)
         return True
 
+    def _accept_clients(self):
+        """Accept pending client connections up to MAX_CLIENTS."""
+        if not self.socket:
+            return
+        while len(self.clients) < self.MAX_CLIENTS:
+            try:
+                client_sock, address = self.socket.accept()
+            except BlockingIOError:
+                break
+            except Exception as e:
+                QgsMessageLog.logMessage(
+                    f"Error accepting connection: {e!s}", self.LOG_TAG, MSG_WARNING
+                )
+                break
+            client_sock.setblocking(False)
+            with contextlib.suppress(OSError):
+                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.clients[client_sock] = bytearray()
+            if self._use_notifiers:
+                self._attach_client_notifiers(client_sock)
+            QgsMessageLog.logMessage(
+                f"Connected to client: {address} ({len(self.clients)} active)",
+                self.LOG_TAG,
+                MSG_INFO,
+            )
+            self._notify_clients_changed()
+        if self._listen_notifier is not None and len(self.clients) >= self.MAX_CLIENTS:
+            self._listen_notifier.setEnabled(False)
+
+    def _service_client_read(self, client_sock):
+        """Drain inbound frames from *client_sock* and handle socket errors."""
+        try:
+            self._drain_client(client_sock)
+        except BlockingIOError:
+            pass
+        except OutboundOverflow as e:
+            # The peer stopped reading while we kept producing. Nothing
+            # can be delivered, so drop it rather than grow without bound.
+            self._disconnect_client(client_sock, f"Client not reading: {e!s}", MSG_WARNING)
+        except Exception as e:
+            self._disconnect_client(client_sock, f"Error with client: {e!s}", MSG_WARNING)
+
+    def _on_accept_ready(self, _fd=None):
+        """QSocketNotifier Read callback for the listening socket."""
+        if not self.running:
+            return
+        if self._in_dispatch:
+            self._deferred_io = True
+            return
+        self._accept_clients()
+
+    def _on_client_readable(self, client_sock, _fd=None):
+        """QSocketNotifier Read callback for a connected client socket."""
+        if not self.running or client_sock not in self.clients:
+            return
+        if self._in_dispatch:
+            self._deferred_io = True
+            return
+        self._service_client_read(client_sock)
+
+    def _on_client_writable(self, client_sock, _fd=None):
+        """QSocketNotifier Write callback for a connected client socket."""
+        if not self.running or client_sock not in self.clients:
+            return
+        if self._in_dispatch:
+            self._deferred_io = True
+            return
+        self._flush_client_outbound(client_sock)
+
     def process_server(self):
-        """Process server operations (called by timer)"""
+        """Process server operations (called by fallback timer, deferred drain, or tests)."""
         if not self.running:
             return
 
@@ -502,46 +786,20 @@ class QgisMCPServer(
         # GUI alive. Doing anything here would run a second command inside the
         # first; the outer handler resumes this loop when it returns.
         if self._in_dispatch:
+            self._deferred_io = True
             return
 
         try:
             # Drain any backlog first so a client that was mid-response gets the
             # rest of its frame before we take on more work.
             self._flush_outbound()
-
-            # Accept new connections (loop until no pending or at capacity)
-            if self.socket:
-                while len(self.clients) < self.MAX_CLIENTS:
-                    try:
-                        client_sock, address = self.socket.accept()
-                        client_sock.setblocking(False)
-                        self.clients[client_sock] = bytearray()
-                        QgsMessageLog.logMessage(
-                            f"Connected to client: {address} ({len(self.clients)} active)",
-                            self.LOG_TAG,
-                            MSG_INFO,
-                        )
-                        self._notify_clients_changed()
-                    except BlockingIOError:
-                        break
-                    except Exception as e:
-                        QgsMessageLog.logMessage(
-                            f"Error accepting connection: {e!s}", self.LOG_TAG, MSG_WARNING
-                        )
-                        break
+            self._accept_clients()
 
             # Process each connected client
             for client_sock in list(self.clients):
-                try:
-                    self._drain_client(client_sock)
-                except BlockingIOError:
-                    pass
-                except OutboundOverflow as e:
-                    # The peer stopped reading while we kept producing. Nothing
-                    # can be delivered, so drop it rather than grow without bound.
-                    self._disconnect_client(client_sock, f"Client not reading: {e!s}", MSG_WARNING)
-                except Exception as e:
-                    self._disconnect_client(client_sock, f"Error with client: {e!s}", MSG_WARNING)
+                if not self.running:
+                    break
+                self._service_client_read(client_sock)
 
         except Exception as e:
             QgsMessageLog.logMessage(f"Server error: {e!s}", self.LOG_TAG, MSG_CRITICAL)

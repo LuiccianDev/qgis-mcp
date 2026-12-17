@@ -123,6 +123,9 @@ AGG_ARRAY = _enum(
 
 # ── Qt IO / widget enums ─────────────────────────────────────────────
 IODEVICE_WRITEONLY = _enum((QIODevice, "OpenModeFlag.WriteOnly"), (QIODevice, "WriteOnly"))
+_QSN = getattr(_QtCore, "QSocketNotifier", None)
+SOCKET_READ = _enum((_QSN, "Type.Read"), (_QSN, "Read"))
+SOCKET_WRITE = _enum((_QSN, "Type.Write"), (_QSN, "Write"))
 TOOLBUTTON_MENU_POPUP = _enum(
     (QToolButton, "ToolButtonPopupMode.MenuButtonPopup"),
     (QToolButton, "MenuButtonPopup"),

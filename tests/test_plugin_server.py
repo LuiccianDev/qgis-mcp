@@ -6,7 +6,11 @@ a traceback instead of answering.
 """
 
 import json
+import selectors
 import socket
+import threading
+import time
+from typing import ClassVar
 
 import pytest
 
@@ -307,3 +311,530 @@ def test_a_large_frame_is_read_in_one_tick(server, peer, monkeypatch):
     server.process_server()
 
     assert "status" in _read_frame(peer)
+
+
+# ---------------------------------------------------------------------------
+# Event-driven QSocketNotifier I/O tests
+# ---------------------------------------------------------------------------
+
+
+class _FakeSignal:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def disconnect(self, slot=None):
+        if slot is None:
+            self.slots.clear()
+        elif slot in self.slots:
+            self.slots.remove(slot)
+
+    def emit(self, *args):
+        for slot in list(self.slots):
+            slot(*args)
+
+
+class _FakeNotifier:
+    """In-memory QSocketNotifier stand-in that tracks lifecycle and state transitions."""
+
+    instances: ClassVar[list] = []
+    events: ClassVar[list | None] = None
+
+    def __init__(self, fd, event_type, parent=None):
+        assert isinstance(fd, int)
+        self.fd = fd
+        self.event_type = event_type
+        self.parent = parent
+        self.enabled = False
+        self.deleted = False
+        self.activated = _FakeSignal()
+        self.enabled_history = []
+        self.__class__.instances.append(self)
+
+    def setEnabled(self, enabled):
+        self.enabled = bool(enabled)
+        self.enabled_history.append(self.enabled)
+        if self.__class__.events is not None:
+            self.__class__.events.append(("setEnabled", self.fd, self.event_type, self.enabled))
+
+    def isEnabled(self):
+        return self.enabled
+
+    def setParent(self, parent):
+        self.parent = parent
+        if self.__class__.events is not None:
+            self.__class__.events.append(("setParent", self.fd, self.event_type, parent))
+
+    def deleteLater(self):
+        self.deleted = True
+        if self.__class__.events is not None:
+            self.__class__.events.append(("deleteLater", self.fd, self.event_type))
+
+
+class _FakeTimer:
+    """In-memory QTimer stand-in tracking active timers and singleShot callbacks."""
+
+    instances: ClassVar[list] = []
+    single_shots: ClassVar[list] = []
+
+    def __init__(self):
+        self.timeout = _FakeSignal()
+        self.interval = None
+        self.active = False
+        self.__class__.instances.append(self)
+
+    def start(self, interval):
+        self.interval = interval
+        self.active = True
+
+    def stop(self):
+        self.active = False
+
+    @classmethod
+    def singleShot(cls, delay, callback):
+        cls.single_shots.append((delay, callback))
+
+
+@pytest.fixture
+def fake_qt(server_module, monkeypatch):
+    """Install fake QSocketNotifier and QTimer on server_module with clean state."""
+    _FakeNotifier.instances = []
+    _FakeNotifier.events = None
+    _FakeTimer.instances = []
+    _FakeTimer.single_shots = []
+    monkeypatch.setattr(server_module, "QSocketNotifier", _FakeNotifier)
+    monkeypatch.setattr(server_module, "QTimer", _FakeTimer)
+    monkeypatch.setattr(server_module, "SOCKET_READ", "READ")
+    monkeypatch.setattr(server_module, "SOCKET_WRITE", "WRITE")
+    return _FakeNotifier, _FakeTimer
+
+
+def test_compat_exports_socket_notifier_enums_pyqt6_and_pyqt5(plugin_handlers):
+    import qgis_listener.compat as compat
+
+    assert compat.SOCKET_READ is not None
+    assert compat.SOCKET_WRITE is not None
+
+    class PyQt6Notifier:
+        class Type:
+            Read = "qt6-read"
+            Write = "qt6-write"
+
+    class PyQt5Notifier:
+        Read = "qt5-read"
+        Write = "qt5-write"
+
+    assert compat._enum((PyQt6Notifier, "Type.Read"), (PyQt6Notifier, "Read")) == "qt6-read"
+    assert compat._enum((PyQt6Notifier, "Type.Write"), (PyQt6Notifier, "Write")) == "qt6-write"
+    assert compat._enum((PyQt5Notifier, "Type.Read"), (PyQt5Notifier, "Read")) == "qt5-read"
+    assert compat._enum((PyQt5Notifier, "Type.Write"), (PyQt5Notifier, "Write")) == "qt5-write"
+
+
+def test_start_attaches_listen_notifier_without_polling_timer_and_sets_tcp_nodelay(
+    server_module, fake_qt
+):
+    fake_notifier, fake_timer = fake_qt
+    srv = server_module.QgisMCPServer(host="127.0.0.1", port=0)
+    assert srv.start() is True
+    try:
+        port = srv.socket.getsockname()[1]
+        assert srv._use_notifiers is True
+        assert srv.timer is None
+        assert srv._outbound_timer is None
+        assert fake_timer.instances == []
+        assert srv._listen_notifier is not None
+        assert srv._listen_notifier.fd == int(srv.socket.fileno())
+        assert srv._listen_notifier.event_type == "READ"
+        assert srv._listen_notifier.enabled is True
+
+        client = socket.create_connection(("127.0.0.1", port), timeout=1)
+        try:
+            srv._listen_notifier.activated.emit(srv._listen_notifier.fd)
+            assert len(srv.clients) == 1
+            (client_sock,) = srv.clients
+            assert client_sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+            read_n = srv._read_notifiers[client_sock]
+            write_n = srv._write_notifiers[client_sock]
+            assert read_n.event_type == "READ" and read_n.enabled is True
+            assert write_n.event_type == "WRITE" and write_n.enabled is False
+            assert len(fake_notifier.instances) == 3
+        finally:
+            client.close()
+    finally:
+        srv.stop()
+
+
+def test_write_notifier_toggles_only_while_outbound_buffer_is_pending(server_module, fake_qt):
+    _, fake_timer = fake_qt
+    srv = server_module.QgisMCPServer(host="127.0.0.1", port=0)
+    assert srv.start() is True
+    try:
+
+        class _PartialSocket:
+            def __init__(self):
+                self.chunks = []
+                self.allow_bytes = 64
+
+            def fileno(self):
+                return 4242
+
+            def send(self, data):
+                if self.allow_bytes <= 0:
+                    raise BlockingIOError
+                n = min(len(data), self.allow_bytes)
+                self.chunks.append(bytes(data[:n]))
+                self.allow_bytes -= n
+                return n
+
+            def close(self):
+                pass
+
+        sock = _PartialSocket()
+        srv.clients[sock] = bytearray()
+        srv._attach_client_notifiers(sock)
+        write_n = srv._write_notifiers[sock]
+        assert write_n.enabled is False
+
+        # Small response fits in 64 bytes -> flushed immediately, Write notifier stays off.
+        srv._send_response(sock, {"ok": 1})
+        assert sock not in srv.outbound
+        assert write_n.enabled is False
+        assert srv._outbound_timer is None
+
+        # Next response exceeds remaining send capacity -> queued, Write notifier turns on.
+        sock.allow_bytes = 4
+        srv._send_response(sock, {"status": "success", "data": "x" * 200})
+        assert sock in srv.outbound and srv.outbound[sock].pending is True
+        assert write_n.enabled is True
+        assert srv._outbound_timer is not None and srv._outbound_timer.active is True
+
+        # Socket becomes writable and drains -> Write notifier turns off and safety timer stops.
+        sock.allow_bytes = 10_000
+        write_n.activated.emit(write_n.fd)
+        assert sock not in srv.outbound
+        assert write_n.enabled is False
+        assert srv._outbound_timer is None
+        assert all(not t.active for t in fake_timer.instances)
+    finally:
+        srv.stop()
+
+
+def test_in_dispatch_pauses_notifiers_and_schedules_deferred_drain(
+    server_module, fake_qt, monkeypatch
+):
+    _, fake_timer = fake_qt
+    srv = server_module.QgisMCPServer(host="127.0.0.1", port=0)
+    assert srv.start() is True
+    try:
+        port = srv.socket.getsockname()[1]
+        c1 = socket.create_connection(("127.0.0.1", port), timeout=1)
+        try:
+            srv._listen_notifier.activated.emit(srv._listen_notifier.fd)
+            (s1,) = srv.clients
+            read_n = srv._read_notifiers[s1]
+            write_n = srv._write_notifiers[s1]
+            observed = {}
+
+            def slow_execute(req):
+                observed["in_dispatch"] = srv._in_dispatch
+                observed["listen_enabled"] = srv._listen_notifier.enabled
+                observed["read_enabled"] = read_n.enabled
+                observed["write_enabled"] = write_n.enabled
+                # Simulate an event arriving while the handler pumps the Qt event loop.
+                srv._on_accept_ready(srv._listen_notifier.fd)
+                return {"status": "success", "result": {"pong": True}}
+
+            monkeypatch.setattr(srv, "execute_command", slow_execute)
+            c1.sendall(_frame({"type": "ping"}))
+            read_n.activated.emit(read_n.fd)
+
+            assert observed == {
+                "in_dispatch": True,
+                "listen_enabled": False,
+                "read_enabled": False,
+                "write_enabled": False,
+            }
+            assert srv._in_dispatch is False
+            assert srv._listen_notifier.enabled is True
+            assert read_n.enabled is True
+            assert write_n.enabled is False
+            assert len(fake_timer.single_shots) == 1
+            delay, cb = fake_timer.single_shots[0]
+            assert delay == 0
+            cb()
+            assert srv._drain_scheduled is False
+            assert _read_frame(c1)["result"] == {"pong": True}
+        finally:
+            c1.close()
+    finally:
+        srv.stop()
+
+
+def test_max_clients_disables_listen_notifier_until_disconnect(server_module, fake_qt, monkeypatch):
+    srv = server_module.QgisMCPServer(host="127.0.0.1", port=0)
+    monkeypatch.setattr(srv, "MAX_CLIENTS", 2)
+    assert srv.start() is True
+    peers = []
+    try:
+        port = srv.socket.getsockname()[1]
+        for _ in range(2):
+            c = socket.create_connection(("127.0.0.1", port), timeout=1)
+            peers.append(c)
+            srv._listen_notifier.activated.emit(srv._listen_notifier.fd)
+
+        assert len(srv.clients) == 2
+        assert srv._listen_notifier.enabled is False
+
+        first_client_sock = next(iter(srv.clients))
+        srv._disconnect_client(first_client_sock)
+        assert len(srv.clients) == 1
+        assert srv._listen_notifier.enabled is True
+
+        c3 = socket.create_connection(("127.0.0.1", port), timeout=1)
+        peers.append(c3)
+        srv._listen_notifier.activated.emit(srv._listen_notifier.fd)
+        assert len(srv.clients) == 2
+        assert srv._listen_notifier.enabled is False
+    finally:
+        for p in peers:
+            p.close()
+        srv.stop()
+
+
+def test_fallback_timer_activates_when_qsocketnotifier_unavailable_or_raises(
+    server_module, fake_qt, monkeypatch
+):
+    _, fake_timer = fake_qt
+
+    # Case 1: QSocketNotifier is None
+    monkeypatch.setattr(server_module, "QSocketNotifier", None)
+    srv1 = server_module.QgisMCPServer(host="127.0.0.1", port=0)
+    assert srv1.start() is True
+    try:
+        assert srv1._use_notifiers is False
+        assert srv1._listen_notifier is None
+        assert srv1.timer is not None and srv1.timer.active is True
+        assert srv1.timer.interval == server_module.POLL_INTERVAL_MS
+    finally:
+        srv1.stop()
+
+    # Case 2: QSocketNotifier constructor raises
+    def broken_notifier(*args, **kwargs):
+        raise RuntimeError("not supported on this platform")
+
+    fake_timer.instances = []
+    monkeypatch.setattr(server_module, "QSocketNotifier", broken_notifier)
+    srv2 = server_module.QgisMCPServer(host="127.0.0.1", port=0)
+    assert srv2.start() is True
+    try:
+        assert srv2._use_notifiers is False
+        assert srv2._listen_notifier is None
+        assert srv2.timer is not None and srv2.timer.active is True
+        assert srv2.timer.interval == server_module.POLL_INTERVAL_MS
+    finally:
+        srv2.stop()
+
+
+def test_disconnect_and_stop_detach_notifiers_before_closing_sockets(server_module, fake_qt):
+    fake_notifier, _ = fake_qt
+    events = []
+    fake_notifier.events = events
+
+    class _TrackedSocket:
+        def __init__(self, fd):
+            self._fd = fd
+
+        def fileno(self):
+            return self._fd
+
+        def close(self):
+            events.append(("close", self._fd))
+
+    srv = server_module.QgisMCPServer(host="127.0.0.1", port=0)
+    assert srv.start() is True
+    listen_fd = int(srv.socket.fileno())
+    real_listen = srv.socket
+    srv.socket = _TrackedSocket(listen_fd)
+
+    client_sock = _TrackedSocket(777)
+    srv.clients[client_sock] = bytearray()
+    srv._attach_client_notifiers(client_sock)
+    events.clear()
+
+    srv._disconnect_client(client_sock)
+    close_idx = events.index(("close", 777))
+    disable_indices = [
+        i for i, e in enumerate(events) if e[0] == "setEnabled" and e[1] == 777 and e[3] is False
+    ]
+    assert len(disable_indices) == 2
+    assert all(i < close_idx for i in disable_indices)
+    assert client_sock not in srv._read_notifiers
+    assert client_sock not in srv._write_notifiers
+
+    events.clear()
+    srv.stop()
+    real_listen.close()
+    listen_close_idx = events.index(("close", listen_fd))
+    listen_disable_idx = next(
+        i
+        for i, e in enumerate(events)
+        if e[0] == "setEnabled" and e[1] == listen_fd and e[3] is False
+    )
+    assert listen_disable_idx < listen_close_idx
+    assert srv._listen_notifier is None
+    assert srv._read_notifiers == {}
+    assert srv._write_notifiers == {}
+
+
+def _recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("unexpected EOF")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _recv_frame_exact(sock):
+    (length,) = HEADER_STRUCT.unpack(_recv_exact(sock, 4))
+    return json.loads(_recv_exact(sock, length))
+
+
+class _SelectorHarness:
+    """Minimal selectors.DefaultSelector-backed QSocketNotifier harness."""
+
+    def __init__(self):
+        self.sel = selectors.DefaultSelector()
+        self.by_fd: dict[int, dict[str, object]] = {}
+
+    def sync(self, fd):
+        entry = self.by_fd.get(fd, {})
+        mask = 0
+        if entry.get("READ") and entry["READ"].enabled:
+            mask |= selectors.EVENT_READ
+        if entry.get("WRITE") and entry["WRITE"].enabled:
+            mask |= selectors.EVENT_WRITE
+        try:
+            self.sel.get_key(fd)
+            registered = True
+        except KeyError:
+            registered = False
+        if mask == 0 and registered:
+            self.sel.unregister(fd)
+        elif mask != 0 and registered:
+            self.sel.modify(fd, mask)
+        elif mask != 0 and not registered:
+            self.sel.register(fd, mask)
+
+    def make_notifier_class(self):
+        harness = self
+
+        class _SelectorNotifier:
+            def __init__(self, fd, event_type, parent=None):
+                self.fd = int(fd)
+                self.event_type = event_type
+                self.enabled = False
+                self.activated = _FakeSignal()
+                harness.by_fd.setdefault(self.fd, {})[event_type] = self
+
+            def setEnabled(self, enabled):
+                self.enabled = bool(enabled)
+                harness.sync(self.fd)
+
+            def setParent(self, parent):
+                pass
+
+            def deleteLater(self):
+                entry = harness.by_fd.get(self.fd)
+                if entry and entry.get(self.event_type) is self:
+                    del entry[self.event_type]
+                    if not entry:
+                        del harness.by_fd[self.fd]
+
+        return _SelectorNotifier
+
+    def pump_until(self, done_event, timeout=5.0):
+        deadline = time.perf_counter() + timeout
+        while not done_event.is_set() and time.perf_counter() < deadline:
+            for key, mask in self.sel.select(timeout=0.05):
+                entry = self.by_fd.get(key.fd, {})
+                if (mask & selectors.EVENT_WRITE) and "WRITE" in entry and entry["WRITE"].enabled:
+                    entry["WRITE"].activated.emit(key.fd)
+                if (mask & selectors.EVENT_READ) and "READ" in entry and entry["READ"].enabled:
+                    entry["READ"].activated.emit(key.fd)
+            while _FakeTimer.single_shots:
+                _, cb = _FakeTimer.single_shots.pop(0)
+                cb()
+
+    def close(self):
+        self.sel.close()
+
+
+def test_event_driven_loopback_latency_transfer_and_zero_idle_wakeups(server_module, monkeypatch):
+    """Loopback regression test: QSocketNotifier outperforms 25 ms polling by >10x with 0 idle wakeups."""
+    harness = _SelectorHarness()
+    _FakeTimer.instances = []
+    _FakeTimer.single_shots = []
+    monkeypatch.setattr(server_module, "QSocketNotifier", harness.make_notifier_class())
+    monkeypatch.setattr(server_module, "QTimer", _FakeTimer)
+    monkeypatch.setattr(server_module, "SOCKET_READ", "READ")
+    monkeypatch.setattr(server_module, "SOCKET_WRITE", "WRITE")
+
+    srv = server_module.QgisMCPServer(host="127.0.0.1", port=0)
+    big_payload = "A" * (4 * 1024 * 1024)
+    monkeypatch.setattr(
+        srv,
+        "execute_command",
+        lambda req: (
+            {"status": "success", "result": {"data": big_payload}}
+            if req.get("type") == "big"
+            else {"status": "success", "result": {"pong": True}}
+        ),
+    )
+
+    assert srv.start() is True
+    try:
+        # 1. Idle wakeups check: no active polling timer and selector stays quiet.
+        assert srv.timer is None
+        assert srv._outbound_timer is None
+        assert harness.sel.select(timeout=0.05) == []
+
+        port = srv.socket.getsockname()[1]
+        done = threading.Event()
+        timings = {}
+
+        def run_client():
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            try:
+                t0 = time.perf_counter()
+                for _ in range(20):
+                    c.sendall(_frame({"type": "ping"}))
+                    assert _recv_frame_exact(c)["result"] == {"pong": True}
+                timings["rpc20_ms"] = (time.perf_counter() - t0) * 1000.0
+
+                t1 = time.perf_counter()
+                c.sendall(_frame({"type": "big"}))
+                assert len(_recv_frame_exact(c)["result"]["data"]) == len(big_payload)
+                timings["big4m_ms"] = (time.perf_counter() - t1) * 1000.0
+            finally:
+                c.close()
+                done.set()
+
+        t = threading.Thread(target=run_client, daemon=True)
+        t.start()
+        harness.pump_until(done, timeout=5.0)
+        t.join(timeout=5)
+        assert done.is_set(), "client thread timed out"
+
+        # 20 sequential RPCs under 25ms polling takes ~500ms; event-driven must be >10x faster.
+        assert timings["rpc20_ms"] < 50.0, f"20 RPCs too slow: {timings['rpc20_ms']:.2f} ms"
+        # 4 MiB over 64 KiB buffers under 25ms polling takes ~1353ms; event-driven must be >10x faster.
+        assert timings["big4m_ms"] < 130.0, f"4 MiB transfer too slow: {timings['big4m_ms']:.2f} ms"
+    finally:
+        srv.stop()
+        harness.close()
