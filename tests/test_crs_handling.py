@@ -4,6 +4,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from conftest import FakeQVariant
+
 
 class Rect:
     def __init__(self, xmin, ymin, xmax, ymax):
@@ -126,13 +128,184 @@ def raster(plugin_handlers, monkeypatch):
 
 def test_sample_tells_nodata_from_a_point_off_the_raster(raster):
     """Both came back as value: null, so a CRS mix-up looked like missing data."""
-    server, _ = raster
+    server, layer = raster
+    dp = layer.dataProvider.return_value
 
     result = server.sample_raster_values("r", [[1.5, 3.5], [0.5, 3.5], [2.35, 48.85]], band=1)
 
     got = [(s["value"], s["outside_extent"]) for s in result["samples"]]
     assert got == [(6.0, False), (None, False), (None, True)]
     assert result["crs"] == "EPSG:32631"
+    # The out-of-extent point short-circuits without calling the provider.
+    assert dp.sample.call_count == 2
+    assert dp.identify.call_count == 0
+
+
+def test_sample_out_of_extent_points_make_zero_provider_calls(raster):
+    """Out-of-extent points skip dp.sample and dp.identify for both band=None and band=1."""
+    server, layer = raster
+    layer.bandCount.return_value = 4
+    dp = layer.dataProvider.return_value
+    outside = [[10.0, 10.0], [-1.0, 2.0]]
+
+    all_bands = server.sample_raster_values("r", outside)
+    assert [s["outside_extent"] for s in all_bands["samples"]] == [True, True]
+    assert [s["values"] for s in all_bands["samples"]] == [
+        {1: None, 2: None, 3: None, 4: None},
+        {1: None, 2: None, 3: None, 4: None},
+    ]
+    assert dp.sample.call_count == 0
+    assert dp.identify.call_count == 0
+
+    single_band = server.sample_raster_values("r", outside, band=1)
+    assert [(s["band"], s["value"], s["outside_extent"]) for s in single_band["samples"]] == [
+        (1, None, True),
+        (1, None, True),
+    ]
+    assert dp.sample.call_count == 0
+    assert dp.identify.call_count == 0
+
+
+def test_sample_all_bands_uses_identify_and_normalizes_nodata(raster, plugin_handlers):
+    """band=None calls dp.identify once per in-extent point and normalizes nodata variants."""
+    server, layer = raster
+    layer.bandCount.return_value = 7
+    dp = layer.dataProvider.return_value
+
+    class NullVariant(FakeQVariant):
+        def isNull(self):
+            return True
+
+    class ValueVariant(FakeQVariant):
+        def isNull(self):
+            return False
+
+        def value(self):
+            return 99.0
+
+    ident = MagicMock()
+    ident.isValid.return_value = True
+    # Band 6 is intentionally omitted to verify missing-key normalization.
+    ident.results.return_value = {
+        1: 12.5,
+        2: 0.0,
+        3: float("nan"),
+        4: None,
+        5: NullVariant(),
+        7: ValueVariant(),
+    }
+    dp.identify.return_value = ident
+
+    result = server.sample_raster_values("r", [[1.5, 3.5], [10.0, 10.0]])
+
+    assert dp.identify.call_count == 1
+    dp.identify.assert_called_once_with(
+        (1.5, 3.5), plugin_handlers.processing.RASTER_IDENTIFY_VALUE
+    )
+    assert dp.sample.call_count == 0
+    assert result["samples"] == [
+        {
+            "x": 1.5,
+            "y": 3.5,
+            "outside_extent": False,
+            "values": {1: 12.5, 2: 0.0, 3: None, 4: None, 5: None, 6: None, 7: 99.0},
+        },
+        {
+            "x": 10.0,
+            "y": 10.0,
+            "outside_extent": True,
+            "values": {1: None, 2: None, 3: None, 4: None, 5: None, 6: None, 7: None},
+        },
+    ]
+
+
+def test_sample_all_bands_falls_back_to_sample_when_identify_invalid(raster):
+    """Providers returning an invalid identify result fall back to per-band dp.sample."""
+    server, layer = raster
+    layer.bandCount.return_value = 3
+    dp = layer.dataProvider.return_value
+    dp.identify.return_value.isValid.return_value = False
+
+    result = server.sample_raster_values("r", [[1.5, 3.5], [0.5, 3.5]])
+
+    assert dp.identify.call_count == 2
+    assert dp.sample.call_count == 6
+    assert [s["values"] for s in result["samples"]] == [
+        {1: 6.0, 2: 6.0, 3: 6.0},
+        {1: None, 2: None, 3: None},
+    ]
+
+
+def test_sample_all_bands_falls_back_when_identify_enum_unavailable(
+    raster, plugin_handlers, monkeypatch
+):
+    """If RASTER_IDENTIFY_VALUE failed to resolve, skip dp.identify and use dp.sample."""
+    server, layer = raster
+    layer.bandCount.return_value = 3
+    dp = layer.dataProvider.return_value
+    monkeypatch.setattr(plugin_handlers.processing, "RASTER_IDENTIFY_VALUE", None)
+
+    result = server.sample_raster_values("r", [[1.5, 3.5]])
+
+    assert dp.identify.call_count == 0
+    assert dp.sample.call_count == 3
+    assert result["samples"][0]["values"] == {1: 6.0, 2: 6.0, 3: 6.0}
+
+
+def test_sample_multiband_call_counts_reduced_from_n_times_b_to_n(raster):
+    """12-band sampling uses O(N_in_extent) identify calls instead of N * B sample calls."""
+    server, layer = raster
+    bands = 12
+    layer.bandCount.return_value = bands
+    dp = layer.dataProvider.return_value
+    ident = MagicMock()
+    ident.isValid.return_value = True
+    ident.results.return_value = {b: float(b) for b in range(1, bands + 1)}
+    dp.identify.return_value = ident
+
+    in_points = [[1.5, 3.5]] * 50
+    out_points = [[10.0, 10.0]] * 50
+    result = server.sample_raster_values("r", in_points + out_points)
+
+    assert result["count"] == 100
+    # Previously 100 * 12 = 1,200 dp.sample calls; now 50 dp.identify calls and 0 dp.sample calls.
+    assert dp.identify.call_count == len(in_points)
+    assert dp.sample.call_count == 0
+    assert layer.bandCount.call_count == 1
+
+    # All 500 out-of-extent points: previously 6,000 dp.sample calls, now 0 provider calls.
+    dp.identify.reset_mock()
+    dp.sample.reset_mock()
+    all_out = server.sample_raster_values("r", [[10.0, 10.0]] * 500)
+    assert all_out["count"] == 500
+    assert dp.identify.call_count == 0
+    assert dp.sample.call_count == 0
+
+
+def test_compat_raster_identify_value_resolves_qgis4_and_qgis3(plugin_handlers):
+    """RASTER_IDENTIFY_VALUE resolves scoped QGIS 4 and legacy QGIS 3.28 spellings."""
+    import qgis_listener.compat as compat
+
+    assert compat.RASTER_IDENTIFY_VALUE is not None
+
+    class Qgis4:
+        class RasterIdentifyFormat:
+            Value = "qgis4-value"
+
+    class QgsRaster3:
+        IdentifyFormatValue = "qgis3-value"
+
+    class Empty:
+        pass
+
+    assert (
+        compat._enum((Qgis4, "RasterIdentifyFormat.Value"), (Empty, "IdentifyFormatValue"))
+        == "qgis4-value"
+    )
+    assert (
+        compat._enum((Empty, "RasterIdentifyFormat.Value"), (QgsRaster3, "IdentifyFormatValue"))
+        == "qgis3-value"
+    )
 
 
 @pytest.mark.parametrize("band", [0, 5])
