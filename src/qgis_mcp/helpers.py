@@ -27,6 +27,7 @@ from qgis_mcp.protocol import (  # noqa: F401 - re-exported for server-side impo
     TIMEOUT_LONG,
     CommandTimeout,
     PostSendConnectionError,
+    TokenFileError,
     get_auth_token,
     get_client_version,
     get_update_command,

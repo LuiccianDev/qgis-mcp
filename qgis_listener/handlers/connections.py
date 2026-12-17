@@ -12,7 +12,6 @@ from typing import ClassVar
 from qgis.core import (
     QgsAbstractDatabaseProviderConnection,
     QgsApplication,
-    QgsCredentials,
     QgsDataSourceUri,
     QgsProject,
     QgsProviderConnectionException,
@@ -37,18 +36,10 @@ from ..compat import (
     URI_SSL_VERIFY_CA,
     URI_SSL_VERIFY_FULL,
 )
+from ..credentials import _QuietCredentials as _QuietCredentials
+from ..credentials import suppress_credentials
 from ..errors import CommandError
 from ..registry import command
-
-
-class _QuietCredentials(QgsCredentials):
-    """Refuse every credential request instead of opening the Enter Credentials dialog."""
-
-    def request(self, realm, username, password, message=""):
-        return False, username, password
-
-    def requestMasterPassword(self, password, stored=False):
-        return False, password
 
 
 class ConnectionHandlers:
@@ -152,16 +143,13 @@ class ConnectionHandlers:
         # QgsPostgresConn asks QgsCredentials for a username and password whenever libpq
         # refuses the connection. In the GUI that is a modal dialog, which stalls the event
         # loop this server runs on until someone clicks Cancel (#37): answer "no" instead.
-        previous = QgsCredentials.instance()
-        quiet = _QuietCredentials()
-        quiet.setInstance(quiet)
-        try:
-            connection = metadata.createConnection(uri.uri(False), {})
-            connection.executeSql("SELECT 1")
-        except Exception as exc:
-            raise CommandError(f"Failed to connect to PostgreSQL ({target}): {exc}") from exc
-        finally:
-            quiet.setInstance(previous)
+        with suppress_credentials() as creds:
+            try:
+                connection = metadata.createConnection(uri.uri(False), {})
+                connection.executeSql("SELECT 1")
+            except Exception as exc:
+                message = creds.annotate_error(f"Failed to connect to PostgreSQL ({target}): {exc}")
+                raise CommandError(message) from exc
         return connection
 
     @classmethod
@@ -286,7 +274,11 @@ class ConnectionHandlers:
             }
 
         tables = []
-        for table in conn.tables(schema or ""):
+        try:
+            raw_tables = conn.tables(schema or "")
+        except QgsProviderConnectionException as exc:
+            raise CommandError(f"Failed to list tables from {connection!r}: {exc}") from exc
+        for table in raw_tables:
             flags = table.flags()
             crs_list = []
             with contextlib.suppress(Exception):
@@ -336,9 +328,19 @@ class ConnectionHandlers:
                 options.geometryColumn = geometry_column
             if primary_key:
                 options.primaryKeyColumns = [primary_key]
-            layer = conn.createSqlVectorLayer(options)
+            try:
+                layer = conn.createSqlVectorLayer(options)
+            except QgsProviderConnectionException as exc:
+                raise CommandError(
+                    f"Failed to load query {sql!r} from {connection!r}: {exc}"
+                ) from exc
         elif table:
-            uri = conn.tableUri(schema or "", table)
+            try:
+                uri = conn.tableUri(schema or "", table)
+            except QgsProviderConnectionException as exc:
+                raise CommandError(
+                    f"Failed to load table {table!r} from {connection!r}: {exc}"
+                ) from exc
             if conn.providerKey() != "ogr":
                 # tableUri() names no geometry column, which the postgres provider
                 # reads as a geometryless table (#53). OGR uris are file paths.
@@ -357,8 +359,8 @@ class ConnectionHandlers:
 
         if layer is None or not layer.isValid():
             target = f"query {sql!r}" if sql else f"table {table!r}"
-            error = layer.dataProvider().error().summary() if layer else ""
-            raise CommandError(f"Failed to load {target} from {connection!r}: {error}")
+            error = self._load_error(layer) if layer is not None else ""
+            raise CommandError(f"Failed to load {target} from {connection!r}{error}")
 
         QgsProject.instance().addMapLayer(layer)
         return {
