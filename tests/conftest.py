@@ -131,6 +131,10 @@ class FakeQVariant(FakeQObject, metaclass=_AnyClassAttr):
     """A real class so isinstance(value, QVariant) works in handler converters."""
 
 
+class FakeProviderConnectionException(Exception):
+    """Real exception class so `except QgsProviderConnectionException` works in unit tests."""
+
+
 class FakeCredentials(FakeQObject):
     current = "gui-dialog"
 
@@ -150,6 +154,7 @@ def plugin_handlers():
         sys.modules[name] = MagicMock()
     sys.modules["qgis.core"].QgsCredentials = FakeCredentials
     sys.modules["qgis.core"].QgsProcessingFeedback = FakeQObject
+    sys.modules["qgis.core"].QgsProviderConnectionException = FakeProviderConnectionException
     sys.modules["qgis.PyQt.QtCore"].QObject = FakeQObject  # QgisMCPServer subclasses it
     sys.modules["qgis.PyQt.QtCore"].QVariant = FakeQVariant
     # A bare package: the real __init__ imports plugin.py, which needs a live QGIS.

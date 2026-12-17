@@ -159,3 +159,57 @@ def test_plugin_startup_timers_are_stopped_on_unload():
     assert "QTimer.singleShot" not in source
     unload = source.split("def unload", 1)[1]
     assert "_startup_timers" in unload
+
+
+def test_copy_token_guards_against_token_file_error():
+    for node in ast.walk(_tree()):
+        if isinstance(node, ast.FunctionDef) and node.name == "_on_copy_token":
+            assert _inside_try(node, {"read_token"})
+            assert "TokenFileError" in ast.get_source_segment(_source(), node)
+            return
+    raise AssertionError("_on_copy_token not found")
+
+
+def test_refresh_token_state_handles_invalid_token_file_and_copy_recovers(
+    plugin_handlers, monkeypatch, tmp_path
+):
+    import sys
+    from unittest.mock import MagicMock
+
+    from conftest import FakeQObject
+
+    monkeypatch.setattr(sys.modules["qgis.PyQt.QtWidgets"], "QDialog", FakeQObject)
+    monkeypatch.delitem(sys.modules, "qgis_listener.configurator", raising=False)
+    from qgis_listener import configurator, token_store
+
+    monkeypatch.delenv("QGIS_MCP_TOKEN", raising=False)
+    monkeypatch.setattr(token_store, "_config_root", lambda: tmp_path / "config")
+    target = Path(token_store.token_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xff\xfe\xfd")
+
+    dialog = configurator.MCPConfiguratorDialog.__new__(configurator.MCPConfiguratorDialog)
+    dialog.token_status_label = MagicMock()
+    dialog.token_edit = MagicMock()
+    dialog.token_path_label = MagicMock()
+    dialog.token_show_btn = MagicMock()
+    dialog.token_copy_btn = MagicMock()
+    dialog.token_revoke_btn = MagicMock()
+    dialog.token_generate_btn = MagicMock()
+
+    dialog._refresh_token_state()
+
+    status_text = dialog.token_status_label.setText.call_args.args[0]
+    assert "Invalid token file" in status_text
+    assert "not valid UTF-8" in status_text
+    dialog.token_status_label.setStyleSheet.assert_called_with("color: red;")
+    dialog.token_edit.setText.assert_called_with("")
+    dialog.token_show_btn.setEnabled.assert_called_with(False)
+    dialog.token_copy_btn.setEnabled.assert_called_with(False)
+    dialog.token_generate_btn.setEnabled.assert_called_with(True)
+    dialog.token_revoke_btn.setEnabled.assert_called_with(True)
+
+    # Clicking Copy when the file became corrupted refreshes instead of raising.
+    dialog.token_status_label.reset_mock()
+    dialog._on_copy_token()
+    dialog.token_status_label.setStyleSheet.assert_called_with("color: red;")
