@@ -228,8 +228,23 @@ _CONNECTION_TTL: float = 5.0  # seconds between getpeername() validations
 # separate sockets and must not serialize against each other.
 _qgis_locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()  # guards creation of entries in _qgis_locks
+
+
+class _ReconnectFlight:
+    """Shared singleflight reconnect state for one (event loop, instance) pair."""
+
+    __slots__ = ("task", "waiters")
+
+    def __init__(self, task: asyncio.Task[int], waiters: int = 0) -> None:
+        self.task = task
+        self.waiters = waiters
+
+
 _async_instance_locks: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+_async_reconnects: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, _ReconnectFlight]
 ] = weakref.WeakKeyDictionary()
 
 
@@ -525,6 +540,171 @@ def _get_error_hint(message: str) -> str | None:
     return None
 
 
+def _get_active_reconnect(
+    loop: asyncio.AbstractEventLoop, instance: str
+) -> _ReconnectFlight | None:
+    """Return the active reconnect flight for *(loop, instance)*, if one is running."""
+    flights = _async_reconnects.get(loop)
+    if not flights:
+        return None
+    flight = flights.get(instance)
+    if flight is None or flight.task.done():
+        return None
+    return flight
+
+
+def _clear_reconnect_flight(
+    loop: asyncio.AbstractEventLoop, instance: str, flight: _ReconnectFlight
+) -> None:
+    """Remove *flight* from *_async_reconnects* if it is still the registered entry."""
+    flights = _async_reconnects.get(loop)
+    if flights is not None and flights.get(instance) is flight:
+        flights.pop(instance, None)
+
+
+def _reconnect_sync(instance: str | None = None) -> None:
+    """Establish or validate the persistent socket for *instance* under its socket lock."""
+    _ensure_http_transport_safe()
+    name = resolve_instance(instance)
+    with _get_instance_lock(name):
+        try:
+            get_qgis_connection(name)
+        except _CONNECTION_ERRORS:
+            _invalidate_connection(name)
+            raise
+
+
+async def _run_reconnect_leader(
+    *,
+    lock_key: str,
+    instance: str | None,
+    command_type: str,
+    start_attempt: int,
+    initial_delay: float,
+    max_retries: int,
+    delays: tuple[float, ...],
+) -> int:
+    """Run the remaining backoff schedule once for all coalesced callers of *lock_key*.
+
+    Releases ``_get_async_instance_lock(lock_key)`` across ``asyncio.sleep`` so
+    other callers (including ``retries=1`` probes) are not blocked during backoff.
+    Returns the attempt index on which reconnection succeeded.
+    """
+    delay = initial_delay
+    for attempt in range(start_attempt + 1, max_retries):
+        await asyncio.sleep(delay)
+        async with _get_async_instance_lock(lock_key):
+            try:
+                await asyncio.to_thread(_reconnect_sync, instance)
+                return attempt
+            except _CONNECTION_ERRORS as exc:
+                delay = _retry_delay_or_raise(
+                    exc, command_type, lock_key, attempt, max_retries, delays
+                )
+    raise ConnectionError(f"Connection to instance {lock_key!r} failed")  # pragma: no cover
+
+
+def _start_reconnect_flight(
+    loop: asyncio.AbstractEventLoop,
+    lock_key: str,
+    *,
+    instance: str | None,
+    command_type: str,
+    start_attempt: int,
+    initial_delay: float,
+    max_retries: int,
+    delays: tuple[float, ...],
+) -> _ReconnectFlight:
+    """Create and register a singleflight reconnect leader with the caller counted as waiter."""
+    task = loop.create_task(
+        _run_reconnect_leader(
+            lock_key=lock_key,
+            instance=instance,
+            command_type=command_type,
+            start_attempt=start_attempt,
+            initial_delay=initial_delay,
+            max_retries=max_retries,
+            delays=delays,
+        )
+    )
+    flight = _ReconnectFlight(task=task, waiters=1)
+    _async_reconnects.setdefault(loop, {})[lock_key] = flight
+
+    def _on_done(done_task: asyncio.Task[int]) -> None:
+        _clear_reconnect_flight(loop, lock_key, flight)
+        if not done_task.cancelled():
+            done_task.exception()
+
+    task.add_done_callback(_on_done)
+    return flight
+
+
+async def _await_reconnect_flight(
+    loop: asyncio.AbstractEventLoop,
+    lock_key: str,
+    flight: _ReconnectFlight,
+) -> int:
+    """Await *flight* (caller must hold a waiter ref); cancel leader only when last waiter leaves."""
+    try:
+        return await asyncio.shield(flight.task)
+    finally:
+        flight.waiters -= 1
+        if flight.waiters == 0:
+            _clear_reconnect_flight(loop, lock_key, flight)
+            if not flight.task.done():
+                flight.task.cancel()
+                with contextlib.suppress(BaseException):
+                    await flight.task
+
+
+async def _send_with_singleflight(
+    command_type: str,
+    params: dict | None,
+    timeout: int,
+    instance: str | None,
+    lock_key: str,
+    max_retries: int,
+    delays: tuple[float, ...],
+) -> dict:
+    """Send a command, coalescing concurrent reconnect retries behind one leader per instance."""
+    loop = asyncio.get_running_loop()
+    attempt = 0
+    while True:
+        flight = _get_active_reconnect(loop, lock_key)
+        if flight is not None:
+            flight.waiters += 1
+            completed_attempt = await _await_reconnect_flight(loop, lock_key, flight)
+            attempt = max(attempt + 1, completed_attempt)
+            continue
+
+        async with _get_async_instance_lock(lock_key):
+            flight = _get_active_reconnect(loop, lock_key)
+            if flight is not None:
+                flight.waiters += 1
+            else:
+                try:
+                    return await asyncio.to_thread(
+                        _send_sync, command_type, params, timeout, instance, 1
+                    )
+                except _CONNECTION_ERRORS as exc:
+                    delay = _retry_delay_or_raise(
+                        exc, command_type, lock_key, attempt, max_retries, delays
+                    )
+                    flight = _start_reconnect_flight(
+                        loop,
+                        lock_key,
+                        instance=instance,
+                        command_type=command_type,
+                        start_attempt=attempt,
+                        initial_delay=delay,
+                        max_retries=max_retries,
+                        delays=delays,
+                    )
+
+        completed_attempt = await _await_reconnect_flight(loop, lock_key, flight)
+        attempt = max(attempt + 1, completed_attempt)
+
+
 async def _send(
     command_type: str,
     params: dict | None = None,
@@ -535,21 +715,15 @@ async def _send(
     """Send a command via asyncio.to_thread, serialized per instance on the event loop."""
     try:
         lock_key = _resolve_async_lock_key(instance)
-        async with _get_async_instance_lock(lock_key):
-            last_exc: Exception | None = None
-            max_retries, delays = _retry_schedule(retries)
-            for attempt in range(max_retries):
-                try:
-                    return await asyncio.to_thread(
-                        _send_sync, command_type, params, timeout, instance, 1
-                    )
-                except _CONNECTION_ERRORS as exc:
-                    last_exc = exc
-                    delay = _retry_delay_or_raise(
-                        exc, command_type, lock_key, attempt, max_retries, delays
-                    )
-                    await asyncio.sleep(delay)
-            raise last_exc  # type: ignore[misc]  # unreachable, but satisfies type checker
+        max_retries, delays = _retry_schedule(retries)
+        if max_retries <= 1:
+            async with _get_async_instance_lock(lock_key):
+                return await asyncio.to_thread(
+                    _send_sync, command_type, params, timeout, instance, 1
+                )
+        return await _send_with_singleflight(
+            command_type, params, timeout, instance, lock_key, max_retries, delays
+        )
     except ToolError:
         raise
     except Exception as exc:
