@@ -7,6 +7,7 @@ and a row cap nothing could see or change.
 """
 
 import json
+import math
 import os
 from unittest.mock import MagicMock
 
@@ -22,12 +23,16 @@ class Row:
     def __getitem__(self, key):
         return self.value
 
+    def attribute(self, key):
+        return self.value
+
 
 class FakeExpression:
     """QgsExpression that parses and prepares unless a test says otherwise."""
 
     parse_error = ""
     prepare_error = ""
+    needs_geometry = False
 
     def __init__(self, text):
         self.text = text
@@ -47,6 +52,9 @@ class FakeExpression:
     def evalErrorString(self):
         return self.prepare_error
 
+    def needsGeometry(self):
+        return self.needs_geometry
+
 
 @pytest.fixture
 def features(plugin_handlers, monkeypatch):
@@ -56,6 +64,7 @@ def features(plugin_handlers, monkeypatch):
     monkeypatch.setattr(base, "QgsExpression", FakeExpression)
     monkeypatch.setattr(FakeExpression, "parse_error", "")
     monkeypatch.setattr(FakeExpression, "prepare_error", "")
+    monkeypatch.setattr(FakeExpression, "needs_geometry", False)
     monkeypatch.setattr(features, "QgsFeatureRequest", MagicMock())
     monkeypatch.setattr(features, "QgsVectorLayer", MagicMock())
     return features
@@ -102,17 +111,205 @@ def test_get_layer_features_without_an_expression_matches_the_layer(server, laye
     assert layer.getFeatures.call_count == 1  # no second pass to count
 
 
-def test_distinct_values_are_sorted_before_the_slice(server, layer):
+def _qvariant(base_cls, value=None, *, is_null=False):
+    class _Variant(base_cls):
+        def isNull(self):
+            return is_null
+
+        def value(self):
+            return value
+
+    return _Variant()
+
+
+def _make_feature_requests(features):
+    """Configure QgsFeatureRequest() to return distinct page and counter mocks."""
+    page_req = MagicMock(name="page_request")
+    counter_req = MagicMock(name="counter_request")
+    counter_req.setFilterExpression.return_value = counter_req
+    features.QgsFeatureRequest.side_effect = [page_req, counter_req]
+    return page_req, counter_req
+
+
+def test_get_layer_features_sets_no_geometry_limit_and_caches_fields(server, features, layer):
+    page_req, counter_req = _make_feature_requests(features)
+    name_field = MagicMock(**{"name.return_value": "name"})
+    layer.fields.return_value = [name_field]
+    layer.featureCount.return_value = 100
+    rows = [
+        MagicMock(**{"id.return_value": i, "attribute.return_value": f"r{i}"}) for i in range(4)
+    ]
+    layer.getFeatures.side_effect = [rows, rows]
+
+    result = server.get_layer_features(
+        "lid", limit=2, offset=1, expression="name != ''", include_geometry=False
+    )
+
+    counter_req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    page_req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    page_req.setLimit.assert_called_once_with(3)
+    assert layer.fields.call_count == 1
+    assert [f["_fid"] for f in result["features"]] == [1, 2]
+    assert result["matched"] == 4
+
+
+def test_get_layer_features_keeps_geometry_when_expression_needs_it(
+    server, features, layer, monkeypatch
+):
+    page_req, counter_req = _make_feature_requests(features)
+    monkeypatch.setattr(FakeExpression, "needs_geometry", True)
+    layer.fields.return_value = []
+    layer.featureCount.return_value = 10
+    layer.getFeatures.side_effect = [[], []]
+
+    server.get_layer_features("lid", limit=5, offset=2, expression="$area > 100")
+
+    counter_req.setFlags.assert_not_called()
+    page_req.setFlags.assert_not_called()
+    page_req.setLimit.assert_called_once_with(7)
+
+
+def test_get_layer_features_keeps_page_geometry_when_include_geometry_is_true(
+    server, features, layer
+):
+    page_req, counter_req = _make_feature_requests(features)
+    layer.fields.return_value = []
+    layer.featureCount.return_value = 10
+    layer.getFeatures.side_effect = [[], []]
+
+    server.get_layer_features(
+        "lid", limit=5, offset=0, expression="population > 10", include_geometry=True
+    )
+
+    counter_req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    page_req.setFlags.assert_not_called()
+    page_req.setLimit.assert_called_once_with(5)
+
+
+def test_get_layer_features_skips_set_flags_when_no_geometry_flag_is_none(
+    server, features, layer, monkeypatch
+):
+    page_req, counter_req = _make_feature_requests(features)
+    monkeypatch.setattr(features, "FEATURE_REQ_NO_GEOMETRY", None)
+    layer.fields.return_value = []
+    layer.featureCount.return_value = 10
+    layer.getFeatures.side_effect = [[], []]
+
+    server.get_layer_features("lid", limit=0, offset=3, expression="population > 10")
+
+    counter_req.setFlags.assert_not_called()
+    page_req.setFlags.assert_not_called()
+    page_req.setLimit.assert_called_once_with(3)
+
+
+def test_distinct_values_are_sorted_before_the_slice(server, layer, features):
     fields = layer.fields.return_value
-    fields.indexOf.return_value = 0
+    fields.indexOf.return_value = 2
     fields.at.return_value.isNumeric.return_value = False
     values = [f"v{i:03d}" for i in range(60)]
-    layer.aggregate.side_effect = [(60, True), (list(reversed(values)), True)]
+    layer.getFeatures.return_value = [Row(v) for v in reversed(values)]
 
     stats = server.get_field_statistics("lid", "name")
 
+    assert stats["is_numeric"] is False
+    assert stats["count"] == 60
     assert stats["distinct_count"] == 60
     assert stats["distinct_values"] == values[:50]
+    assert layer.getFeatures.call_count == 1
+    layer.aggregate.assert_not_called()
+    req = features.QgsFeatureRequest.return_value
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    req.setSubsetOfAttributes.assert_called_once_with([2])
+
+
+def test_field_statistics_numeric_computes_all_stats_in_one_scan(server, layer, features):
+    fields = layer.fields.return_value
+    fields.indexOf.return_value = 3
+    fields.at.return_value.isNumeric.return_value = True
+    layer.getFeatures.return_value = [Row(10), Row(20), Row(30), Row(40)]
+
+    stats = server.get_field_statistics("lid", "value")
+
+    assert stats["is_numeric"] is True
+    assert stats["count"] == 4
+    assert stats["sum"] == 100
+    assert stats["mean"] == pytest.approx(25.0)
+    assert stats["min"] == 10
+    assert stats["max"] == 40
+    assert stats["stdev"] == pytest.approx(math.sqrt(125.0))
+    assert layer.getFeatures.call_count == 1
+    layer.aggregate.assert_not_called()
+    req = features.QgsFeatureRequest.return_value
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    req.setSubsetOfAttributes.assert_called_once_with([3])
+
+
+def test_field_statistics_skips_nulls_qvariants_booleans_and_nan(plugin_handlers, server, layer):
+    qvar = plugin_handlers.base.QVariant
+    fields = layer.fields.return_value
+    fields.indexOf.return_value = 0
+
+    fields.at.return_value.isNumeric.return_value = True
+    layer.getFeatures.return_value = [
+        Row(10),
+        Row(None),
+        Row(_qvariant(qvar, is_null=True)),
+        Row(_qvariant(qvar, 30)),
+        Row(True),
+        Row(False),
+        Row(float("nan")),
+        Row(20),
+    ]
+    num_stats = server.get_field_statistics("lid", "num")
+    assert num_stats["count"] == 3
+    assert num_stats["sum"] == 60
+    assert num_stats["mean"] == pytest.approx(20.0)
+    assert num_stats["min"] == 10
+    assert num_stats["max"] == 30
+    assert num_stats["stdev"] == pytest.approx(math.sqrt(200.0 / 3.0))
+
+    fields.at.return_value.isNumeric.return_value = False
+    layer.getFeatures.return_value = [
+        Row("b"),
+        Row(None),
+        Row(_qvariant(qvar, is_null=True)),
+        Row(_qvariant(qvar, "a")),
+        Row("b"),
+    ]
+    cat_stats = server.get_field_statistics("lid", "cat")
+    assert cat_stats == {
+        "is_numeric": False,
+        "count": 3,
+        "distinct_count": 2,
+        "distinct_values": ["a", "b"],
+    }
+
+
+def test_field_statistics_empty_and_all_null_columns(plugin_handlers, server, layer):
+    qvar = plugin_handlers.base.QVariant
+    fields = layer.fields.return_value
+    fields.indexOf.return_value = 0
+
+    fields.at.return_value.isNumeric.return_value = True
+    layer.getFeatures.return_value = []
+    assert server.get_field_statistics("lid", "num") == {"is_numeric": True, "count": 0}
+
+    layer.getFeatures.return_value = [
+        Row(None),
+        Row(_qvariant(qvar, is_null=True)),
+        Row(float("nan")),
+        Row(True),
+    ]
+    assert server.get_field_statistics("lid", "num") == {"is_numeric": True, "count": 0}
+
+    fields.at.return_value.isNumeric.return_value = False
+    layer.getFeatures.return_value = []
+    assert server.get_field_statistics("lid", "cat") == {
+        "is_numeric": False,
+        "count": 0,
+        "distinct_count": 0,
+        "distinct_values": [],
+    }
 
 
 def test_delete_features_reports_what_actually_went_away(server, layer):
@@ -279,6 +476,7 @@ def identify(plugin_handlers, server, layer, features, monkeypatch):
     project = plugin_handlers.base.QgsProject.instance.return_value
     monkeypatch.setattr(features, "QgsProject", plugin_handlers.base.QgsProject)
     monkeypatch.setattr(features, "QgsCoordinateTransform", FakeTransform)
+    monkeypatch.setattr(features, "QgsFeatureRequest", MagicMock())
     monkeypatch.setattr(features, "QgsGeometry", MagicMock())
     project.crs.return_value = Crs("EPSG:3857")
     layer.fields.return_value = []
@@ -289,19 +487,80 @@ def identify(plugin_handlers, server, layer, features, monkeypatch):
 
 
 def test_identify_searches_a_layer_in_its_own_crs(identify):
-    """The point is project CRS; comparing it raw to layer coords found nothing."""
+    """With tolerance == 0, transform the query point once and enable ExactIntersect."""
     server, layer, features = identify
     layer.crs.return_value = Crs("EPSG:4326")
+    hit1, hit2 = MagicMock(), MagicMock()
+    for h in (hit1, hit2):
+        h.geometry.return_value.isEmpty.return_value = False
+        h.geometry.return_value.intersects.return_value = True
+    layer.getFeatures.return_value = [hit1, hit2]
 
     result = server.identify_features([250000.0, 6200000.0], layer_ids=["lid"])
 
-    rect = features.QgsFeatureRequest.return_value.setFilterRect.call_args[0][0]
+    request = features.QgsFeatureRequest.return_value
+    rect = request.setFilterRect.call_args[0][0]
     assert rect == ("rect", "EPSG:3857", "EPSG:4326"), "prefilter must be in layer CRS"
+    request.setFlags.assert_called_once_with(features.REQ_EXACT_INTERSECT)
+    # Only the single query point is cloned and transformed into layer CRS — never candidates.
+    features.QgsGeometry.assert_called_once_with(features.QgsGeometry.fromPointXY.return_value)
+    point_copy = features.QgsGeometry.return_value
+    point_copy.transform.assert_called_once()
+    (to_layer,) = point_copy.transform.call_args[0]
+    assert (to_layer.src, to_layer.dst) == ("EPSG:3857", "EPSG:4326")
+    hit1.geometry.return_value.intersects.assert_called_once_with(point_copy)
+    hit2.geometry.return_value.intersects.assert_called_once_with(point_copy)
+    assert result["crs"] == "EPSG:3857"
+    assert result["results"][0]["count"] == 2
+
+
+def test_identify_tolerance_reprojects_candidates_in_ref_crs(identify):
+    """With tolerance > 0, candidate geometries reproject to ref_crs for distance checks."""
+    server, layer, features = identify
+    layer.crs.return_value = Crs("EPSG:4326")
+    feat = layer.getFeatures.return_value[0]
+    features.QgsGeometry.return_value.distance.return_value = 5.0
+
+    result = server.identify_features([250000.0, 6200000.0], tolerance=10.0, layer_ids=["lid"])
+
+    request = features.QgsFeatureRequest.return_value
+    assert request.setFilterRect.call_args[0][0] == ("rect", "EPSG:3857", "EPSG:4326")
+    request.setFlags.assert_not_called()
+    features.QgsGeometry.assert_called_once_with(feat.geometry.return_value)
     copy = features.QgsGeometry.return_value
     (to_project,) = copy.transform.call_args[0]
     assert (to_project.src, to_project.dst) == ("EPSG:4326", "EPSG:3857")
-    assert result["crs"] == "EPSG:3857"
+    copy.distance.assert_called_once_with(features.QgsGeometry.fromPointXY.return_value)
     assert result["results"][0]["count"] == 1
+
+
+def test_identify_hoists_fields_and_reads_indexed_attributes(identify):
+    """layer.fields() is fetched once per layer and attributes are read by position."""
+    server, layer, _features = identify
+    layer.crs.return_value = Crs("EPSG:3857")
+    f_name, f_pop = MagicMock(), MagicMock()
+    f_name.name.return_value = "name"
+    f_pop.name.return_value = "pop"
+    layer.fields.return_value = [f_name, f_pop]
+    layer.fields.reset_mock()
+
+    hit1, hit2 = MagicMock(), MagicMock()
+    for feat, fid, vals in ((hit1, 1, ["Paris", 2161000]), (hit2, 2, ["Lyon", 516000])):
+        feat.geometry.return_value.isEmpty.return_value = False
+        feat.geometry.return_value.intersects.return_value = True
+        feat.id.return_value = fid
+        feat.attributes.return_value = vals
+    layer.getFeatures.return_value = [hit1, hit2]
+
+    result = server.identify_features([1.0, 2.0], layer_ids=["lid"])
+
+    layer.fields.assert_called_once()
+    hit1.__getitem__.assert_not_called()
+    hit2.__getitem__.assert_not_called()
+    assert result["results"][0]["features"] == [
+        {"name": "Paris", "pop": 2161000, "_fid": 1},
+        {"name": "Lyon", "pop": 516000, "_fid": 2},
+    ]
 
 
 def test_identify_same_crs_uses_the_point_as_is(identify):
@@ -311,6 +570,9 @@ def test_identify_same_crs_uses_the_point_as_is(identify):
     server.identify_features([1.0, 2.0], layer_ids=["lid"])
 
     features.QgsGeometry.return_value.transform.assert_not_called()
+    features.QgsFeatureRequest.return_value.setFlags.assert_called_once_with(
+        features.REQ_EXACT_INTERSECT
+    )
 
 
 class CsError(Exception):
@@ -333,6 +595,66 @@ def test_identify_skips_a_layer_the_point_cannot_reach(identify, monkeypatch):
 
     assert result["results"] == []
     assert result["skipped_layers"] == [{"layer_id": "lid", "reason": "point not transformable"}]
+
+
+def test_identify_skips_layer_when_point_transform_raises(identify, monkeypatch):
+    """A QgsCsException when transforming the query point skips the layer cleanly."""
+    server, layer, features = identify
+    monkeypatch.setattr(features, "QgsCsException", CsError)
+    layer.crs.return_value = Crs("EPSG:4326")
+    layer.id.return_value = "lid"
+    features.QgsGeometry.return_value.transform.side_effect = CsError("point transform")
+
+    result = server.identify_features([1.0, 2.0], layer_ids=["lid"])
+
+    assert result["results"] == []
+    assert result["skipped_layers"] == [{"layer_id": "lid", "reason": "point not transformable"}]
+
+
+def test_req_exact_intersect_resolves_across_qgis_versions(plugin_handlers):
+    """REQ_EXACT_INTERSECT resolves QGIS 4, 3.30+, and 3.28 enum spellings newest-first."""
+    import qgis_listener.compat as compat
+
+    assert compat.REQ_EXACT_INTERSECT is not None
+
+    class Qgis4:
+        class FeatureRequestFlag:
+            ExactIntersect = "qgis4-exact"
+
+    class ReqScoped:
+        class Flag:
+            ExactIntersect = "req-scoped-exact"
+
+    class ReqUnscoped:
+        ExactIntersect = "req-unscoped-exact"
+
+    class Empty:
+        pass
+
+    assert (
+        compat._enum(
+            (Qgis4, "FeatureRequestFlag.ExactIntersect"),
+            (ReqScoped, "Flag.ExactIntersect"),
+            (ReqUnscoped, "ExactIntersect"),
+        )
+        == "qgis4-exact"
+    )
+    assert (
+        compat._enum(
+            (Empty, "FeatureRequestFlag.ExactIntersect"),
+            (ReqScoped, "Flag.ExactIntersect"),
+            (ReqUnscoped, "ExactIntersect"),
+        )
+        == "req-scoped-exact"
+    )
+    assert (
+        compat._enum(
+            (Empty, "FeatureRequestFlag.ExactIntersect"),
+            (Empty, "Flag.ExactIntersect"),
+            (ReqUnscoped, "ExactIntersect"),
+        )
+        == "req-unscoped-exact"
+    )
 
 
 # --- set_layer_property -------------------------------------------------------
@@ -452,13 +774,22 @@ def test_polygon_summary_counts_the_real_vertices(server, layer, features):
 class EvalExpression:
     """Evaluates per feature: feature ids in `fail` raise an eval error."""
 
+    AllAttributes = "*"
     fail = ()
+    needs_geometry = False
+    referenced_columns = ()
 
     def __init__(self, text):
         self._error = ""
 
     def prepare(self, context):
         return True
+
+    def needsGeometry(self):
+        return self.needs_geometry
+
+    def referencedColumns(self):
+        return set(self.referenced_columns)
 
     def evaluate(self, context):
         fid = context.setFeature.call_args[0][0].id()
@@ -477,6 +808,8 @@ def calculator(plugin_handlers, server, layer, features, monkeypatch):
     monkeypatch.setattr(features, "QgsExpression", EvalExpression)
     monkeypatch.setattr(features, "QgsExpressionContext", MagicMock)
     monkeypatch.setattr(EvalExpression, "fail", ())
+    monkeypatch.setattr(EvalExpression, "needs_geometry", False)
+    monkeypatch.setattr(EvalExpression, "referenced_columns", ())
     # The parse tree needs real QGIS; tests/test_qgis_live.py covers the walk.
     monkeypatch.setattr(features, "_measures_geometry", lambda expression: False)
     layer.isEditable.return_value = False
@@ -487,31 +820,187 @@ def calculator(plugin_handlers, server, layer, features, monkeypatch):
         f.id.return_value = fid
         rows.append(f)
     layer.getFeatures.return_value = rows
-    layer.startEditing.return_value = True
-    layer.commitChanges.return_value = True
-    layer.changeAttributeValue.return_value = True
+    dp = layer.dataProvider.return_value
+    dp.changeAttributeValues.return_value = True
+    dp.hasErrors.return_value = False
     return server, layer
 
 
 def test_field_calculator_counts_and_explains_failed_features(calculator, monkeypatch):
     """A feature the expression failed on was skipped unseen and kept its old value."""
-    server, _ = calculator
+    server, layer = calculator
     monkeypatch.setattr(EvalExpression, "fail", (1,))
 
     result = server.field_calculator("lid", "v", 'to_int("s")')
 
     assert (result["updated"], result["failed"]) == (2, 1)
     assert result["first_error"] == "fid 1: cannot convert row 1"
+    layer.dataProvider.return_value.changeAttributeValues.assert_called_once_with(
+        {0: {2: 0}, 2: {2: 20}}
+    )
 
 
-def test_field_calculator_counts_a_refused_write_as_failed(calculator):
+def test_field_calculator_raises_when_provider_write_fails(calculator, plugin_handlers):
     server, layer = calculator
-    layer.changeAttributeValue.side_effect = [True, False, True]
+    dp = layer.dataProvider.return_value
+    dp.changeAttributeValues.return_value = False
+    dp.hasErrors.return_value = True
+    dp.errors.return_value = ["read-only"]
+
+    with pytest.raises(
+        plugin_handlers.base.CommandError, match=r"Failed to update field 'v'.*read-only"
+    ):
+        server.field_calculator("lid", "v", "1")
+
+    layer.triggerRepaint.assert_not_called()
+    layer.startEditing.assert_not_called()
+
+
+def test_field_calculator_trims_geometry_and_attributes_when_unused(calculator, features):
+    server, layer = calculator
+
+    server.field_calculator("lid", "v", "1")
+
+    request = features.QgsFeatureRequest.return_value
+    request.setFlags.assert_called_once_with(features.FEAT_REQ_NO_GEOMETRY)
+    request.setNoAttributes.assert_called_once_with()
+    request.setSubsetOfAttributes.assert_not_called()
+    layer.getFeatures.assert_called_once_with(request)
+
+
+def test_field_calculator_subsets_referenced_attributes_and_keeps_geometry_when_needed(
+    calculator, features, monkeypatch
+):
+    server, layer = calculator
+    monkeypatch.setattr(EvalExpression, "needs_geometry", True)
+    monkeypatch.setattr(EvalExpression, "referenced_columns", ("pop", "area"))
+
+    server.field_calculator("lid", "v", '$area / "pop"')
+
+    request = features.QgsFeatureRequest.return_value
+    request.setFlags.assert_not_called()
+    request.setNoAttributes.assert_not_called()
+    request.setSubsetOfAttributes.assert_called_once_with(
+        ["area", "pop"], layer.fields.return_value
+    )
+    layer.getFeatures.assert_called_once_with(request)
+
+
+def test_field_calculator_keeps_all_attributes_on_wildcard_reference(
+    calculator, features, monkeypatch
+):
+    server, _ = calculator
+    monkeypatch.setattr(
+        EvalExpression, "referenced_columns", (EvalExpression.AllAttributes, "name")
+    )
+
+    server.field_calculator("lid", "v", "attribute($currentfeature, 'name')")
+
+    request = features.QgsFeatureRequest.return_value
+    request.setFlags.assert_called_once_with(features.FEAT_REQ_NO_GEOMETRY)
+    request.setNoAttributes.assert_not_called()
+    request.setSubsetOfAttributes.assert_not_called()
+
+
+def test_field_calculator_handles_real_pyqgis_all_attributes_marker_without_expr_attr(
+    calculator, features, monkeypatch
+):
+    """PyQGIS exposes QgsFeatureRequest.ALL_ATTRIBUTES ('#!allattributes!#'), not QgsExpression.AllAttributes."""
+    server, _ = calculator
+    monkeypatch.delattr(EvalExpression, "AllAttributes", raising=False)
+    monkeypatch.setattr(
+        features.QgsFeatureRequest, "ALL_ATTRIBUTES", "#!allattributes!#", raising=False
+    )
+    monkeypatch.setattr(EvalExpression, "referenced_columns", ("#!allattributes!#", "name"))
+
+    server.field_calculator("lid", "v", "attribute($currentfeature, 'name')")
+
+    request = features.QgsFeatureRequest.return_value
+    request.setNoAttributes.assert_not_called()
+    request.setSubsetOfAttributes.assert_not_called()
+
+
+def test_field_calculator_batches_writes_in_one_provider_call_without_edit_session(calculator):
+    server, layer = calculator
+    dp = layer.dataProvider.return_value
+
+    result = server.field_calculator("lid", "v", '"a" * 10')
+
+    assert (result["updated"], result["failed"]) == (3, 0)
+    dp.clearErrors.assert_called_once_with()
+    dp.changeAttributeValues.assert_called_once_with({0: {2: 0}, 1: {2: 10}, 2: {2: 20}})
+    layer.triggerRepaint.assert_called_once_with()
+    layer.startEditing.assert_not_called()
+    layer.changeAttributeValue.assert_not_called()
+    layer.commitChanges.assert_not_called()
+
+
+def test_field_calculator_skips_provider_write_when_layer_is_empty(calculator):
+    server, layer = calculator
+    layer.getFeatures.return_value = []
 
     result = server.field_calculator("lid", "v", "1")
 
-    assert (result["updated"], result["failed"]) == (2, 1)
-    assert "could not write" in result["first_error"]
+    assert (result["updated"], result["failed"]) == (0, 0)
+    layer.dataProvider.return_value.changeAttributeValues.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
+
+
+def test_field_calculator_skips_provider_write_when_all_features_fail(calculator, monkeypatch):
+    server, layer = calculator
+    monkeypatch.setattr(EvalExpression, "fail", (0, 1, 2))
+
+    result = server.field_calculator("lid", "v", 'to_int("s")')
+
+    assert (result["updated"], result["failed"]) == (0, 3)
+    assert result["first_error"] == "fid 0: cannot convert row 0"
+    layer.dataProvider.return_value.changeAttributeValues.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
+
+
+def test_compat_resolves_feat_req_no_geometry_across_qgis_versions(plugin_handlers):
+    import qgis_listener.compat as compat
+
+    assert compat.FEAT_REQ_NO_GEOMETRY is not None
+
+    class Qgis4:
+        class FeatureRequestFlag:
+            NoGeometry = "qgis4-no-geom"
+
+    class Req334:
+        class Flag:
+            NoGeometry = "qgis334-no-geom"
+
+    class Req328:
+        NoGeometry = "qgis328-no-geom"
+
+    class Empty:
+        pass
+
+    assert (
+        compat._enum(
+            (Qgis4, "FeatureRequestFlag.NoGeometry"),
+            (Empty, "Flag.NoGeometry"),
+            (Empty, "NoGeometry"),
+        )
+        == "qgis4-no-geom"
+    )
+    assert (
+        compat._enum(
+            (Empty, "FeatureRequestFlag.NoGeometry"),
+            (Req334, "Flag.NoGeometry"),
+            (Empty, "NoGeometry"),
+        )
+        == "qgis334-no-geom"
+    )
+    assert (
+        compat._enum(
+            (Empty, "FeatureRequestFlag.NoGeometry"),
+            (Empty, "Flag.NoGeometry"),
+            (Req328, "NoGeometry"),
+        )
+        == "qgis328-no-geom"
+    )
 
 
 def test_field_calculator_checks_the_expression_before_adding_the_field(
@@ -697,25 +1186,37 @@ class FakeQDate:
         return datetime.date(2026, 1, 2)
 
 
-def test_field_calculator_rolls_back_when_the_commit_fails(calculator):
+def test_field_calculator_propagates_provider_error_without_edit_session(
+    calculator, plugin_handlers
+):
     server, layer = calculator
-    layer.commitChanges.return_value = False
-    layer.commitErrors.return_value = ["disk full"]
+    dp = layer.dataProvider.return_value
+    dp.changeAttributeValues.return_value = False
+    dp.hasErrors.return_value = True
+    dp.errors.return_value = ["disk full"]
 
-    with pytest.raises(Exception, match="Commit failed"):
+    with pytest.raises(plugin_handlers.base.CommandError, match="disk full"):
         server.field_calculator("lid", "v", "1")
 
-    layer.rollBack.assert_called_once()
+    layer.startEditing.assert_not_called()
+    layer.rollBack.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
 
 
-def test_field_calculator_rolls_back_when_the_loop_raises(calculator):
+def test_field_calculator_does_not_mutate_provider_when_eval_raises(calculator, monkeypatch):
     server, layer = calculator
-    layer.changeAttributeValue.side_effect = RuntimeError("boom")
 
-    with pytest.raises(RuntimeError):
+    def boom(self, context):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(EvalExpression, "evaluate", boom)
+
+    with pytest.raises(RuntimeError, match="boom"):
         server.field_calculator("lid", "v", "1")
 
-    layer.rollBack.assert_called_once()
+    layer.dataProvider.return_value.changeAttributeValues.assert_not_called()
+    layer.startEditing.assert_not_called()
+    layer.rollBack.assert_not_called()
 
 
 def test_get_unique_values_converts_qt_dates(server, layer):
@@ -756,7 +1257,9 @@ def test_null_attributes_is_a_command_error_not_an_attribute_error(server, layer
     from qgis_listener.errors import CommandError
 
     layer.fields.return_value.indexOf.return_value = 0
-    layer.getFeature.return_value.isValid.return_value = True
+    feat = MagicMock()
+    feat.id.return_value = 1
+    layer.getFeatures.return_value = [feat]
     item = {"attributes": None, "fid": 1} if key == "updates" else {"attributes": None}
 
     with pytest.raises(CommandError, match="attributes"):
@@ -881,9 +1384,18 @@ def test_delete_features_uncounted_provider_falls_back_to_target_count(server, l
     layer.triggerRepaint.assert_called_once()
 
 
-def test_update_features_merges_duplicate_fids_and_repaints(server, layer):
+def _mock_features(*fids):
+    feats = []
+    for fid in fids:
+        feat = MagicMock()
+        feat.id.return_value = fid
+        feats.append(feat)
+    return feats
+
+
+def test_update_features_merges_duplicate_fids_and_repaints(server, layer, features):
     layer.isEditable.return_value = False
-    layer.getFeature.return_value.isValid.return_value = True
+    layer.getFeatures.return_value = _mock_features(7)
     layer.fields.return_value.indexOf.side_effect = lambda name: {"a": 0, "b": 1}[name]
     dp = layer.dataProvider.return_value
     dp.changeAttributeValues.return_value = True
@@ -898,6 +1410,200 @@ def test_update_features_merges_duplicate_fids_and_repaints(server, layer):
     assert result["updated"] == 1
     dp.changeAttributeValues.assert_called_once_with({7: {0: 10, 1: 20}})
     layer.triggerRepaint.assert_called_once()
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+    request = features.QgsFeatureRequest.return_value
+    request.setFilterFids.assert_called_once_with([7])
+    request.setNoAttributes.assert_called_once_with()
+    request.setFlags.assert_called_once_with(features.REQ_NO_GEOMETRY)
+
+
+def test_update_features_batches_fid_validation_and_caches_field_indices(server, layer, features):
+    layer.isEditable.return_value = False
+    layer.getFeatures.return_value = _mock_features(1, 2, 3)
+    fields = MagicMock()
+    fields.indexOf.side_effect = lambda name: {"name": 0, "score": 1}[name]
+    layer.fields.return_value = fields
+    dp = layer.dataProvider.return_value
+    dp.changeAttributeValues.return_value = True
+
+    result = server.update_features(
+        "lid",
+        [
+            {"fid": 1, "attributes": {"name": "a", "score": 1}},
+            {"fid": 2, "attributes": {"name": "b", "score": 2}},
+            {"fid": 3, "attributes": {"name": "c"}},
+        ],
+    )
+
+    assert result == {"updated": 3, "buffered": False}
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+    layer.fields.assert_called_once()
+    assert fields.indexOf.call_count == 2
+    request = features.QgsFeatureRequest.return_value
+    request.setFilterFids.assert_called_once_with([1, 2, 3])
+    request.setNoAttributes.assert_called_once_with()
+    request.setFlags.assert_called_once_with(features.REQ_NO_GEOMETRY)
+    dp.changeAttributeValues.assert_called_once_with(
+        {1: {0: "a", 1: 1}, 2: {0: "b", 1: 2}, 3: {0: "c"}}
+    )
+
+
+def test_update_features_missing_fid_raises_command_error(server, layer):
+    from qgis_listener.errors import CommandError
+
+    layer.getFeatures.return_value = _mock_features(1)
+    layer.fields.return_value.indexOf.return_value = 0
+
+    with pytest.raises(CommandError, match="Update 1: no feature with fid 99 in layer"):
+        server.update_features(
+            "lid",
+            [
+                {"fid": 1, "attributes": {"a": 1}},
+                {"fid": 99, "attributes": {"a": 2}},
+            ],
+        )
+
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+
+
+def test_update_features_preserves_earlier_attribute_error_before_later_missing_fid(server, layer):
+    from qgis_listener.errors import CommandError
+
+    layer.getFeatures.return_value = _mock_features(1)
+    layer.fields.return_value.indexOf.return_value = -1
+    layer.fields.return_value.__iter__.return_value = iter([])
+
+    with pytest.raises(CommandError, match="Update 0: no field 'missing' in layer"):
+        server.update_features(
+            "lid",
+            [
+                {"fid": 1, "attributes": {"missing": 1}},
+                {"fid": 99, "attributes": {"missing": 2}},
+            ],
+        )
+
+
+def test_update_features_empty_updates_skips_provider_query(server, layer):
+    layer.isEditable.return_value = False
+
+    result = server.update_features("lid", [])
+
+    assert result == {"updated": 0, "buffered": False}
+    layer.getFeatures.assert_not_called()
+    layer.getFeature.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
+
+
+def test_update_feature_geometry_batches_fid_validation_and_deduplicates_fids(
+    server, layer, features, monkeypatch
+):
+    geom_cls = MagicMock()
+    geom_cls.fromWkt.side_effect = lambda wkt: MagicMock(
+        isNull=lambda: False,
+        type=lambda: layer.geometryType.return_value,
+        wkt=wkt,
+    )
+    monkeypatch.setattr(features, "QgsGeometry", geom_cls)
+    layer.isEditable.return_value = False
+    layer.getFeatures.return_value = _mock_features(1, 2)
+    dp = layer.dataProvider.return_value
+    dp.changeGeometryValues.return_value = True
+
+    result = server.update_feature_geometry(
+        "lid",
+        [
+            {"fid": 1, "geometry_wkt": "POINT(0 0)"},
+            {"fid": 2, "geometry_wkt": "POINT(1 1)"},
+            {"fid": 1, "geometry_wkt": "POINT(2 2)"},
+        ],
+    )
+
+    assert result == {"updated": 2, "buffered": False}
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+    request = features.QgsFeatureRequest.return_value
+    request.setFilterFids.assert_called_once_with([1, 2])
+    request.setNoAttributes.assert_called_once_with()
+    request.setFlags.assert_called_once_with(features.REQ_NO_GEOMETRY)
+    geom_map = dp.changeGeometryValues.call_args[0][0]
+    assert set(geom_map) == {1, 2}
+    assert geom_map[1].wkt == "POINT(2 2)"
+    layer.updateExtents.assert_called_once()
+    layer.triggerRepaint.assert_called_once()
+
+
+def test_update_feature_geometry_missing_fid_raises_command_error(
+    server, layer, features, monkeypatch
+):
+    from qgis_listener.errors import CommandError
+
+    geom_cls = MagicMock()
+    geom_cls.fromWkt.return_value.isNull.return_value = False
+    geom_cls.fromWkt.return_value.type.return_value = layer.geometryType.return_value
+    monkeypatch.setattr(features, "QgsGeometry", geom_cls)
+    layer.getFeatures.return_value = _mock_features(1)
+
+    with pytest.raises(CommandError, match="Update 1: no feature with fid 42 in layer"):
+        server.update_feature_geometry(
+            "lid",
+            [
+                {"fid": 1, "geometry_wkt": "POINT(0 0)"},
+                {"fid": 42, "geometry_wkt": "POINT(1 1)"},
+            ],
+        )
+
+    layer.getFeatures.assert_called_once()
+    layer.getFeature.assert_not_called()
+
+
+def test_update_feature_geometry_preserves_earlier_wkt_error_before_later_missing_fid(
+    server, layer, features, monkeypatch
+):
+    from qgis_listener.errors import CommandError
+
+    geom_cls = MagicMock()
+    geom_cls.fromWkt.return_value.isNull.return_value = True
+    monkeypatch.setattr(features, "QgsGeometry", geom_cls)
+    layer.getFeatures.return_value = _mock_features(1)
+
+    with pytest.raises(CommandError, match="Update 0: invalid geometry_wkt"):
+        server.update_feature_geometry(
+            "lid",
+            [
+                {"fid": 1, "geometry_wkt": "NOT_A_WKT"},
+                {"fid": 42, "geometry_wkt": "POINT(1 1)"},
+            ],
+        )
+
+
+def test_update_feature_geometry_empty_updates_skips_provider_query(server, layer):
+    layer.isEditable.return_value = False
+
+    result = server.update_feature_geometry("lid", [])
+
+    assert result == {"updated": 0, "buffered": False}
+    layer.getFeatures.assert_not_called()
+    layer.getFeature.assert_not_called()
+    layer.updateExtents.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
+
+
+def test_fetch_existing_fids_skips_set_flags_when_req_no_geometry_unresolved(
+    server, layer, features, monkeypatch
+):
+    monkeypatch.setattr(features, "REQ_NO_GEOMETRY", None)
+    layer.getFeatures.return_value = _mock_features(5)
+
+    existing = server._fetch_existing_fids(layer, [5, 5])
+
+    assert existing == {5}
+    request = features.QgsFeatureRequest.return_value
+    request.setFilterFids.assert_called_once_with([5])
+    request.setNoAttributes.assert_called_once_with()
+    request.setFlags.assert_not_called()
 
 
 def test_add_features_calls_trigger_repaint(server, layer, plugin_handlers, monkeypatch):
@@ -983,49 +1689,52 @@ def test_load_project_uses_canvas_guard_when_iface_is_none(plugin_handlers, proj
         server.load_project("/tmp/p.qgz")
 
 
-def test_field_calculator_creates_new_field_inside_edit_session(calculator):
+def test_field_calculator_creates_new_field_and_batches_writes(calculator):
     server, layer = calculator
     layer.fields.return_value.indexOf.side_effect = [-1, 3]
-    layer.addAttribute.return_value = True
+    dp = layer.dataProvider.return_value
 
     result = server.field_calculator("lid", "calc_val", "1", field_type="double")
 
     assert result["created"] is True
     assert result["updated"] == 3
-    layer.startEditing.assert_called_once()
-    layer.addAttribute.assert_called_once()
-    layer.dataProvider.return_value.addAttributes.assert_not_called()
+    dp.addAttributes.assert_called_once()
+    layer.updateFields.assert_called_once()
+    dp.changeAttributeValues.assert_called_once_with({0: {3: 0}, 1: {3: 10}, 2: {3: 20}})
+    layer.startEditing.assert_not_called()
 
 
-def test_field_calculator_leaves_no_orphaned_field_when_start_editing_fails(
-    calculator, plugin_handlers
-):
+def test_field_calculator_leaves_no_orphaned_field_when_eval_raises(calculator, monkeypatch):
     server, layer = calculator
     layer.fields.return_value.indexOf.return_value = -1
-    layer.startEditing.return_value = False
 
-    with pytest.raises(plugin_handlers.base.CommandError, match="Could not start editing"):
+    def boom(self, context):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(EvalExpression, "evaluate", boom)
+
+    with pytest.raises(RuntimeError, match="boom"):
         server.field_calculator("lid", "new_col", "1")
 
-    layer.addAttribute.assert_not_called()
     layer.dataProvider.return_value.addAttributes.assert_not_called()
+    layer.dataProvider.return_value.changeAttributeValues.assert_not_called()
 
 
-def test_field_calculator_rolls_back_newly_added_field_on_commit_failure(
-    calculator, plugin_handlers
-):
+def test_field_calculator_cleans_up_newly_added_field_on_write_failure(calculator, plugin_handlers):
     server, layer = calculator
     layer.fields.return_value.indexOf.side_effect = [-1, 3]
-    layer.addAttribute.return_value = True
-    layer.commitChanges.return_value = False
-    layer.commitErrors.return_value = ["disk full"]
+    dp = layer.dataProvider.return_value
+    dp.addAttributes.return_value = True
+    dp.changeAttributeValues.return_value = False
+    dp.hasErrors.return_value = True
+    dp.errors.return_value = ["disk full"]
 
-    with pytest.raises(plugin_handlers.base.CommandError, match="Commit failed"):
+    with pytest.raises(plugin_handlers.base.CommandError, match="disk full"):
         server.field_calculator("lid", "new_col", "1")
 
-    layer.addAttribute.assert_called_once()
-    layer.dataProvider.return_value.addAttributes.assert_not_called()
-    layer.rollBack.assert_called_once()
+    dp.addAttributes.assert_called_once()
+    dp.deleteAttributes.assert_called_once_with([3])
+    assert layer.updateFields.call_count == 2
 
 
 @pytest.mark.parametrize("bad_type", [None, 123, True])
@@ -1036,12 +1745,12 @@ def test_field_calculator_rejects_non_string_field_type(calculator, plugin_handl
     with pytest.raises(plugin_handlers.base.CommandError, match="Unknown field_type"):
         server.field_calculator("lid", "new_col", "1", field_type=bad_type)
 
-    layer.startEditing.assert_not_called()
+    layer.dataProvider.return_value.addAttributes.assert_not_called()
 
 
 def test_update_feature_geometry_rejects_non_string_wkt(adder, plugin_handlers):
     server, layer, _ = adder
-    layer.getFeature.return_value.isValid.return_value = True
+    layer.getFeatures.return_value = _mock_features(1)
 
     with pytest.raises(plugin_handlers.base.CommandError, match="invalid geometry_wkt"):
         server.update_feature_geometry("lid", [{"fid": 1, "geometry_wkt": 123}])
@@ -1049,7 +1758,7 @@ def test_update_feature_geometry_rejects_non_string_wkt(adder, plugin_handlers):
 
 def test_update_feature_geometry_rejects_mismatched_geometry_type(adder, plugin_handlers):
     server, layer, _ = adder
-    layer.getFeature.return_value.isValid.return_value = True
+    layer.getFeatures.return_value = _mock_features(1)
     layer.geometryType.return_value = "point"
 
     with pytest.raises(plugin_handlers.base.CommandError, match="polygon geometry on a point"):
@@ -1062,7 +1771,7 @@ def test_update_feature_geometry_rejects_mismatched_geometry_type(adder, plugin_
 
 def test_update_feature_geometry_returns_geometry_warnings(adder):
     server, layer, geom = adder
-    layer.getFeature.return_value.isValid.return_value = True
+    layer.getFeatures.return_value = _mock_features(1)
     layer.dataProvider.return_value.changeGeometryValues.return_value = True
     geom.isGeosValid.return_value = False
     layer.wkbType.return_value = "z"

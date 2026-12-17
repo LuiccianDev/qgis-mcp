@@ -21,6 +21,7 @@ from qgis.core import (
     QgsColorRampShader,
     QgsContrastEnhancement,
     QgsDataSourceUri,
+    QgsFeatureRequest,
     QgsField,
     QgsLayoutExporter,
     QgsMapLayer,
@@ -95,6 +96,10 @@ GEOM_UNKNOWN = _enum((Qgis, "GeometryType.Unknown"), (QgsWkbTypes, "UnknownGeome
 # ── Raster stats ─────────────────────────────────────────────────────
 RASTER_STATS_ALL = _enum((Qgis, "RasterBandStatistic.All"), (QgsRasterBandStats, "All"))
 RASTER_ALPHA_BAND = _enum((Qgis, "RasterColorInterpretation.AlphaBand"), (QgsRaster, "AlphaBand"))
+RASTER_IDENTIFY_VALUE = _enum(
+    (Qgis, "RasterIdentifyFormat.Value"),
+    (QgsRaster, "IdentifyFormatValue"),
+)
 
 # ── Layout export result ─────────────────────────────────────────────
 LAYOUT_SUCCESS = _enum((Qgis, "LayoutResult.Success"), (QgsLayoutExporter, "Success"))
@@ -289,11 +294,27 @@ URI_SSL_VERIFY_FULL = _enum(
     (QgsDataSourceUri, "SslMode.SslVerifyFull"), (QgsDataSourceUri, "SslVerifyFull")
 )
 
+# ── Feature request flags ────────────────────────────────────────────
+REQ_EXACT_INTERSECT = _enum(
+    (Qgis, "FeatureRequestFlag.ExactIntersect"),
+    (QgsFeatureRequest, "Flag.ExactIntersect"),
+    (QgsFeatureRequest, "ExactIntersect"),
+)
+
 # ── Vector layer export result ───────────────────────────────────────
 EXPORT_SUCCESS = _enum(
     (Qgis, "VectorExportResult.Success"),
     (QgsVectorLayerExporter, "NoError"),
 )
+
+# ── Feature request flags ────────────────────────────────────────────
+REQ_NO_GEOMETRY = _enum(
+    (Qgis, "FeatureRequestFlag.NoGeometry"),
+    (QgsFeatureRequest, "Flag.NoGeometry"),
+    (QgsFeatureRequest, "NoGeometry"),
+)
+FEATURE_REQ_NO_GEOMETRY = REQ_NO_GEOMETRY
+FEAT_REQ_NO_GEOMETRY = REQ_NO_GEOMETRY
 
 # ── QgsField construction (QMetaType.Type on QGIS 3.38+ / Qt6, QVariant fallback) ─
 _QMETA = getattr(_QtCore, "QMetaType", None)
