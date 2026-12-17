@@ -9,7 +9,7 @@ import importlib.metadata
 import pathlib
 import struct
 
-from .token_store import read_token
+from .token_store import TokenFileError, read_token  # noqa: F401 - re-exported for callers
 
 # ---------------------------------------------------------------------------
 # Protocol constants - single source of truth for defaults across all modules

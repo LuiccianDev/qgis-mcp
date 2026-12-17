@@ -53,7 +53,7 @@ from .handlers import (
     SystemHandlers,
 )
 from .registry import COMMANDS, command
-from .token_store import read_token
+from .token_store import TokenFileError, read_token
 from .wire import (
     BATCH_BLOCKED_COMMANDS,
     HEADER_STRUCT,
@@ -281,6 +281,29 @@ class QgisMCPServer(
     # "" is deliberately absent: binding it means INADDR_ANY, every interface.
     _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
+    def _check_start_auth(self):
+        """Verify token readability and non-loopback auth policy before binding.
+
+        Returns ``(ok, has_token)``; on failure sets ``self.start_error`` and logs.
+        """
+        is_loopback = str(self.host).lower() in self._LOOPBACK_HOSTS
+        try:
+            has_token = bool(read_token())
+        except TokenFileError as e:
+            self.start_error = str(e)
+            QgsMessageLog.logMessage(self.start_error, self.LOG_TAG, MSG_CRITICAL)
+            return False, False
+        if not is_loopback and not has_token:
+            self.start_error = (
+                f"Refusing to bind {self.host}: a non-loopback address exposes "
+                "arbitrary code execution to the network. Set a token with "
+                "QGIS_MCP_TOKEN (in QGIS and in the MCP server), or generate one "
+                "in the plugin's Configurator, to enable this, or bind localhost."
+            )
+            QgsMessageLog.logMessage(self.start_error, self.LOG_TAG, MSG_CRITICAL)
+            return False, False
+        return True, has_token
+
     def start(self):
         """Start the server"""
         self.running = True
@@ -293,16 +316,8 @@ class QgisMCPServer(
         # PyQGIS execution on the network, where anyone who can route to the
         # port gets it. That is not a default anyone should be able to reach by
         # accident, so it requires an explicit token.
-        is_loopback = str(self.host).lower() in self._LOOPBACK_HOSTS
-        has_token = bool(read_token())
-        if not is_loopback and not has_token:
-            self.start_error = (
-                f"Refusing to bind {self.host}: a non-loopback address exposes "
-                "arbitrary code execution to the network. Set a token with "
-                "QGIS_MCP_TOKEN (in QGIS and in the MCP server), or generate one "
-                "in the plugin's Configurator, to enable this, or bind localhost."
-            )
-            QgsMessageLog.logMessage(self.start_error, self.LOG_TAG, MSG_CRITICAL)
+        auth_ok, has_token = self._check_start_auth()
+        if not auth_ok:
             self.running = False
             return False
 
@@ -338,7 +353,7 @@ class QgisMCPServer(
                 self.LOG_TAG,
                 MSG_INFO,
             )
-            auth_on = bool(read_token())
+            auth_on = has_token
             QgsMessageLog.logMessage(
                 f"Token authentication {'ENABLED' if auth_on else 'disabled (open)'}",
                 self.LOG_TAG,
@@ -849,7 +864,11 @@ class QgisMCPServer(
         if not isinstance(command, dict):
             return {"status": "error", "message": "Invalid command: expected an object"}
 
-        expected_token = read_token() or ""
+        try:
+            expected_token = read_token() or ""
+        except TokenFileError as e:
+            QgsMessageLog.logMessage(str(e), self.LOG_TAG, MSG_WARNING)
+            return {"status": "error", "message": str(e)}
         if not expected_token and str(self.host).lower() not in self._LOOPBACK_HOSTS:
             # start() only binds beyond loopback while a token exists; one revoked
             # since then must close the endpoint, not open execute_code to the network.
