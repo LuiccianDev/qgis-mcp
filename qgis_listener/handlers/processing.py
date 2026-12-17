@@ -200,9 +200,9 @@ class ProcessingHandlers:
 
         ``load=True`` swaps in ``processing.runAndLoadResults`` so the outputs
         are added to the project. That helper rewrites the destination entries
-        of *parameters* in place (into ``QgsProcessingOutputLayerDefinition``),
-        which would turn the output check below into a no-op, so the check runs
-        against a snapshot taken before the run.
+        of its parameters dict in place (into ``QgsProcessingOutputLayerDefinition``),
+        so the runner receives a shallow copy to leave the caller's dict intact
+        for both the output check below and the session journal.
         """
         import processing
 
@@ -216,7 +216,7 @@ class ProcessingHandlers:
             "or run heavy raster work with GDAL outside QGIS."
         )
         try:
-            result = runner(algorithm, parameters, feedback=feedback, context=context)
+            result = runner(algorithm, dict(parameters), feedback=feedback, context=context)
         except Exception as e:
             if feedback.timed_out:
                 raise CommandError(timeout_message) from e

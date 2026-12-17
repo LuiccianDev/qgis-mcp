@@ -5,6 +5,7 @@ journaled, what a restore rewinds, what a finished job reports - not QGIS itself
 """
 
 import ast
+import copy
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -46,17 +47,113 @@ def test_failed_commands_and_scripts_that_raised_are_not_journaled(server, plugi
     assert server._journal[0]["params"] == {"code": "x = 1"}
 
 
-def test_journal_keeps_the_parameters_as_sent_not_as_the_handler_left_them(server):
-    def rewrite(key, value, **kwargs):
-        value["path"] = object()  # what runAndLoadResults does to its outputs
-        return {}
+def test_journal_keeps_the_parameters_as_sent_not_as_the_handler_left_them(server, monkeypatch):
+    def fake_run_and_load(algorithm, parameters, feedback=None, context=None):
+        # processing.runAndLoadResults rewrites output paths in place into
+        # QgsProcessingOutputLayerDefinition objects.
+        parameters["OUTPUT"] = object()
+        return {"OUTPUT": "/o.gpkg"}
 
-    server.set_project_variable = rewrite
-    server._dispatch(
-        {"type": "set_project_variable", "params": {"key": "k", "value": {"path": "/o"}}}
+    fake_processing = MagicMock(runAndLoadResults=fake_run_and_load)
+    monkeypatch.setitem(sys.modules, "processing", fake_processing)
+    monkeypatch.setattr(server, "_output_files_before", lambda alg, params: {})
+    monkeypatch.setattr(server, "_output_failure", lambda alg, declared, stale, fb: None)
+
+    params = {
+        "algorithm": "native:buffer",
+        "parameters": {"INPUT": "roads", "OUTPUT": "/o.gpkg"},
+        "load_results": True,
+    }
+    response = server._dispatch({"type": "execute_processing", "params": params})
+
+    assert response["status"] == "success", response
+    assert params["parameters"] == {"INPUT": "roads", "OUTPUT": "/o.gpkg"}
+    assert server._journal[0]["params"]["parameters"] == {"INPUT": "roads", "OUTPUT": "/o.gpkg"}
+
+
+def test_dispatch_does_not_deepcopy_recorded_params(server, monkeypatch):
+    monkeypatch.setattr(
+        server, "add_features", lambda layer_id, features, **kwargs: {"added": len(features)}
     )
+    payload = {
+        "layer_id": "roads_1",
+        "features": [{"geometry": {"type": "Point", "coordinates": [0.0, 0.0]}, "attributes": {}}],
+    }
 
-    assert server._journal[0]["params"]["value"] == {"path": "/o"}
+    with patch.object(
+        copy, "deepcopy", side_effect=AssertionError("copy.deepcopy must not be called")
+    ):
+        response = server._dispatch({"type": "add_features", "params": payload})
+
+    assert response["status"] == "success"
+    assert server._journal[0]["command"] == "add_features"
+    assert server._journal[0]["params"] == payload
+
+
+def test_journal_evicts_oldest_entries_when_byte_cap_exceeded(server, monkeypatch):
+    monkeypatch.setattr(server, "MAX_JOURNAL_BYTES", 1500)
+    server._record("set_project_variable", {"key": "k1", "value": "a" * 500})
+    server._record("set_project_variable", {"key": "k2", "value": "b" * 500})
+    server._record("set_project_variable", {"key": "k3", "value": "c" * 500})
+
+    keys = [entry["params"]["key"] for entry in server._journal]
+    assert keys == ["k3"]
+    assert server._journal_bytes == sum(entry["bytes"] for entry in server._journal)
+    assert server._journal_bytes <= server.MAX_JOURNAL_BYTES
+    assert server._journal_truncated is True
+
+    exported = server.export_session()
+    assert exported["truncated"] is True
+    assert str(server.MAX_JOURNAL) in exported["note"]
+    assert "1500 bytes" in exported["note"]
+
+
+def test_journal_drops_oversized_single_entry_and_clears_older_entries(server, monkeypatch):
+    monkeypatch.setattr(server, "MAX_JOURNAL_BYTES", 1000)
+    server._record("set_project_variable", {"key": "small", "value": "ok"})
+    assert len(server._journal) == 1
+    assert server._journal_bytes > 0
+
+    server._record("set_project_variable", {"key": "huge", "value": "x" * 2000})
+
+    assert list(server._journal) == []
+    assert server._journal_bytes == 0
+    assert server._journal_truncated is True
+
+
+def test_journal_count_eviction_updates_bytes_and_sets_truncated(server, monkeypatch):
+    monkeypatch.setattr(server, "MAX_JOURNAL", 2)
+    server._record("set_project_variable", {"key": "k1", "value": "v1"})
+    server._record("set_project_variable", {"key": "k2", "value": "v2"})
+    server._record("set_project_variable", {"key": "k3", "value": "v3"})
+
+    assert [entry["params"]["key"] for entry in server._journal] == ["k2", "k3"]
+    assert server._journal_bytes == sum(entry["bytes"] for entry in server._journal)
+    assert server._journal_truncated is True
+
+    exported = server.export_session()
+    assert exported["truncated"] is True
+    assert "32 MiB" in exported["note"]
+
+
+def test_checkpoint_restore_and_export_clear_update_journal_bytes(server):
+    server.iface = MagicMock()
+    server._record("set_project_variable", {"key": "a", "value": "first"})
+    bytes_at_cp = server._journal_bytes
+    checkpoint = server.create_checkpoint(name="cp_bytes")
+
+    server._record("set_project_variable", {"key": "b", "value": "second" * 50})
+    server._record("set_project_variable", {"key": "c", "value": "third" * 50})
+    assert server._journal_bytes > bytes_at_cp
+
+    server.restore_checkpoint(checkpoint["id"])
+    assert [e["params"]["key"] for e in server._journal] == ["a"]
+    assert server._journal_bytes == bytes_at_cp
+
+    server.export_session(clear=True)
+    assert list(server._journal) == []
+    assert server._journal_bytes == 0
+    server.stop()
 
 
 def test_batch_journals_each_command_not_the_batch(server):
