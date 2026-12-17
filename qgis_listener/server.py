@@ -18,6 +18,7 @@ import math
 import secrets
 import shutil
 import socket
+import sys
 import traceback
 from collections import deque
 from typing import ClassVar
@@ -205,8 +206,8 @@ class QgisMCPServer(
         "source": 'uv --directory "{root}" sync',
     }
     # A path is all that is ever interpolated, so anything that could end the
-    # quoting or chain a second command disqualifies it.
-    _PATH_REJECTED: ClassVar[frozenset] = frozenset("\"'`$;&|<>\n\r")
+    # quoting, expand variables/history, or chain a second command disqualifies it.
+    _PATH_REJECTED: ClassVar[frozenset] = frozenset("\"'`$;&|<>%!^\n\r")
 
     @staticmethod
     def _clean_announced(raw, limit):
@@ -233,8 +234,12 @@ class QgisMCPServer(
             return ""
         if "{root}" not in template:
             return template
+        if not isinstance(raw_root, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_root):
+            return ""
         root = self._clean_announced(raw_root, MAX_PATH_LENGTH)
-        if not root or self._PATH_REJECTED & set(root):
+        if not root or self._PATH_REJECTED & set(root) or root.endswith("\\"):
+            return ""
+        if sys.platform != "win32" and "\\" in root:
             return ""
         return template.format(root=root)
 
