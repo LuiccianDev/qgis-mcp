@@ -239,6 +239,18 @@ async def test_compound_refuses_a_misspelled_param_before_sending():
     send.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_compound_layer_list_forwards_include_counts_false():
+    send = AsyncMock(return_value={"layers": [], "total_count": 0, "offset": 0, "limit": 50})
+    mcp = FastMCP("compound-layer-list-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+
+    await mcp._tool_manager.get_tool("layer").fn(
+        ctx=None, action="list", params={"limit": 20, "offset": 5, "include_counts": False}
+    )
+    send.assert_awaited_once_with("get_layers", {"limit": 20, "offset": 5, "include_counts": False})
+
+
 # Placeholder values by parameter name, good enough for every handler to build its
 # payload and reach _send - where the unknown-parameter check runs.
 _LIST_PARAM = re.compile(
@@ -599,3 +611,50 @@ async def test_compound_batch_enforces_limits_and_shared_param_validation():
             await batch_fn(ctx=ctx, action="execute", params={"commands": bad_commands})
 
     send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_compound_raster_exact_stats_forwarding():
+    """layer:get_raster_info and style:set_raster default exact_stats=False and forward True."""
+    send = AsyncMock(return_value={"ok": True})
+    mcp = FastMCP("compound-raster-stats-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+
+    await mcp.call_tool("layer", {"action": "get_raster_info", "params": {"layer_id": "dem"}})
+    assert send.call_args[0][:2] == (
+        "get_raster_info",
+        {"layer_id": "dem", "exact_stats": False},
+    )
+
+    await mcp.call_tool(
+        "layer",
+        {"action": "get_raster_info", "params": {"layer_id": "dem", "exact_stats": True}},
+    )
+    assert send.call_args[0][:2] == (
+        "get_raster_info",
+        {"layer_id": "dem", "exact_stats": True},
+    )
+
+    await mcp.call_tool(
+        "style",
+        {
+            "action": "set_raster",
+            "params": {"layer_id": "dem", "style_type": "singleband_pseudocolor"},
+        },
+    )
+    assert send.call_args[0][0] == "set_raster_style"
+    assert send.call_args[0][1]["exact_stats"] is False
+
+    await mcp.call_tool(
+        "style",
+        {
+            "action": "set_raster",
+            "params": {
+                "layer_id": "dem",
+                "style_type": "multiband_color",
+                "exact_stats": True,
+            },
+        },
+    )
+    assert send.call_args[0][0] == "set_raster_style"
+    assert send.call_args[0][1]["exact_stats"] is True

@@ -11,6 +11,7 @@ import selectors
 import socket
 import threading
 import time
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -290,7 +291,9 @@ def test_misspelled_parameter_is_rejected_not_silently_ignored(server):
 
     assert response["status"] == "error"
     assert "limits" in response["message"]
-    assert "limit, offset" in response["message"], "the accepted names are the hint"
+    assert "ids_only, include_counts, limit, offset" in response["message"], (
+        "the accepted names are the hint"
+    )
     assert "internal" not in response, "a caller mistake, not a plugin defect"
 
 
@@ -1308,7 +1311,11 @@ def test_batch_stops_at_time_budget_and_pumps_qt_events(server, server_module, m
     monkeypatch.setattr(server, "_BATCH_PUMP_INTERVAL", 0.05)
 
     pumps = []
-    monkeypatch.setattr(server_module.QCoreApplication, "processEvents", lambda: pumps.append(1))
+    monkeypatch.setattr(
+        server_module,
+        "QCoreApplication",
+        SimpleNamespace(processEvents=lambda: pumps.append(1)),
+    )
 
     executed = []
 

@@ -29,6 +29,17 @@ async def test_get_layers_passes_pagination(mock_connection):
 
 
 @pytest.mark.asyncio
+async def test_get_layers_forwards_include_counts_false(mock_connection):
+    mock_connection.returns({"layers": [], "total_count": 0, "offset": 0, "limit": 50})
+
+    ctx = make_ctx()
+    await srv.get_layers(ctx, include_counts=False)
+    mock_connection.send_command.assert_called_once_with(
+        "get_layers", {"limit": 50, "offset": 0, "include_counts": False}, timeout=30
+    )
+
+
+@pytest.mark.asyncio
 async def test_get_layer_features_refuses_a_limit_above_the_max(mock_connection):
     """It was clamped to 50 unseen, so 50 features read as all 100 asked for."""
     with pytest.raises(ToolError, match="less than or equal to 50"):
@@ -1327,6 +1338,32 @@ async def test_set_raster_style_defaults(mock_connection):
     assert params["color_ramp"] == "Viridis"
     # Unset bounds must stay None so the plugin falls back to band statistics.
     assert params["min_value"] is None and params["max_value"] is None
+    assert params["exact_stats"] is False
+
+
+@pytest.mark.asyncio
+async def test_set_raster_style_exact_stats_forwarded(mock_connection):
+    mock_connection.returns({"ok": True})
+    await srv.set_raster_style(
+        make_ctx(), layer_id="dem", style_type="singleband_gray", exact_stats=True
+    )
+    params = mock_connection.send_command.call_args[0][1]
+    assert params["exact_stats"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_raster_info_exact_stats_default_and_override(mock_connection):
+    mock_connection.returns({"width": 100, "height": 100, "stats_approximate": True, "bands": []})
+    await srv.get_raster_info(make_ctx(), layer_id="dem")
+    mock_connection.send_command.assert_called_with(
+        "get_raster_info", {"layer_id": "dem", "exact_stats": False}, timeout=30
+    )
+
+    mock_connection.returns({"width": 100, "height": 100, "stats_approximate": False, "bands": []})
+    await srv.get_raster_info(make_ctx(), layer_id="dem", exact_stats=True)
+    mock_connection.send_command.assert_called_with(
+        "get_raster_info", {"layer_id": "dem", "exact_stats": True}, timeout=30
+    )
 
 
 @pytest.mark.asyncio

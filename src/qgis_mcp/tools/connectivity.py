@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sys
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -9,11 +10,6 @@ from mcp.types import ToolAnnotations
 from qgis_mcp.tools.base import BaseToolset, Context
 
 _IDENTITY_TIMEOUT = 5  # seconds; listing must stay quick even if one QGIS is busy
-
-
-async def _no_identity() -> dict[str, Any]:
-    """Identity placeholder for an instance that is not reachable."""
-    return {}
 
 
 class ConnectivityToolset(BaseToolset):
@@ -84,33 +80,31 @@ class ConnectivityToolset(BaseToolset):
         )
         async def list_qgis_instances(ctx: Context) -> dict[str, Any]:
             instances = get_instances()
-            reachable = await asyncio.gather(
-                *(
-                    asyncio.to_thread(_probe_instance, name, host, port)
-                    for name, (host, port) in instances.items()
-                )
-            )
-            import sys
-
             server_mod = sys.modules.get("qgis_mcp.server")
             identity_fn = getattr(server_mod, "_instance_identity", identity_method)
-            identities = await asyncio.gather(
-                *(
-                    identity_fn(name) if ok else _no_identity()
-                    for name, ok in zip(instances, reachable, strict=True)
-                )
-            )
-            entries = []
-            for (name, (host, port)), ok, identity in zip(
-                instances.items(), reachable, identities, strict=True
-            ):
-                entry = {"name": name, "host": host, "port": port, "reachable": ok, **identity}
+
+            async def _discover(name: str, host: str, port: int) -> dict[str, Any]:
+                ok = await asyncio.to_thread(_probe_instance, name, host, port)
+                identity = await identity_fn(name) if ok else {}
+                entry: dict[str, Any] = {
+                    "name": name,
+                    "host": host,
+                    "port": port,
+                    "reachable": ok,
+                    **identity,
+                }
                 if ok and not identity:
                     entry["note"] = (
                         "Accepted the connection but did not answer as QGIS: it may be busy, "
                         "or another program holds this port."
                     )
-                entries.append(entry)
+                return entry
+
+            entries = list(
+                await asyncio.gather(
+                    *(_discover(name, host, port) for name, (host, port) in instances.items())
+                )
+            )
             return {
                 "instances": entries,
                 "implicit_instance": implicit_instance(instances),

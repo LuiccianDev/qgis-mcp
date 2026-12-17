@@ -6,8 +6,10 @@ _probe_instance shortcut that read a pooled socket instead of the peer, and the
 missing connect timeout that let a routable-but-dead host stall for minutes.
 """
 
+import asyncio
 import os
 import socket
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -135,6 +137,63 @@ async def test_identity_does_not_retry():
         await srv.list_qgis_instances(make_ctx())
 
     assert send.await_args.kwargs["retries"] == 1
+
+
+@pytest.mark.asyncio
+async def test_listing_pipelines_identity_without_waiting_for_slow_probe():
+    """A live instance must start its identity lookup before a slow probe times out."""
+    slow_probe_delay = 0.30
+    identity_delay = 0.20
+    events: list[str] = []
+
+    def fake_probe(name: str, host: str, port: int) -> bool:
+        if name == "slow":
+            time.sleep(slow_probe_delay)
+            events.append("slow_probe_end")
+            return False
+        events.append("live_probe_end")
+        return True
+
+    async def fake_identity(name: str) -> dict[str, object]:
+        assert name == "live"
+        events.append("identity_start")
+        await asyncio.sleep(identity_delay)
+        events.append("identity_end")
+        return {"qgis_version": "4.0.2-Norrköping", "pid": 4242}
+
+    with (
+        patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "slow=9877,live=9876"}, clear=True),
+        patch("qgis_mcp.server._probe_instance", side_effect=fake_probe),
+        patch("qgis_mcp.server._instance_identity", side_effect=fake_identity),
+    ):
+        t0 = time.perf_counter()
+        result = await srv.list_qgis_instances(make_ctx())
+        elapsed = time.perf_counter() - t0
+
+    assert events.index("identity_start") < events.index("slow_probe_end"), (
+        f"live identity waited for slow probe: {events}"
+    )
+    # Sequential barriers would take >= slow_probe_delay + identity_delay (0.50s);
+    # pipelining overlaps them so wall-clock time stays near slow_probe_delay (0.30s).
+    assert elapsed < slow_probe_delay + identity_delay * 0.75, (
+        f"expected pipelined runtime near {slow_probe_delay:.2f}s, took {elapsed:.3f}s"
+    )
+    # Configured order is preserved even though 'live' finished before 'slow'.
+    assert result == {
+        "instances": [
+            {"name": "slow", "host": "localhost", "port": 9877, "reachable": False},
+            {
+                "name": "live",
+                "host": "localhost",
+                "port": 9876,
+                "reachable": True,
+                "qgis_version": "4.0.2-Norrköping",
+                "pid": 4242,
+            },
+        ],
+        "implicit_instance": "slow",
+        "count": 2,
+    }
 
 
 def test_retries_override_beats_the_cold_start_schedule(cold_start):
