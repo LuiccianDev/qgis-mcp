@@ -14,6 +14,7 @@ import socket
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -227,6 +228,9 @@ _CONNECTION_TTL: float = 5.0  # seconds between getpeername() validations
 # separate sockets and must not serialize against each other.
 _qgis_locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()  # guards creation of entries in _qgis_locks
+_async_instance_locks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
 
 
 def _get_instance_lock(instance: str) -> threading.Lock:
@@ -237,6 +241,25 @@ def _get_instance_lock(instance: str) -> threading.Lock:
             lock = threading.Lock()
             _qgis_locks[instance] = lock
         return lock
+
+
+def _get_async_instance_lock(instance: str) -> asyncio.Lock:
+    """Return the per-event-loop asyncio.Lock for *instance*, creating it on first use."""
+    loop = asyncio.get_running_loop()
+    locks = _async_instance_locks.setdefault(loop, {})
+    lock = locks.get(instance)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[instance] = lock
+    return lock
+
+
+def _resolve_async_lock_key(instance: str | None) -> str:
+    """Resolve the async lock key without rejecting unknown explicit names early."""
+    if instance is not None:
+        return instance
+    instances = get_instances()
+    return implicit_instance(instances) if instances else DEFAULT_INSTANCE
 
 
 def get_qgis_connection(instance: str = DEFAULT_INSTANCE) -> QgisMCPClient:
@@ -333,13 +356,67 @@ def _is_refusal(exc: Exception) -> bool:
     )
 
 
-def _retry_schedule(retries: int | None) -> tuple[int, list[float]]:
+def _retry_schedule(retries: int | None) -> tuple[int, tuple[float, ...]]:
     """Return (attempts, delays) for a send: see _send_sync for the reasoning."""
     if retries is not None:
         return max(1, retries), _RETRY_DELAYS
     if _first_connected:
         return _MAX_RETRIES, _RETRY_DELAYS
     return _FIRST_CONNECT_RETRIES, _FIRST_CONNECT_DELAYS
+
+
+def _retry_delay_or_raise(
+    exc: Exception,
+    command_type: str,
+    name: str,
+    attempt: int,
+    max_retries: int,
+    delays: tuple[float, ...],
+    *,
+    log_terminal: bool = True,
+) -> float:
+    """Return the backoff delay before the next retry, or re-raise *exc*."""
+    if isinstance(exc, CommandTimeout):
+        # QGIS has the command and is still working on it; only the
+        # response was abandoned. Retrying would run it a second
+        # time: the layer added twice, the file written twice. A slow
+        # *connect* is a plain ConnectionError from
+        # get_qgis_connection() and does keep its retries.
+        if log_terminal:
+            logger.warning(
+                "Command %r timed out on instance %r - not retrying (%s)",
+                command_type,
+                name,
+                exc,
+            )
+        raise exc
+    if _first_connected and _is_refusal(exc):
+        # The host answered: nothing is listening on that port. Another
+        # instance has already connected, so this is a closed QGIS
+        # window rather than a slow start, and retrying only repeats
+        # the OS's ~2s refusal latency. Fail on the first attempt.
+        if log_terminal:
+            logger.warning("Instance %r refused the connection - not retrying (%s)", name, exc)
+        raise exc
+    if attempt < max_retries - 1:
+        delay = delays[min(attempt, len(delays) - 1)]
+        logger.warning(
+            "Connection error on instance %r (%s), retrying in %.1fs (attempt %d/%d)",
+            name,
+            exc,
+            delay,
+            attempt + 1,
+            max_retries,
+        )
+        return delay
+    if log_terminal:
+        logger.error(
+            "Connection to instance %r failed after %d attempts: %s",
+            name,
+            max_retries,
+            exc,
+        )
+    raise exc
 
 
 def _handle_send_error(
@@ -352,45 +429,16 @@ def _handle_send_error(
 ) -> None:
     """Handle socket/timeout errors inside _send_sync: wait before retry or re-raise."""
     _invalidate_connection(name)
-    if isinstance(exc, CommandTimeout):
-        # QGIS has the command and is still working on it; only the
-        # response was abandoned. Retrying would run it a second
-        # time: the layer added twice, the file written twice. A slow
-        # *connect* is a plain ConnectionError from
-        # get_qgis_connection() and does keep its retries.
-        logger.warning(
-            "Command %r timed out on instance %r - not retrying (%s)",
-            command_type,
-            name,
-            exc,
-        )
-        raise exc
-    if _first_connected and _is_refusal(exc):
-        # The host answered: nothing is listening on that port. Another
-        # instance has already connected, so this is a closed QGIS
-        # window rather than a slow start, and retrying only repeats
-        # the OS's ~2s refusal latency. Fail on the first attempt.
-        logger.warning("Instance %r refused the connection - not retrying (%s)", name, exc)
-        raise exc
-    if attempt < max_retries - 1:
-        delay = delays[min(attempt, len(delays) - 1)]
-        logger.warning(
-            "Connection error on instance %r (%s), retrying in %.1fs (attempt %d/%d)",
-            name,
-            exc,
-            delay,
-            attempt + 1,
-            max_retries,
-        )
-        time.sleep(delay)
-    else:
-        logger.error(
-            "Connection to instance %r failed after %d attempts: %s",
-            name,
-            max_retries,
-            exc,
-        )
-        raise exc
+    delay = _retry_delay_or_raise(
+        exc,
+        command_type,
+        name,
+        attempt,
+        max_retries,
+        delays,
+        log_terminal=max_retries > 1,
+    )
+    time.sleep(delay)
 
 
 def _http_unauth_allowed() -> bool:
@@ -484,9 +532,24 @@ async def _send(
     instance: str | None = None,
     retries: int | None = None,
 ) -> dict:
-    """Send a command via asyncio.to_thread to avoid blocking the event loop."""
+    """Send a command via asyncio.to_thread, serialized per instance on the event loop."""
     try:
-        return await asyncio.to_thread(_send_sync, command_type, params, timeout, instance, retries)
+        lock_key = _resolve_async_lock_key(instance)
+        async with _get_async_instance_lock(lock_key):
+            last_exc: Exception | None = None
+            max_retries, delays = _retry_schedule(retries)
+            for attempt in range(max_retries):
+                try:
+                    return await asyncio.to_thread(
+                        _send_sync, command_type, params, timeout, instance, 1
+                    )
+                except _CONNECTION_ERRORS as exc:
+                    last_exc = exc
+                    delay = _retry_delay_or_raise(
+                        exc, command_type, lock_key, attempt, max_retries, delays
+                    )
+                    await asyncio.sleep(delay)
+            raise last_exc  # type: ignore[misc]  # unreachable, but satisfies type checker
     except ToolError:
         raise
     except Exception as exc:
