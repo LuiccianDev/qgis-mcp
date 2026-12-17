@@ -1,3 +1,8 @@
+import os
+import stat
+import sys
+from pathlib import Path
+
 import pytest
 
 from qgis_mcp import token_store
@@ -40,3 +45,52 @@ def test_read_token_survives_an_unresolvable_home(monkeypatch):
 
     monkeypatch.setattr(token_store, "_config_root", no_home)
     assert token_store.read_token() is None
+
+
+def test_token_directory_is_private_on_posix(store):
+    if sys.platform == "win32":
+        pytest.skip("POSIX permissions")
+    old_umask = os.umask(0o022)
+    try:
+        token_file = Path(store.write_token("marker_token_fresh"))
+        assert stat.S_IMODE(os.stat(token_file.parent).st_mode) == 0o700
+
+        os.chmod(token_file.parent, 0o755)  # noqa: S103 - test tightening broad mode
+        store.write_token("marker_token_tighten")
+        assert stat.S_IMODE(os.stat(token_file.parent).st_mode) == 0o700
+    finally:
+        os.umask(old_umask)
+
+
+def test_preexisting_tmp_file_does_not_relax_token_permissions_on_posix(store):
+    if sys.platform == "win32":
+        pytest.skip("POSIX permissions")
+    old_umask = os.umask(0o022)
+    try:
+        target_path = Path(store.token_path())
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = Path(f"{target_path}.tmp")
+        tmp_path.write_text("stale", encoding="utf-8")
+        os.chmod(tmp_path, 0o644)
+
+        store.write_token("marker_token_perm_check")
+        assert stat.S_IMODE(os.stat(target_path).st_mode) == 0o600
+        assert store.read_token() == "marker_token_perm_check"
+    finally:
+        os.umask(old_umask)
+
+
+def test_preexisting_tmp_symlink_is_not_followed_on_posix(store, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("POSIX permissions")
+    canary = tmp_path / "canary.txt"
+    canary.write_text("untouched", encoding="utf-8")
+
+    target_path = Path(store.token_path())
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(canary, Path(f"{target_path}.tmp"))
+
+    store.write_token("marker_token_symlink_check")
+    assert canary.read_text(encoding="utf-8") == "untouched"
+    assert store.read_token() == "marker_token_symlink_check"
+    assert stat.S_IMODE(os.stat(target_path).st_mode) == 0o600
