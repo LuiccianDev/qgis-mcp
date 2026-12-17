@@ -401,8 +401,13 @@ class QgisMCPServer(
         flushed by :meth:`_flush_outbound` on the next tick.
         """
         try:
-            payload = json.dumps(_json_safe(response))
-        except (TypeError, ValueError) as e:
+            try:
+                payload = json.dumps(response, allow_nan=False)
+            except ValueError as exc:
+                if "Circular reference" in str(exc):
+                    raise
+                payload = json.dumps(_json_safe(response), allow_nan=False)
+        except (TypeError, ValueError, RecursionError) as e:
             # A handler returned something json cannot encode. This runs outside
             # _dispatch's try, so letting it propagate would drop the connection
             # instead of answering. The fallback dict is always encodable.
