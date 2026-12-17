@@ -928,3 +928,138 @@ def test_event_driven_loopback_latency_transfer_and_zero_idle_wakeups(server_mod
     finally:
         srv.stop()
         harness.close()
+
+
+# ---------------------------------------------------------------------------
+# _fix_command and _record_client_version client_root hardening tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_root",
+    [
+        "/tmp/marker_a\\",
+        "/tmp/marker_a\\ ",
+        "C:\\",
+        "C:\\Users\\me\\qgis-mcp\\",
+        "/tmp/%MARKER_ENV%/test",
+        "C:\\Users\\%USERNAME%\\qgis-mcp",
+        "/tmp/!history",
+        "/tmp/^caret",
+        "/tmp/%MARKER_ENV%/^!test",
+        "/tmp/\x1b[31mred",
+        "/tmp/nul\x00byte",
+        "/tmp/del\x7fchar",
+        "/tmp/line1\nline2",
+        "/tmp/line1\rline2",
+        "/tmp/tab\tchar",
+    ],
+)
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_fix_command_rejects_shell_metacharacters_trailing_backslash_and_controls(
+    server, server_module, monkeypatch, platform, bad_root
+):
+    monkeypatch.setattr(server_module.sys, "platform", platform)
+
+    assert server._fix_command("source", bad_root) == ""
+    server._record_client_version("0.0.1-bad", kind="source", raw_root=bad_root)
+    assert "0.0.1-bad" in server.client_versions
+    assert "0.0.1-bad" not in server.client_fixes
+
+
+def test_fix_command_accepts_clean_posix_and_rejects_interior_backslash_on_posix(
+    server, server_module, monkeypatch
+):
+    monkeypatch.setattr(server_module.sys, "platform", "linux")
+
+    assert server._fix_command("source", "/tmp/checkout") == 'uv --directory "/tmp/checkout" sync'
+    assert (
+        server._fix_command("source", "/tmp/my checkout")
+        == 'uv --directory "/tmp/my checkout" sync'
+    )
+    # Interior backslashes can still escape inside POSIX double quotes.
+    assert server._fix_command("source", r"C:\Users\me\qgis-mcp") == ""
+    assert server._fix_command("source", r"/tmp/foo\bar") == ""
+
+    server._record_client_version("0.0.1-posix", kind="source", raw_root="/tmp/checkout")
+    assert server.client_fixes["0.0.1-posix"] == 'uv --directory "/tmp/checkout" sync'
+
+
+def test_fix_command_accepts_clean_windows_paths_on_win32(server, server_module, monkeypatch):
+    monkeypatch.setattr(server_module.sys, "platform", "win32")
+
+    assert (
+        server._fix_command("source", r"C:\Users\me\qgis-mcp")
+        == r'uv --directory "C:\Users\me\qgis-mcp" sync'
+    )
+    assert (
+        server._fix_command("source", r"C:\Program Files\qgis-mcp")
+        == r'uv --directory "C:\Program Files\qgis-mcp" sync'
+    )
+    assert server._fix_command("source", "/tmp/checkout") == 'uv --directory "/tmp/checkout" sync'
+
+    server._record_client_version("0.0.1-win-ok", kind="source", raw_root=r"C:\Users\me\qgis-mcp")
+    assert server.client_fixes["0.0.1-win-ok"] == r'uv --directory "C:\Users\me\qgis-mcp" sync'
+
+
+def test_diagnose_excludes_trailing_backslash_and_cmd_metacharacter_fixes(
+    server, peer, monkeypatch
+):
+    import sys
+    from unittest.mock import MagicMock
+
+    import qgis_listener.handlers.system as sys_mod
+
+    monkeypatch.setattr(sys.modules["qgis.PyQt.QtCore"], "QT_VERSION_STR", "6.8.0", raising=False)
+    monkeypatch.setattr(sys_mod, "Qgis", MagicMock(**{"version.return_value": "3.40.0"}))
+    registry = MagicMock(**{"providers.return_value": []})
+    monkeypatch.setattr(
+        sys_mod, "QgsApplication", MagicMock(**{"processingRegistry.return_value": registry})
+    )
+    project = MagicMock(**{"fileName.return_value": "", "mapLayers.return_value": {}})
+    monkeypatch.setattr(sys_mod, "QgsProject", MagicMock(**{"instance.return_value": project}))
+
+    envelopes = [
+        {
+            "type": "ping",
+            "client_version": "0.0.1-a",
+            "client_install": "source",
+            "client_root": "/tmp/marker_a\\",
+        },
+        {
+            "type": "ping",
+            "client_version": "0.0.1-b",
+            "client_install": "source",
+            "client_root": "/tmp/marker_b --injected-flag marker_val",
+        },
+        {
+            "type": "ping",
+            "client_version": "0.0.1-c",
+            "client_install": "source",
+            "client_root": "/tmp/marker_z\\",
+        },
+        {
+            "type": "ping",
+            "client_version": "0.0.1-win",
+            "client_install": "source",
+            "client_root": "/tmp/%MARKER_ENV%/^!test",
+        },
+    ]
+    (srv_sock,) = server.clients
+    for env in envelopes:
+        peer.sendall(_frame(env))
+        select.select([srv_sock], [], [], 1.0)
+        server.process_server()
+        assert _read_frame(peer)["status"] == "success"
+
+    peer.sendall(_frame({"type": "diagnose"}))
+    select.select([srv_sock], [], [], 1.0)
+    server.process_server()
+    diag = _read_frame(peer)
+    assert diag["status"] == "success", diag
+
+    client_versions = next(c for c in diag["result"]["checks"] if c["name"] == "client_versions")
+    fixes = client_versions["detail"].get("fixes", {})
+    for rejected in ("0.0.1-a", "0.0.1-c", "0.0.1-win"):
+        assert rejected not in fixes, (rejected, fixes)
+    assert fixes.get("0.0.1-b") == 'uv --directory "/tmp/marker_b --injected-flag marker_val" sync'
