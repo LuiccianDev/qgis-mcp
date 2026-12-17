@@ -228,7 +228,7 @@ class SystemHandlers:
     @command
     def execute_code(self, code, timeout=None, **kwargs):
         QgsMessageLog.logMessage(f"Executing code ({len(code)} chars)", self.LOG_TAG, MSG_INFO)
-        budget = self._CODE_TIMEOUT if timeout is None else float(timeout)
+        budget = self._parse_timeout(timeout, self._CODE_TIMEOUT)
         started = time.monotonic()
         stdout_capture = io.StringIO()
         stderr_capture = io.StringIO()

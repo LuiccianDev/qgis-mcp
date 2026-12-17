@@ -563,3 +563,101 @@ class TestSettingKeyParams:
             params={"key": "qgis/sketching/sketching_enabled"},
         )
         assert ok.type == "get_setting"
+
+
+class TestFiniteFloatAndRangeValidation:
+    """Tests for finite float rejection, bbox ordering, and practical bounds."""
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), "nan", "inf"])
+    def test_all_float_models_reject_non_finite_values(self, bad):
+        from qgis_mcp.validation import (
+            CanvasExtentParams,
+            LayoutGridParams,
+            UpdateLayoutItemParams,
+        )
+
+        with pytest.raises(ValidationError):
+            CoordinatePoint(x=bad, y=0.0)
+        with pytest.raises(ValidationError):
+            CoordinatePoint(x=0.0, y=bad)
+        with pytest.raises(ValidationError):
+            CoordinateBbox(xmin=bad, ymin=0.0, xmax=1.0, ymax=1.0)
+        with pytest.raises(ValidationError):
+            CanvasExtentParams(xmin=0.0, ymin=bad, xmax=1.0, ymax=1.0)
+        with pytest.raises(ValidationError):
+            CanvasScaleParams(scale=bad)
+        with pytest.raises(ValidationError):
+            CanvasScaleParams(rotation=bad)
+        with pytest.raises(ValidationError):
+            LayerStyleParams(opacity=bad)
+        with pytest.raises(ValidationError):
+            LayerStyleParams(size=bad)
+        with pytest.raises(ValidationError):
+            Screenshot3DParams(pitch=bad)
+        with pytest.raises(ValidationError):
+            Screenshot3DParams(distance=bad)
+        with pytest.raises(ValidationError):
+            Screenshot3DParams(heading=bad)
+        with pytest.raises(ValidationError):
+            LayoutGridParams(layout_name="Map1", interval_x=bad)
+        with pytest.raises(ValidationError):
+            LayoutGridParams(layout_name="Map1", interval_y=bad)
+        with pytest.raises(ValidationError):
+            UpdateLayoutItemParams(layout_name="Map1", item_id="i1", x=bad)
+        with pytest.raises(ValidationError):
+            UpdateLayoutItemParams(layout_name="Map1", item_id="i1", y=bad)
+        with pytest.raises(ValidationError):
+            UpdateLayoutItemParams(layout_name="Map1", item_id="i1", width=bad)
+        with pytest.raises(ValidationError):
+            UpdateLayoutItemParams(layout_name="Map1", item_id="i1", height=bad)
+
+    def test_bbox_and_canvas_extent_reject_inverted_y_but_allow_antimeridian_and_large_coords(self):
+        from qgis_mcp.validation import CanvasExtentParams
+
+        with pytest.raises(ValidationError, match="ymin"):
+            CoordinateBbox(xmin=0, ymin=10, xmax=10, ymax=5)
+        with pytest.raises(ValidationError, match="ymin"):
+            CanvasExtentParams(xmin=0, ymin=10, xmax=10, ymax=5)
+
+        antimeridian = CoordinateBbox(xmin=170, ymin=-10, xmax=-170, ymax=10)
+        assert antimeridian.xmin > antimeridian.xmax
+
+        canvas_antimeridian = CanvasExtentParams(xmin=170, ymin=-10, xmax=-170, ymax=10)
+        assert canvas_antimeridian.xmin > canvas_antimeridian.xmax
+
+        projected = CoordinateBbox(
+            xmin=-20037508.34, ymin=-20037508.34, xmax=20037508.34, ymax=20037508.34
+        )
+        assert projected.xmax == pytest.approx(20037508.34)
+
+    def test_layout_grid_rejects_near_zero_and_extreme_intervals(self):
+        from qgis_mcp.validation import LayoutGridParams
+
+        assert (
+            LayoutGridParams(layout_name="Map1", interval_x=1e-6, interval_y=1e6).interval_x == 1e-6
+        )
+        for bad in (1e-12, 1e-9, 0.0, -1.0, 1e12):
+            with pytest.raises(ValidationError):
+                LayoutGridParams(layout_name="Map1", interval_x=bad)
+            with pytest.raises(ValidationError):
+                LayoutGridParams(layout_name="Map1", interval_y=bad)
+
+    def test_3d_distance_and_layout_item_dimensions_enforce_practical_bounds(self):
+        from qgis_mcp.validation import UpdateLayoutItemParams
+
+        assert Screenshot3DParams(distance=0.01).distance == 0.01
+        assert Screenshot3DParams(distance=1e8).distance == 1e8
+        for bad_dist in (0.0, 1e-6, 1e9):
+            with pytest.raises(ValidationError):
+                Screenshot3DParams(distance=bad_dist)
+
+        for bad_pos in (-200000.0, 200000.0):
+            with pytest.raises(ValidationError):
+                UpdateLayoutItemParams(layout_name="Map1", item_id="i1", x=bad_pos)
+            with pytest.raises(ValidationError):
+                UpdateLayoutItemParams(layout_name="Map1", item_id="i1", y=bad_pos)
+        for bad_dim in (0.0, 0.01, 200000.0):
+            with pytest.raises(ValidationError):
+                UpdateLayoutItemParams(layout_name="Map1", item_id="i1", width=bad_dim)
+            with pytest.raises(ValidationError):
+                UpdateLayoutItemParams(layout_name="Map1", item_id="i1", height=bad_dim)

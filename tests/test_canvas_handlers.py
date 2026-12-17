@@ -204,3 +204,63 @@ def test_add_layout_scalebar_applies_width_and_height(plugin_handlers, monkeypat
 
     Server().add_layout_scalebar("Map1", x=10, y=20, width=95, height=25)
     fake_bar.attemptResize.assert_called_once_with(("size", 95, 25))
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), "nan", "inf", "-inf"])
+def test_canvas_handlers_reject_non_finite_floats_and_strings(
+    canvas_module, plugin_handlers, monkeypatch, bad
+):
+    monkeypatch.setattr(canvas_module, "QgsProject", MagicMock())
+    command_error = plugin_handlers.base.CommandError
+
+    class Server(canvas_module.CanvasHandlers, plugin_handlers.base.HandlerBase):
+        iface = MagicMock()
+
+    srv = Server()
+
+    with pytest.raises(command_error, match="extent"):
+        srv.set_canvas_extent(bad, 0, 10, 10)
+    with pytest.raises(command_error, match="scale"):
+        srv.set_canvas_scale(scale=bad)
+    with pytest.raises(command_error, match="rotation"):
+        srv.set_canvas_scale(rotation=bad)
+    with pytest.raises(command_error, match="pitch"):
+        srv.get_3d_screenshot(pitch=bad)
+    with pytest.raises(command_error, match="heading"):
+        srv.get_3d_screenshot(heading=bad)
+    with pytest.raises(command_error, match="distance"):
+        srv.get_3d_screenshot(distance=bad)
+    with pytest.raises(command_error, match="bbox"):
+        srv.transform_coordinates(
+            "EPSG:4326",
+            "EPSG:3857",
+            bbox={"xmin": bad, "ymin": 0, "xmax": 10, "ymax": 10},
+        )
+
+
+def test_canvas_extent_and_transform_allow_antimeridian_and_reject_inverted_y(
+    canvas_module, plugin_handlers, monkeypatch
+):
+    monkeypatch.setattr(canvas_module, "QgsProject", MagicMock())
+    monkeypatch.setattr(canvas_module, "QgsRectangle", lambda *a: MagicMock())
+    command_error = plugin_handlers.base.CommandError
+
+    class Server(canvas_module.CanvasHandlers, plugin_handlers.base.HandlerBase):
+        iface = MagicMock()
+
+    srv = Server()
+
+    with pytest.raises(command_error, match="ymin <= ymax"):
+        srv.set_canvas_extent(0, 10, 10, 5)
+    with pytest.raises(command_error, match="ymin <= ymax"):
+        srv.transform_coordinates(
+            "EPSG:4326",
+            "EPSG:3857",
+            bbox={"xmin": 0, "ymin": 10, "xmax": 10, "ymax": 5},
+        )
+
+    # Antimeridian crossing (xmin > xmax) and large projected coordinates remain accepted.
+    res = srv.set_canvas_extent(170, -10, -170, 10)
+    assert "extent" in res
+    res_proj = srv.set_canvas_extent(-20037508.34, -20037508.34, 20037508.34, 20037508.34)
+    assert "extent" in res_proj

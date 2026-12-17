@@ -75,6 +75,11 @@ POLL_INTERVAL_MS = 25
 AUTH_FAILED_MESSAGE = "Authentication failed: missing or invalid token"
 
 
+def _reject_non_finite_json(token):
+    """Reject non-standard JSON constants (NaN, Infinity, -Infinity) on inbound requests."""
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token}")
+
+
 def _json_safe(value):
     """Replace non-finite floats with None so responses stay valid JSON.
 
@@ -687,8 +692,11 @@ class QgisMCPServer(
         frames must not be processed.
         """
         try:
-            request = json.loads(msg_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            request = json.loads(
+                msg_bytes.decode("utf-8"),
+                parse_constant=_reject_non_finite_json,
+            )
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
             QgsMessageLog.logMessage(f"Malformed request: {e!s}", self.LOG_TAG, MSG_WARNING)
             self._send_response(client_sock, {"status": "error", "message": f"Invalid JSON: {e!s}"})
             return True

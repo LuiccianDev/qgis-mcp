@@ -44,6 +44,9 @@ class CanvasHandlers:
 
     @command
     def set_canvas_extent(self, xmin, ymin, xmax, ymax, crs=None, **kwargs):
+        xmin, ymin, xmax, ymax = self._parse_extent(
+            xmin, ymin, xmax, ymax, allow_antimeridian=True, allow_degenerate=True, label="extent"
+        )
         canvas = self._canvas()
         rect = QgsRectangle(xmin, ymin, xmax, ymax)
         dst_crs = canvas.mapSettings().destinationCrs()
@@ -237,6 +240,12 @@ class CanvasHandlers:
         """
         view_index = int(view_index)
         dpi = max(10, min(int(dpi), 600))  # clamp: bound render cost / memory use
+        if pitch is not None:
+            pitch = self._parse_finite_float(pitch, "pitch", min_value=-90.0, max_value=90.0)
+        if heading is not None:
+            heading = self._parse_finite_float(heading, "heading")
+        if distance is not None:
+            distance = self._parse_finite_float(distance, "distance", min_value=0.01, max_value=1e8)
         try:
             from qgis._3d import Qgs3DMapSettings
         except ImportError as e:
@@ -264,11 +273,11 @@ class CanvasHandlers:
         # Optional camera overrides - applied only to this captured copy, so the
         # live 3D view is left untouched.
         if pitch is not None:
-            pose.setPitchAngle(max(0.0, min(float(pitch), 90.0)))
+            pose.setPitchAngle(max(0.0, min(pitch, 90.0)))
         if heading is not None:
-            pose.setHeadingAngle(float(heading) % 360.0)
-        if distance is not None and float(distance) > 0:
-            pose.setDistanceFromCenterPoint(float(distance))
+            pose.setHeadingAngle(heading % 360.0)
+        if distance is not None:
+            pose.setDistanceFromCenterPoint(distance)
 
         # Match the output image to the 3D view's aspect ratio.
         size = canvas3d.size()
@@ -315,8 +324,17 @@ class CanvasHandlers:
                 transformed.append({"x": pt.x(), "y": pt.y()})
             result["points"] = transformed
 
-        if bbox:
-            rect = QgsRectangle(bbox["xmin"], bbox["ymin"], bbox["xmax"], bbox["ymax"])
+        if bbox is not None:
+            if not isinstance(bbox, dict):
+                raise CommandError("Invalid bbox: expected a dict with xmin, ymin, xmax, ymax")
+            try:
+                raw_bounds = (bbox["xmin"], bbox["ymin"], bbox["xmax"], bbox["ymax"])
+            except KeyError as exc:
+                raise CommandError(f"Invalid bbox: missing {exc}") from exc
+            xmin, ymin, xmax, ymax = self._parse_extent(
+                *raw_bounds, allow_antimeridian=True, allow_degenerate=True, label="bbox"
+            )
+            rect = QgsRectangle(xmin, ymin, xmax, ymax)
             # Without the crossover handling a box spanning 180 deg came back
             # spanning the other ~350 deg of longitude. With it, a crossing box
             # comes back with xmin > xmax, which is flagged rather than hidden.
@@ -341,6 +359,12 @@ class CanvasHandlers:
     @command
     def set_canvas_scale(self, scale=None, rotation=None, **kwargs):
         """Set map canvas scale and/or rotation."""
+        if scale is not None:
+            scale = self._parse_finite_float(
+                scale, "scale", min_value=0.0, max_value=100000000.0, strict_min=True
+            )
+        if rotation is not None:
+            rotation = self._parse_finite_float(rotation, "rotation")
         canvas = self._canvas()
         if scale is not None:
             canvas.zoomScale(scale)

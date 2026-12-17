@@ -212,6 +212,80 @@ class HandlerBase:
             raise CommandError("Map canvas is not available")
         return canvas
 
+    _MAX_TIMEOUT = 600.0
+
+    @staticmethod
+    def _parse_finite_float(
+        value,
+        label="value",
+        min_value=None,
+        max_value=None,
+        strict_min=False,
+        strict_max=False,
+    ):
+        """Parse *value* as a finite float within optional bounds, or raise CommandError."""
+        if isinstance(value, bool):
+            raise CommandError(f"{label} must be a finite number, got {value!r}")
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError) as exc:
+            raise CommandError(f"{label} must be a finite number, got {value!r}") from exc
+        if not math.isfinite(parsed):
+            raise CommandError(f"{label} must be finite, got {value!r}")
+        if min_value is not None:
+            if strict_min and parsed <= min_value:
+                raise CommandError(f"{label} must be greater than {min_value}, got {value!r}")
+            if not strict_min and parsed < min_value:
+                raise CommandError(f"{label} must be at least {min_value}, got {value!r}")
+        if max_value is not None:
+            if strict_max and parsed >= max_value:
+                raise CommandError(f"{label} must be less than {max_value}, got {value!r}")
+            if not strict_max and parsed > max_value:
+                raise CommandError(f"{label} must be at most {max_value}, got {value!r}")
+        return parsed
+
+    @classmethod
+    def _parse_timeout(cls, timeout, default, max_timeout=None, label="timeout"):
+        """Validate an optional execution timeout as a finite positive bounded budget."""
+        if timeout is None:
+            return float(default)
+        cap = cls._MAX_TIMEOUT if max_timeout is None else max_timeout
+        return cls._parse_finite_float(
+            timeout,
+            label=label,
+            min_value=0.0,
+            max_value=cap,
+            strict_min=True,
+        )
+
+    @classmethod
+    def _parse_extent(
+        cls,
+        xmin,
+        ymin,
+        xmax,
+        ymax,
+        allow_antimeridian=False,
+        allow_degenerate=False,
+        label="extent",
+    ):
+        """Validate finite extent bounds and ordering, or raise CommandError."""
+        x0 = cls._parse_finite_float(xmin, label=f"{label} xmin")
+        y0 = cls._parse_finite_float(ymin, label=f"{label} ymin")
+        x1 = cls._parse_finite_float(xmax, label=f"{label} xmax")
+        y1 = cls._parse_finite_float(ymax, label=f"{label} ymax")
+        if allow_degenerate:
+            if y0 > y1:
+                raise CommandError(f"{label} must satisfy ymin <= ymax")
+            if not allow_antimeridian and x0 > x1:
+                raise CommandError(f"{label} must satisfy xmin <= xmax and ymin <= ymax")
+        else:
+            if y0 >= y1:
+                raise CommandError(f"{label} must satisfy ymin < ymax")
+            if not allow_antimeridian and x0 >= x1:
+                raise CommandError(f"{label} must satisfy xmin < xmax and ymin < ymax")
+        return x0, y0, x1, y1
+
     @staticmethod
     def _parse_xy(pt, label="point"):
         """Extract finite ``(x, y)`` floats from ``[x, y]`` or ``{'x': x, 'y': y}``."""

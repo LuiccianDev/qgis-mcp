@@ -1244,3 +1244,69 @@ def test_benign_setting_keys_work_in_get_set_and_batch(server, monkeypatch, beni
     assert batch_resp["status"] == "success"
     assert batch_resp["result"][0]["status"] == "success"
     assert batch_resp["result"][0]["result"]["value"] == "false"
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_inbound_non_finite_json_tokens_are_rejected_and_socket_stays_usable(server, peer, token):
+    raw_bad = f'{{"type": "set_canvas_scale", "params": {{"scale": {token}}}}}'.encode()
+    peer.sendall(HEADER_STRUCT.pack(len(raw_bad)) + raw_bad + _frame({"type": "ping"}))
+
+    server.process_server()
+
+    err_reply = _read_frame(peer)
+    assert err_reply["status"] == "error"
+    assert "Invalid JSON" in err_reply["message"]
+    assert token in err_reply["message"]
+
+    ok_reply = _read_frame(peer)
+    assert ok_reply == {"status": "success", "result": {"pong": True}}
+    assert len(server.clients) == 1
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), "nan", "inf", "-inf"])
+def test_layout_and_style_handlers_reject_non_finite_floats_and_strings(server, monkeypatch, bad):
+    from unittest.mock import MagicMock
+
+    from qgis_listener.errors import CommandError
+
+    layer = MagicMock()
+    layer.id.return_value = "L1"
+    symbol = MagicMock()
+    renderer = MagicMock()
+    renderer.symbol.return_value = symbol
+    monkeypatch.setattr(server, "iface", MagicMock())
+    monkeypatch.setattr(server, "_get_vector_layer", lambda lid: layer)
+    monkeypatch.setattr(server, "_style_single", lambda *a: renderer)
+
+    with pytest.raises(CommandError, match="opacity"):
+        server.set_layer_style(layer_id="L1", style_type="single", opacity=bad)
+    with pytest.raises(CommandError, match="size"):
+        server.set_layer_style(layer_id="L1", style_type="single", size=bad)
+    with pytest.raises(CommandError, match="min_value"):
+        server._band_range(MagicMock(), 1, bad, 10.0)
+    with pytest.raises(CommandError, match="max_value"):
+        server._band_range(MagicMock(), 1, 0.0, bad)
+
+    with pytest.raises(CommandError, match="extent"):
+        server.add_layout_map("L", 0, 0, 100, 100, extent=[bad, 0, 10, 10])
+    with pytest.raises(CommandError, match="scale"):
+        server.add_layout_map("L", 0, 0, 100, 100, scale=bad)
+    with pytest.raises(CommandError, match="width"):
+        server.add_layout_map("L", 0, 0, bad, 100)
+    with pytest.raises(CommandError, match="interval_x"):
+        server.add_layout_grid("L", interval_x=bad, interval_y=1.0)
+    with pytest.raises(CommandError, match="interval_y"):
+        server.add_layout_grid("L", interval_x=1.0, interval_y=bad)
+    with pytest.raises(CommandError, match="x"):
+        server.update_layout_item("L", "item1", x=bad)
+    with pytest.raises(CommandError, match="width"):
+        server.update_layout_item("L", "item1", width=bad)
+
+
+def test_layout_grid_rejects_near_zero_interval_in_handler(server):
+    from qgis_listener.errors import CommandError
+
+    with pytest.raises(CommandError, match="interval_x"):
+        server.add_layout_grid("L", interval_x=1e-12, interval_y=1.0)
+    with pytest.raises(CommandError, match="interval_y"):
+        server.add_layout_grid("L", interval_x=1.0, interval_y=0.0)

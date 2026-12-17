@@ -13,7 +13,7 @@ import pytest
 
 @pytest.fixture
 def system(plugin_handlers):
-    class Server(plugin_handlers.system.SystemHandlers):
+    class Server(plugin_handlers.system.SystemHandlers, plugin_handlers.base.HandlerBase):
         LOG_TAG = "test"
         iface = None
 
@@ -74,7 +74,7 @@ def test_execute_code_errors_still_carry_elapsed(system):
 
 @pytest.fixture
 def processing(plugin_handlers, monkeypatch):
-    class Server(plugin_handlers.processing.ProcessingHandlers):
+    class Server(plugin_handlers.processing.ProcessingHandlers, plugin_handlers.base.HandlerBase):
         LOG_TAG = "test"
 
     server = Server()
@@ -112,3 +112,36 @@ def test_batch_custom_timeout_above_default_is_not_capped(processing):
     result = server.execute_processing_batch("native:buffer", [{"sleep": 0}], timeout=120)
     assert [r["status"] for r in result["results"]] == ["success"]
     assert budgets[0] > 100.0
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "nan",
+        "NaN",
+        "inf",
+        "-inf",
+        0,
+        -1,
+        601,
+        True,
+        False,
+    ],
+)
+def test_timeout_guards_reject_non_finite_non_positive_and_unbounded_values(
+    system, processing, plugin_handlers, bad_timeout
+):
+    server, _budgets = processing
+    command_error = plugin_handlers.base.CommandError
+
+    with pytest.raises(command_error, match="timeout"):
+        system.execute_code("x = 1", timeout=bad_timeout)
+
+    with pytest.raises(command_error, match="timeout"):
+        server.execute_processing("native:buffer", {}, timeout=bad_timeout)
+
+    with pytest.raises(command_error, match="timeout"):
+        server.execute_processing_batch("native:buffer", [{"sleep": 0}], timeout=bad_timeout)

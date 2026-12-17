@@ -9,6 +9,7 @@ big-endian unsigned int indicating the JSON payload size in bytes.
 import contextlib
 import json
 import logging
+import math
 import socket
 
 from qgis_mcp.protocol import (
@@ -125,7 +126,11 @@ class QgisMCPClient:
 
     def _send_and_recv_frame(self, command, timeout):
         """Serialize, frame-send, and frame-read a single JSON command exchange."""
-        data = json.dumps(command).encode("utf-8")
+        data = (
+            command
+            if isinstance(command, bytes)
+            else json.dumps(command, allow_nan=False).encode("utf-8")
+        )
         header = HEADER_STRUCT.pack(len(data))
         # Arm the timeout before sends as well as reads so a stalled sendall raises TimeoutError.
         self._set_timeout(timeout)
@@ -143,12 +148,20 @@ class QgisMCPClient:
         """Send a command over the connected socket and return the parsed JSON response."""
         if not self.socket:
             raise ConnectionError("Not connected to server")
-        if timeout is not None and timeout <= 0:
-            raise ValueError(f"timeout must be positive, got {timeout!r}")
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(f"timeout must be positive and finite, got {timeout!r}")
 
         command = self._build_command_envelope(command_type, params)
+        # Serialize before entering the socket I/O error handler: non-finite floats
+        # are a caller validation error, not a framing error, so keep the socket open.
+        payload = json.dumps(command, allow_nan=False).encode("utf-8")
         try:
-            return self._send_and_recv_frame(command, timeout)
+            return self._send_and_recv_frame(payload, timeout)
         except TimeoutError as err:
             # Frame state is unrecoverable: close so the cache reconnects on the next call.
             logger.warning("Socket operation timed out after %ds", timeout)

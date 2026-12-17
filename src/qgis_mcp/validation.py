@@ -41,23 +41,24 @@ class ProcessingParams(BaseModel):
 class CoordinatePoint(BaseModel):
     """A single coordinate point."""
 
-    x: float = Field(description="Longitude or easting")
-    y: float = Field(description="Latitude or northing")
+    x: float = Field(allow_inf_nan=False, description="Longitude or easting")
+    y: float = Field(allow_inf_nan=False, description="Latitude or northing")
 
 
 class CoordinateBbox(BaseModel):
     """A bounding box."""
 
-    xmin: float = Field(description="Minimum x (longitude/easting)")
-    ymin: float = Field(description="Minimum y (latitude/northing)")
-    xmax: float = Field(description="Maximum x (longitude/easting)")
-    ymax: float = Field(description="Maximum y (latitude/northing)")
+    xmin: float = Field(allow_inf_nan=False, description="Minimum x (longitude/easting)")
+    ymin: float = Field(allow_inf_nan=False, description="Minimum y (latitude/northing)")
+    xmax: float = Field(allow_inf_nan=False, description="Maximum x (longitude/easting)")
+    ymax: float = Field(allow_inf_nan=False, description="Maximum y (latitude/northing)")
 
-    @field_validator("xmax", "ymax")
-    @classmethod
-    def bounds_order(cls, v: float, info) -> float:
-        """Allow xmin > xmax for antimeridian-crossing bboxes."""
-        return v
+    @model_validator(mode="after")
+    def bounds_order(self) -> "CoordinateBbox":
+        """Reject inverted latitudes/northings while allowing xmin > xmax for antimeridian crossings."""
+        if self.ymin > self.ymax:
+            raise ValueError("ymin must be less than or equal to ymax")
+        return self
 
 
 class TransformCoordinatesParams(BaseModel):
@@ -95,16 +96,34 @@ class RenderMapParams(BaseModel):
 class CanvasExtentParams(BaseModel):
     """Validation for set_canvas_extent parameters (bbox)."""
 
-    xmin: float = Field(description="Minimum x")
-    ymin: float = Field(description="Minimum y")
-    xmax: float = Field(description="Maximum x")
-    ymax: float = Field(description="Maximum y")
+    xmin: float = Field(allow_inf_nan=False, description="Minimum x")
+    ymin: float = Field(allow_inf_nan=False, description="Minimum y")
+    xmax: float = Field(allow_inf_nan=False, description="Maximum x")
+    ymax: float = Field(allow_inf_nan=False, description="Maximum y")
+
+    @model_validator(mode="after")
+    def bounds_order(self) -> "CanvasExtentParams":
+        """Reject inverted y bounds while allowing xmin > xmax for antimeridian crossings."""
+        if self.ymin > self.ymax:
+            raise ValueError("ymin must be less than or equal to ymax")
+        return self
 
 
 class CanvasScaleParams(BaseModel):
     """Validation for set_canvas_scale parameters."""
 
-    scale: float = Field(gt=0, le=100000000, description="Map scale denominator")
+    scale: float | None = Field(
+        default=None,
+        gt=0,
+        le=100000000,
+        allow_inf_nan=False,
+        description="Map scale denominator",
+    )
+    rotation: float | None = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="Canvas rotation in degrees",
+    )
 
 
 class PostgreSQLConnectionParams(BaseModel):
@@ -248,7 +267,9 @@ class AddRasterLayerParams(BaseModel):
 class LayerStyleParams(BaseModel):
     """Validation for set_layer_style parameters."""
 
-    opacity: float | None = Field(default=None, ge=0.0, le=1.0, description="Layer opacity (0-1)")
+    opacity: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False, description="Layer opacity (0-1)"
+    )
     classes: int = Field(default=5, ge=1, le=100, description="Graduated class count (1-100)")
     color: str | None = Field(
         default=None,
@@ -259,6 +280,7 @@ class LayerStyleParams(BaseModel):
         default=None,
         gt=0.0,
         le=500.0,
+        allow_inf_nan=False,
         description="Optional marker size or line width (>0)",
     )
 
@@ -287,13 +309,25 @@ class Screenshot3DParams(BaseModel):
     view_index: int = Field(default=0, ge=0, description="3D map view index")
     dpi: int = Field(default=96, ge=10, le=600, description="Render resolution in DPI")
     pitch: float | None = Field(
-        default=None, ge=-90.0, le=90.0, description="Optional camera pitch in degrees"
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        allow_inf_nan=False,
+        description="Optional camera pitch in degrees",
     )
     distance: float | None = Field(
-        default=None, gt=0, description="Optional camera distance in metres"
+        default=None,
+        ge=0.01,
+        le=1e8,
+        allow_inf_nan=False,
+        description="Optional camera distance in metres",
     )
     heading: float | None = Field(
-        default=None, ge=0.0, le=360.0, description="Optional camera heading in degrees"
+        default=None,
+        ge=0.0,
+        le=360.0,
+        allow_inf_nan=False,
+        description="Optional camera heading in degrees",
     )
 
 
@@ -398,8 +432,20 @@ class LayoutGridParams(BaseModel):
 
     layout_name: str = Field(min_length=1, description="Print layout name")
     map_item_id: str | None = Field(default=None, description="Target map item UUID")
-    interval_x: float = Field(default=1.0, gt=0.0, description="X grid interval (>0)")
-    interval_y: float = Field(default=1.0, gt=0.0, description="Y grid interval (>0)")
+    interval_x: float = Field(
+        default=1.0,
+        ge=1e-6,
+        le=1e9,
+        allow_inf_nan=False,
+        description="X grid interval (1e-6 to 1e9)",
+    )
+    interval_y: float = Field(
+        default=1.0,
+        ge=1e-6,
+        le=1e9,
+        allow_inf_nan=False,
+        description="Y grid interval (1e-6 to 1e9)",
+    )
     name: str = Field(default="Grid", min_length=1, description="Grid name")
     show_annotations: bool = Field(default=True, description="Show coordinate annotations")
     crs: str | None = Field(default=None, description="Optional grid CRS (e.g. 'EPSG:4326')")
@@ -410,10 +456,34 @@ class UpdateLayoutItemParams(BaseModel):
 
     layout_name: str = Field(min_length=1, description="Print layout name")
     item_id: str = Field(min_length=1, description="Layout item UUID or ID")
-    x: float | None = Field(default=None, description="New X position (mm)")
-    y: float | None = Field(default=None, description="New Y position (mm)")
-    width: float | None = Field(default=None, gt=0.0, description="New width (mm)")
-    height: float | None = Field(default=None, gt=0.0, description="New height (mm)")
+    x: float | None = Field(
+        default=None,
+        ge=-100000.0,
+        le=100000.0,
+        allow_inf_nan=False,
+        description="New X position (mm)",
+    )
+    y: float | None = Field(
+        default=None,
+        ge=-100000.0,
+        le=100000.0,
+        allow_inf_nan=False,
+        description="New Y position (mm)",
+    )
+    width: float | None = Field(
+        default=None,
+        ge=0.1,
+        le=100000.0,
+        allow_inf_nan=False,
+        description="New width (mm)",
+    )
+    height: float | None = Field(
+        default=None,
+        ge=0.1,
+        le=100000.0,
+        allow_inf_nan=False,
+        description="New height (mm)",
+    )
     text: str | None = Field(default=None, description="New text (for label items)")
     visible: bool | None = Field(default=None, description="Item visibility")
 

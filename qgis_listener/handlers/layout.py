@@ -98,16 +98,26 @@ class LayoutHandlers:
     @command
     def add_layout_map(self, layout_name, x, y, width, height, extent=None, scale=None, **kwargs):
         """Add a map item to a print layout."""
+        x = self._parse_finite_float(x, "x", min_value=-100000.0, max_value=100000.0)
+        y = self._parse_finite_float(y, "y", min_value=-100000.0, max_value=100000.0)
+        width = self._parse_finite_float(width, "width", min_value=0.1, max_value=100000.0)
+        height = self._parse_finite_float(height, "height", min_value=0.1, max_value=100000.0)
         if extent is not None:
             if not isinstance(extent, (list, tuple)) or len(extent) != 4:
                 raise CommandError("extent must be [xmin, ymin, xmax, ymax]")
-            xmin, ymin, xmax, ymax = (float(v) for v in extent)
-            if xmin >= xmax or ymin >= ymax:
-                raise CommandError("extent must satisfy xmin < xmax and ymin < ymax")
+            xmin, ymin, xmax, ymax = self._parse_extent(
+                extent[0],
+                extent[1],
+                extent[2],
+                extent[3],
+                allow_antimeridian=False,
+                allow_degenerate=False,
+                label="extent",
+            )
         if scale is not None:
-            scale = float(scale)
-            if scale <= 0:
-                raise CommandError("scale must be positive")
+            scale = self._parse_finite_float(
+                scale, "scale", min_value=0.0, max_value=100000000.0, strict_min=True
+            )
 
         layout = self._get_layout(layout_name)
         map_item = QgsLayoutItemMap(layout)
@@ -423,13 +433,19 @@ class LayoutHandlers:
         """Add a coordinate grid to a map item in a print layout."""
         from qgis.core import QgsLayoutItemMapGrid
 
+        interval_x = self._parse_finite_float(
+            interval_x, "interval_x", min_value=1e-6, max_value=1e9
+        )
+        interval_y = self._parse_finite_float(
+            interval_y, "interval_y", min_value=1e-6, max_value=1e9
+        )
         layout = self._get_layout(layout_name)
         map_item = self._find_layout_map(layout, map_item_id)
         if map_item is None:
             raise CommandError(f"No map item found in layout '{layout_name}'")
         grid = QgsLayoutItemMapGrid(name, map_item)
-        grid.setIntervalX(float(interval_x))
-        grid.setIntervalY(float(interval_y))
+        grid.setIntervalX(interval_x)
+        grid.setIntervalY(interval_y)
         grid.setAnnotationEnabled(bool(show_annotations))
         if crs:
             grid.setCrs(self._parse_crs(crs))
@@ -452,21 +468,27 @@ class LayoutHandlers:
         **kwargs,
     ):
         """Update position, size, text, or visibility of an existing layout item."""
+        if x is not None:
+            x = self._parse_finite_float(x, "x", min_value=-100000.0, max_value=100000.0)
+        if y is not None:
+            y = self._parse_finite_float(y, "y", min_value=-100000.0, max_value=100000.0)
+        if width is not None:
+            width = self._parse_finite_float(width, "width", min_value=0.1, max_value=100000.0)
+        if height is not None:
+            height = self._parse_finite_float(height, "height", min_value=0.1, max_value=100000.0)
         layout = self._get_layout(layout_name)
         item = self._find_layout_item(layout, item_id)
         if x is not None or y is not None:
             pos = item.positionWithUnits()
             item.attemptMove(
-                QgsLayoutPoint(
-                    pos.x() if x is None else float(x), pos.y() if y is None else float(y)
-                )
+                QgsLayoutPoint(pos.x() if x is None else x, pos.y() if y is None else y)
             )
         if width is not None or height is not None:
             sz = item.sizeWithUnits()
             item.attemptResize(
                 QgsLayoutSize(
-                    sz.width() if width is None else float(width),
-                    sz.height() if height is None else float(height),
+                    sz.width() if width is None else width,
+                    sz.height() if height is None else height,
                 )
             )
         if text is not None:

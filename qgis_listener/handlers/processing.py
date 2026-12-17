@@ -353,7 +353,7 @@ class ProcessingHandlers:
     ):
         try:
             QgsMessageLog.logMessage(f"Processing: {algorithm}", self.LOG_TAG, MSG_INFO)
-            budget = self._PROCESSING_TIMEOUT if timeout is None else float(timeout)
+            budget = self._parse_timeout(timeout, self._PROCESSING_TIMEOUT)
             feedback = _ResponsiveFeedback(budget)
             context = self._ellipsoid_context(ellipsoid, feedback)
             project = QgsProject.instance()
@@ -1287,7 +1287,7 @@ class ProcessingHandlers:
         gets the results collected so far instead of a client timeout that loses all of
         them (#43).
         """
-        budget = self._PROCESSING_TIMEOUT if timeout is None else float(timeout)
+        budget = self._parse_timeout(timeout, self._PROCESSING_TIMEOUT)
         if ellipsoid is not None:
             # Once, up front: a bad ellipsoid is not a per-run failure.
             self._check_ellipsoid(ellipsoid)

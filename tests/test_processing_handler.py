@@ -22,7 +22,7 @@ class _OutputLayerDefinition:
 
 @pytest.fixture
 def processing(plugin_handlers, monkeypatch):
-    class Server(plugin_handlers.processing.ProcessingHandlers):
+    class Server(plugin_handlers.processing.ProcessingHandlers, plugin_handlers.base.HandlerBase):
         LOG_TAG = "test"
 
     server = Server()
@@ -328,7 +328,7 @@ def calculator(plugin_handlers, monkeypatch):
 
     monkeypatch.setattr(sys.modules["qgis.analysis"], "QgsRasterCalculator", Calc, raising=False)
 
-    class Server(plugin_handlers.processing.ProcessingHandlers):
+    class Server(plugin_handlers.processing.ProcessingHandlers, plugin_handlers.base.HandlerBase):
         LOG_TAG = "test"
 
     def load(*layers):
