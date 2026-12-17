@@ -111,6 +111,7 @@ uv run --no-sync python scripts/build_plugin_zip.py   # dist/qgis_listener_v<ver
 | `QGIS_MCP_LOG_LEVEL` | `INFO` | File log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `QGIS_MCP_TOOL_MODE` | `granular` | Tool registration mode: `granular` (128 tools) or `compound` (27 grouped tools) |
 | `QGIS_MCP_AUTO_CONFIRM` | on | `0`/`false`/`no`/`off` makes `_confirm_destructive` elicit; anything else (including unset) skips it. Default-skip because MCP clients gate destructive tool calls themselves - see the confirmation note in Key Details. |
+| `QGIS_MCP_ALLOW_LOCAL_URLS` | off | `1`/`true`/`yes`/`on` allows `add_web_layer` to target loopback and RFC 1918 private hosts (e.g. local GeoServer/tile server). Link-local metadata ranges (`169.254.0.0/16`, `fe80::/10`), multicast, reserved, and unspecified addresses stay blocked. |
 
 ## MCP Tools, Resources, Prompts, Protocol Features
 

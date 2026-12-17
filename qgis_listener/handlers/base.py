@@ -4,9 +4,12 @@ Mixed into ``QgisMCPServer`` last, so the domain mixins can rely on these
 without importing each other.
 """
 
+import ipaddress
 import math
 import os
 import re
+import socket
+from urllib.parse import urlsplit
 
 from qgis.core import (
     QgsCoordinateReferenceSystem,
@@ -19,6 +22,7 @@ from qgis.PyQt.QtCore import QTimer, QVariant
 from qgis.PyQt.QtWidgets import QApplication
 
 from ..compat import LAYER_RASTER, LAYER_VECTOR
+from ..constants import allow_local_urls
 from ..errors import CommandError, LayerNotFound, WrongLayerType
 
 
@@ -49,6 +53,81 @@ class HandlerBase:
         ):
             raise CommandError(
                 f"{label} must be a single file name without path separators or '..'"
+            )
+
+    @staticmethod
+    def _check_ip_address(ip, allow_local, label="Web layer URL"):
+        """Reject link-local, multicast, reserved, unspecified, and (by default) local IPs."""
+        candidates = [ip]
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            candidates.append(mapped)
+        for addr in candidates:
+            if addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+                raise CommandError(f"{label} target address is not allowed: {ip}")
+            if not allow_local and (addr.is_loopback or addr.is_private):
+                raise CommandError(
+                    f"{label} target address is not allowed: {ip} "
+                    "(set QGIS_MCP_ALLOW_LOCAL_URLS=1 to allow local/private hosts)"
+                )
+
+    @classmethod
+    def _validate_http_url(cls, value, label="Web layer URL"):
+        """Validate an http/https URL and reject embedded credentials and disallowed IP targets."""
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or any(c in value for c in ("\r", "\n", "\x00"))
+        ):
+            raise CommandError(f"Invalid {label}")
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or not parsed.netloc:
+            raise CommandError(f"{label} must use http:// or https://")
+        if parsed.username is not None or parsed.password is not None:
+            raise CommandError(f"{label} must not contain embedded credentials")
+        hostname = parsed.hostname
+        if not hostname:
+            raise CommandError(f"{label} must include a valid hostname")
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError as exc:
+            raise CommandError(f"Invalid port in {label}") from exc
+
+        allow_local = allow_local_urls()
+        bare_host = hostname.split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(bare_host)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            cls._check_ip_address(ip, allow_local, label)
+            return
+
+        try:
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise CommandError(f"Could not resolve host in {label}: {hostname}") from exc
+        if not infos:
+            raise CommandError(f"Could not resolve host in {label}: {hostname}")
+        for info in infos:
+            resolved_host = info[4][0].split("%", 1)[0]
+            cls._check_ip_address(ipaddress.ip_address(resolved_host), allow_local, label)
+
+    @staticmethod
+    def _validate_local_picture_path(path):
+        """Require a local filesystem path for layout pictures, rejecting URL schemes."""
+        if (
+            not isinstance(path, str)
+            or not path.strip()
+            or any(c in path for c in ("\r", "\n", "\x00"))
+        ):
+            raise CommandError("Invalid picture path")
+        parsed = urlsplit(path.strip())
+        # Single-letter schemes are Windows drive prefixes (e.g. C:\logo.svg).
+        if len(parsed.scheme) > 1 or (not parsed.scheme and parsed.netloc):
+            raise CommandError(
+                "Layout picture path must be a local file path, not a remote URL or URI"
             )
 
     @classmethod

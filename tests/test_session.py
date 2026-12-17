@@ -368,3 +368,162 @@ def test_get_layer_info_redacts_embedded_credentials_in_source(server, monkeypat
 
     assert "topsecret" not in info["source"]
     assert "password=***" in info["source"]
+
+
+@pytest.mark.parametrize("service", ["xyz", "wms", "wfs"])
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://169.254.169.254/latest/meta-data/marker",
+        "http://127.0.0.1:1/internal-marker",
+        "http://[::1]/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://[fe80::1]/",
+        "http://0.0.0.0/",
+        "http://10.0.0.1/geoserver",
+        "http://user:pass@93.184.216.34/tiles",
+    ],
+)
+def test_add_web_layer_blocks_internal_metadata_and_credential_urls(
+    server, plugin_handlers, monkeypatch, service, bad_url
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    created = []
+    monkeypatch.setitem(
+        server._WEB_SERVICES,
+        service,
+        (
+            lambda *a, **kw: created.append((service, a)),
+            server._WEB_SERVICES[service][1],
+            server._WEB_SERVICES[service][2],
+            server._WEB_SERVICES[service][3],
+        ),
+    )
+
+    with pytest.raises(plugin_handlers.layers.CommandError):
+        server.add_web_layer(url=bad_url, service=service)
+    assert created == []
+
+
+@pytest.mark.parametrize(
+    ("service", "bad_uri"),
+    [
+        ("wms", "layers=foo&url=http://169.254.169.254/latest/meta-data/marker"),
+        ("wms", "layers=foo&url='http://127.0.0.1:8080/geoserver/wms'"),
+        ("wfs", "typename='ns:layer' url='http://[::ffff:169.254.169.254]/wfs'"),
+    ],
+)
+def test_add_web_layer_blocks_embedded_internal_url_params(
+    server, plugin_handlers, monkeypatch, service, bad_uri
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    with pytest.raises(plugin_handlers.layers.CommandError):
+        server.add_web_layer(url=bad_uri, service=service)
+
+
+@pytest.mark.parametrize(
+    "resolved_ip",
+    ["169.254.169.254", "127.0.0.1", "10.0.0.5", "192.168.1.10", "::1", "::ffff:169.254.169.254"],
+)
+def test_add_web_layer_blocks_hostnames_resolving_to_disallowed_ips(
+    server, plugin_handlers, monkeypatch, resolved_ip
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    monkeypatch.setattr(
+        plugin_handlers.base.socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", (resolved_ip, port))],
+    )
+
+    with pytest.raises(plugin_handlers.layers.CommandError):
+        server.add_web_layer(url="https://internal.example.test/tiles", service="xyz")
+
+
+def test_add_web_layer_allows_public_hostname_and_local_opt_in_still_blocks_metadata(
+    server, plugin_handlers, monkeypatch
+):
+    fake_layer = MagicMock()
+    fake_layer.isValid.return_value = True
+    fake_layer.id.return_value = "web_1"
+    fake_layer.name.return_value = "Public Tiles"
+    fake_layer.type.return_value = plugin_handlers.layers.LAYER_RASTER
+    fake_layer.crs.return_value.authid.return_value = "EPSG:3857"
+
+    for svc in ("xyz", "wms"):
+        _, provider, default_name, prefix = server._WEB_SERVICES[svc]
+        monkeypatch.setitem(
+            server._WEB_SERVICES, svc, (lambda *a, **kw: fake_layer, provider, default_name, prefix)
+        )
+    monkeypatch.setattr(
+        plugin_handlers.layers,
+        "QgsProject",
+        MagicMock(**{"instance.return_value": MagicMock()}),
+    )
+    monkeypatch.setattr(
+        plugin_handlers.base.socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", port))],
+    )
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    res = server.add_web_layer(url="https://tiles.example.com/{z}/{x}/{y}.png", service="xyz")
+    assert res["id"] == "web_1"
+
+    # Opt-in allows local/private GIS servers, but link-local metadata stays blocked.
+    monkeypatch.setenv("QGIS_MCP_ALLOW_LOCAL_URLS", "1")
+    local_res = server.add_web_layer(url="http://127.0.0.1:8080/geoserver/wms", service="wms")
+    assert local_res["id"] == "web_1"
+    private_res = server.add_web_layer(url="http://10.0.0.10:8080/geoserver/wms", service="wms")
+    assert private_res["id"] == "web_1"
+
+    for blocked in (
+        "http://169.254.169.254/latest/meta-data/marker",
+        "http://[::ffff:169.254.169.254]/",
+        "http://[fe80::1]/",
+        "http://0.0.0.0/",
+    ):
+        with pytest.raises(plugin_handlers.layers.CommandError):
+            server.add_web_layer(url=blocked, service="wms")
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "http://169.254.169.254/latest/meta-data/marker",
+        "http://127.0.0.1:1/internal-marker",
+        "http://[::1]/",
+        "http://[::ffff:169.254.169.254]/",
+        "https://example.com/logo.svg",
+        "ftp://example.com/logo.png",
+        "file:///etc/passwd",
+        "data:image/svg+xml,<svg/>",
+        "//169.254.169.254/latest/meta-data/marker",
+    ],
+)
+def test_add_layout_picture_rejects_remote_urls(server, plugin_handlers, monkeypatch, bad_path):
+    called = []
+    pic_cls = MagicMock(side_effect=lambda *a, **kw: called.append(a))
+    monkeypatch.setattr(sys.modules["qgis.core"], "QgsLayoutItemPicture", pic_cls, raising=False)
+
+    with pytest.raises(plugin_handlers.layout.CommandError):
+        server.add_layout_picture(layout_name="Map1", path=bad_path)
+    assert called == []
+
+
+@pytest.mark.parametrize(
+    "local_path",
+    ["/tmp/logo.svg", "assets/logo.png", r"C:\logo.svg", "C:/images/north_arrow.svg"],
+)
+def test_add_layout_picture_allows_local_and_windows_paths(server, monkeypatch, local_path):
+    layout = MagicMock()
+    pic = MagicMock()
+    pic.uuid.return_value = "pic-uuid-1"
+    monkeypatch.setattr(server, "_get_layout", lambda name: layout)
+    monkeypatch.setattr(
+        sys.modules["qgis.core"], "QgsLayoutItemPicture", lambda lay: pic, raising=False
+    )
+
+    result = server.add_layout_picture(layout_name="Map1", path=local_path)
+
+    assert result == {"ok": True, "uuid": "pic-uuid-1"}
+    pic.setPicturePath.assert_called_once_with(local_path)
