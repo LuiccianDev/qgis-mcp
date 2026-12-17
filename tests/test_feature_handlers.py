@@ -449,13 +449,22 @@ def test_polygon_summary_counts_the_real_vertices(server, layer, features):
 class EvalExpression:
     """Evaluates per feature: feature ids in `fail` raise an eval error."""
 
+    AllAttributes = "*"
     fail = ()
+    needs_geometry = False
+    referenced_columns = ()
 
     def __init__(self, text):
         self._error = ""
 
     def prepare(self, context):
         return True
+
+    def needsGeometry(self):
+        return self.needs_geometry
+
+    def referencedColumns(self):
+        return set(self.referenced_columns)
 
     def evaluate(self, context):
         fid = context.setFeature.call_args[0][0].id()
@@ -474,6 +483,8 @@ def calculator(plugin_handlers, server, layer, features, monkeypatch):
     monkeypatch.setattr(features, "QgsExpression", EvalExpression)
     monkeypatch.setattr(features, "QgsExpressionContext", MagicMock)
     monkeypatch.setattr(EvalExpression, "fail", ())
+    monkeypatch.setattr(EvalExpression, "needs_geometry", False)
+    monkeypatch.setattr(EvalExpression, "referenced_columns", ())
     # The parse tree needs real QGIS; tests/test_qgis_live.py covers the walk.
     monkeypatch.setattr(features, "_measures_geometry", lambda expression: False)
     layer.isEditable.return_value = False
@@ -484,31 +495,169 @@ def calculator(plugin_handlers, server, layer, features, monkeypatch):
         f.id.return_value = fid
         rows.append(f)
     layer.getFeatures.return_value = rows
-    layer.startEditing.return_value = True
-    layer.commitChanges.return_value = True
-    layer.changeAttributeValue.return_value = True
+    dp = layer.dataProvider.return_value
+    dp.changeAttributeValues.return_value = True
+    dp.hasErrors.return_value = False
     return server, layer
 
 
 def test_field_calculator_counts_and_explains_failed_features(calculator, monkeypatch):
     """A feature the expression failed on was skipped unseen and kept its old value."""
-    server, _ = calculator
+    server, layer = calculator
     monkeypatch.setattr(EvalExpression, "fail", (1,))
 
     result = server.field_calculator("lid", "v", 'to_int("s")')
 
     assert (result["updated"], result["failed"]) == (2, 1)
     assert result["first_error"] == "fid 1: cannot convert row 1"
+    layer.dataProvider.return_value.changeAttributeValues.assert_called_once_with(
+        {0: {2: 0}, 2: {2: 20}}
+    )
 
 
-def test_field_calculator_counts_a_refused_write_as_failed(calculator):
+def test_field_calculator_raises_when_provider_write_fails(calculator, plugin_handlers):
     server, layer = calculator
-    layer.changeAttributeValue.side_effect = [True, False, True]
+    dp = layer.dataProvider.return_value
+    dp.changeAttributeValues.return_value = False
+    dp.hasErrors.return_value = True
+    dp.errors.return_value = ["read-only"]
+
+    with pytest.raises(
+        plugin_handlers.base.CommandError, match=r"Failed to update field 'v'.*read-only"
+    ):
+        server.field_calculator("lid", "v", "1")
+
+    layer.triggerRepaint.assert_not_called()
+    layer.startEditing.assert_not_called()
+
+
+def test_field_calculator_trims_geometry_and_attributes_when_unused(calculator, features):
+    server, layer = calculator
+
+    server.field_calculator("lid", "v", "1")
+
+    request = features.QgsFeatureRequest.return_value
+    request.setFlags.assert_called_once_with(features.FEAT_REQ_NO_GEOMETRY)
+    request.setNoAttributes.assert_called_once_with()
+    request.setSubsetOfAttributes.assert_not_called()
+    layer.getFeatures.assert_called_once_with(request)
+
+
+def test_field_calculator_subsets_referenced_attributes_and_keeps_geometry_when_needed(
+    calculator, features, monkeypatch
+):
+    server, layer = calculator
+    monkeypatch.setattr(EvalExpression, "needs_geometry", True)
+    monkeypatch.setattr(EvalExpression, "referenced_columns", ("pop", "area"))
+
+    server.field_calculator("lid", "v", '$area / "pop"')
+
+    request = features.QgsFeatureRequest.return_value
+    request.setFlags.assert_not_called()
+    request.setNoAttributes.assert_not_called()
+    request.setSubsetOfAttributes.assert_called_once_with(
+        ["area", "pop"], layer.fields.return_value
+    )
+    layer.getFeatures.assert_called_once_with(request)
+
+
+def test_field_calculator_keeps_all_attributes_on_wildcard_reference(
+    calculator, features, monkeypatch
+):
+    server, _ = calculator
+    monkeypatch.setattr(
+        EvalExpression, "referenced_columns", (EvalExpression.AllAttributes, "name")
+    )
+
+    server.field_calculator("lid", "v", "attribute($currentfeature, 'name')")
+
+    request = features.QgsFeatureRequest.return_value
+    request.setFlags.assert_called_once_with(features.FEAT_REQ_NO_GEOMETRY)
+    request.setNoAttributes.assert_not_called()
+    request.setSubsetOfAttributes.assert_not_called()
+
+
+def test_field_calculator_batches_writes_in_one_provider_call_without_edit_session(calculator):
+    server, layer = calculator
+    dp = layer.dataProvider.return_value
+
+    result = server.field_calculator("lid", "v", '"a" * 10')
+
+    assert (result["updated"], result["failed"]) == (3, 0)
+    dp.clearErrors.assert_called_once_with()
+    dp.changeAttributeValues.assert_called_once_with({0: {2: 0}, 1: {2: 10}, 2: {2: 20}})
+    layer.triggerRepaint.assert_called_once_with()
+    layer.startEditing.assert_not_called()
+    layer.changeAttributeValue.assert_not_called()
+    layer.commitChanges.assert_not_called()
+
+
+def test_field_calculator_skips_provider_write_when_layer_is_empty(calculator):
+    server, layer = calculator
+    layer.getFeatures.return_value = []
 
     result = server.field_calculator("lid", "v", "1")
 
-    assert (result["updated"], result["failed"]) == (2, 1)
-    assert "could not write" in result["first_error"]
+    assert (result["updated"], result["failed"]) == (0, 0)
+    layer.dataProvider.return_value.changeAttributeValues.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
+
+
+def test_field_calculator_skips_provider_write_when_all_features_fail(calculator, monkeypatch):
+    server, layer = calculator
+    monkeypatch.setattr(EvalExpression, "fail", (0, 1, 2))
+
+    result = server.field_calculator("lid", "v", 'to_int("s")')
+
+    assert (result["updated"], result["failed"]) == (0, 3)
+    assert result["first_error"] == "fid 0: cannot convert row 0"
+    layer.dataProvider.return_value.changeAttributeValues.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
+
+
+def test_compat_resolves_feat_req_no_geometry_across_qgis_versions(plugin_handlers):
+    import qgis_listener.compat as compat
+
+    assert compat.FEAT_REQ_NO_GEOMETRY is not None
+
+    class Qgis4:
+        class FeatureRequestFlag:
+            NoGeometry = "qgis4-no-geom"
+
+    class Req334:
+        class Flag:
+            NoGeometry = "qgis334-no-geom"
+
+    class Req328:
+        NoGeometry = "qgis328-no-geom"
+
+    class Empty:
+        pass
+
+    assert (
+        compat._enum(
+            (Qgis4, "FeatureRequestFlag.NoGeometry"),
+            (Empty, "Flag.NoGeometry"),
+            (Empty, "NoGeometry"),
+        )
+        == "qgis4-no-geom"
+    )
+    assert (
+        compat._enum(
+            (Empty, "FeatureRequestFlag.NoGeometry"),
+            (Req334, "Flag.NoGeometry"),
+            (Empty, "NoGeometry"),
+        )
+        == "qgis334-no-geom"
+    )
+    assert (
+        compat._enum(
+            (Empty, "FeatureRequestFlag.NoGeometry"),
+            (Empty, "Flag.NoGeometry"),
+            (Req328, "NoGeometry"),
+        )
+        == "qgis328-no-geom"
+    )
 
 
 def test_field_calculator_checks_the_expression_before_adding_the_field(
@@ -694,25 +843,37 @@ class FakeQDate:
         return datetime.date(2026, 1, 2)
 
 
-def test_field_calculator_rolls_back_when_the_commit_fails(calculator):
+def test_field_calculator_propagates_provider_error_without_edit_session(
+    calculator, plugin_handlers
+):
     server, layer = calculator
-    layer.commitChanges.return_value = False
-    layer.commitErrors.return_value = ["disk full"]
+    dp = layer.dataProvider.return_value
+    dp.changeAttributeValues.return_value = False
+    dp.hasErrors.return_value = True
+    dp.errors.return_value = ["disk full"]
 
-    with pytest.raises(Exception, match="Commit failed"):
+    with pytest.raises(plugin_handlers.base.CommandError, match="disk full"):
         server.field_calculator("lid", "v", "1")
 
-    layer.rollBack.assert_called_once()
+    layer.startEditing.assert_not_called()
+    layer.rollBack.assert_not_called()
+    layer.triggerRepaint.assert_not_called()
 
 
-def test_field_calculator_rolls_back_when_the_loop_raises(calculator):
+def test_field_calculator_does_not_mutate_provider_when_eval_raises(calculator, monkeypatch):
     server, layer = calculator
-    layer.changeAttributeValue.side_effect = RuntimeError("boom")
 
-    with pytest.raises(RuntimeError):
+    def boom(self, context):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(EvalExpression, "evaluate", boom)
+
+    with pytest.raises(RuntimeError, match="boom"):
         server.field_calculator("lid", "v", "1")
 
-    layer.rollBack.assert_called_once()
+    layer.dataProvider.return_value.changeAttributeValues.assert_not_called()
+    layer.startEditing.assert_not_called()
+    layer.rollBack.assert_not_called()
 
 
 def test_get_unique_values_converts_qt_dates(server, layer):

@@ -21,6 +21,7 @@ from qgis.core import (
     QgsColorRampShader,
     QgsContrastEnhancement,
     QgsDataSourceUri,
+    QgsFeatureRequest,
     QgsField,
     QgsLayoutExporter,
     QgsMapLayer,
@@ -180,6 +181,13 @@ WKB_NO_GEOMETRY = _enum(
     (Qgis, "WkbType.NoGeometry"),
     (QgsWkbTypes, "Type.NoGeometry"),
     (QgsWkbTypes, "NoGeometry"),
+)
+
+# ── Feature request flags ────────────────────────────────────────────
+FEAT_REQ_NO_GEOMETRY = _enum(
+    (Qgis, "FeatureRequestFlag.NoGeometry"),
+    (QgsFeatureRequest, "Flag.NoGeometry"),
+    (QgsFeatureRequest, "NoGeometry"),
 )
 
 # ── Processing parameter member enums ────────────────────────────────

@@ -35,6 +35,7 @@ from ..compat import (
     AGG_MIN,
     AGG_STDEV,
     AGG_SUM,
+    FEAT_REQ_NO_GEOMETRY,
     FIELD_TYPE_NAMES,
     GEOM_LINE,
     GEOM_POLYGON,
@@ -630,6 +631,19 @@ class FeatureHandlers:
         )
         return layer.fields().indexOf(field_name), True
 
+    @staticmethod
+    def _calc_feature_request(layer, expr):
+        """Build a ``QgsFeatureRequest`` trimmed to what *expr* actually reads."""
+        request = QgsFeatureRequest()
+        if not expr.needsGeometry() and FEAT_REQ_NO_GEOMETRY is not None:
+            request.setFlags(FEAT_REQ_NO_GEOMETRY)
+        cols = expr.referencedColumns()
+        if not cols:
+            request.setNoAttributes()
+        elif QgsExpression.AllAttributes not in cols:
+            request.setSubsetOfAttributes(sorted(cols), layer.fields())
+        return request
+
     @command
     def field_calculator(
         self,
@@ -658,39 +672,35 @@ class FeatureHandlers:
         ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
         expr.prepare(ctx)
 
-        if not layer.startEditing():
-            raise CommandError("Could not start editing layer")
-        try:
-            updated = 0
-            failed = 0
-            first_error = None
-            for feat in layer.getFeatures():
-                ctx.setFeature(feat)
-                val = expr.evaluate(ctx)
-                # A feature the expression fails on keeps its old value; count it
-                # and keep the first reason instead of skipping it unseen.
-                if expr.hasEvalError():
-                    error = expr.evalErrorString()
-                elif not layer.changeAttributeValue(feat.id(), idx, val):
-                    error = f"could not write {val!r} to {field_name}"
-                else:
-                    updated += 1
-                    continue
+        request = self._calc_feature_request(layer, expr)
+        attr_map = {}
+        failed = 0
+        first_error = None
+        for feat in layer.getFeatures(request):
+            ctx.setFeature(feat)
+            val = expr.evaluate(ctx)
+            # A feature the expression fails on keeps its old value; count it
+            # and keep the first reason instead of skipping it unseen.
+            if expr.hasEvalError():
                 failed += 1
                 if first_error is None:
-                    first_error = f"fid {feat.id()}: {error}"
-            if not layer.commitChanges():
-                errs = "; ".join(layer.commitErrors())
-                raise CommandError(f"Commit failed: {errs}")
-        except BaseException:
-            # Never leave the layer in an open edit session the caller cannot see.
-            layer.rollBack()
-            raise
+                    first_error = f"fid {feat.id()}: {expr.evalErrorString()}"
+                continue
+            attr_map[feat.id()] = {idx: val}
+
+        if attr_map:
+            self._provider_mutate(
+                layer,
+                lambda dp: dp.changeAttributeValues(attr_map),
+                f"Failed to update field '{field_name}'",
+            )
+            layer.triggerRepaint()
+
         response = {
             "ok": True,
             "field_name": field_name,
             "created": created,
-            "updated": updated,
+            "updated": len(attr_map),
             "failed": failed,
         }
         if first_error:
