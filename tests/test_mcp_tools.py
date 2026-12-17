@@ -29,6 +29,17 @@ async def test_get_layers_passes_pagination(mock_connection):
 
 
 @pytest.mark.asyncio
+async def test_get_layers_forwards_include_counts_false(mock_connection):
+    mock_connection.returns({"layers": [], "total_count": 0, "offset": 0, "limit": 50})
+
+    ctx = make_ctx()
+    await srv.get_layers(ctx, include_counts=False)
+    mock_connection.send_command.assert_called_once_with(
+        "get_layers", {"limit": 50, "offset": 0, "include_counts": False}, timeout=30
+    )
+
+
+@pytest.mark.asyncio
 async def test_get_layer_features_refuses_a_limit_above_the_max(mock_connection):
     """It was clamped to 50 unseen, so 50 features read as all 100 asked for."""
     with pytest.raises(ToolError, match="less than or equal to 50"):

@@ -391,8 +391,12 @@ class CompoundToolset:
                 LayerPaginationParams,
                 limit=kwargs.get("limit", 50),
                 offset=kwargs.get("offset", 0),
+                include_counts=kwargs.get("include_counts", True),
             )
-            return await self._send("get_layers", {"limit": v.limit, "offset": v.offset})
+            payload: dict[str, Any] = {"limit": v.limit, "offset": v.offset}
+            if not v.include_counts:
+                payload["include_counts"] = False
+            return await self._send("get_layers", payload)
 
         return {
             "list": layer_list,
@@ -468,7 +472,7 @@ class CompoundToolset:
                 "set_visibility, zoom_to, get_info, get_schema, get_extent, get_raster_info, "
                 "get_crs, set_crs, get_labeling, set_labeling, duplicate, set_order, export, "
                 "save_style, apply_style, add_join\n"
-                "- list: limit (int, default 50), offset (int, default 0)\n"
+                "- list: limit (int, default 50), offset (int, default 0), include_counts (bool, default true)\n"
                 "- add_vector: path (str), provider (str, default 'ogr'), name (str, optional)\n"
                 "- add_raster: path (str), provider (str, default 'gdal'), name (str, optional)\n"
                 "- remove: layer_id (str) - destructive, requires confirmation\n"

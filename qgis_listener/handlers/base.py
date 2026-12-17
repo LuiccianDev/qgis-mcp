@@ -326,14 +326,25 @@ class HandlerBase:
         except KeyError:
             raise CommandError(f"Unknown {label}: {key!r}. Use one of {sorted(mapping)}") from None
 
-    def _is_visible(self, project, layer_id):
+    @staticmethod
+    def _layer_tree_map(project):
+        """Index layer tree nodes by layer ID in a single O(T) traversal."""
+        tree_map = {}
+        for node in project.layerTreeRoot().findLayers():
+            tree_map.setdefault(node.layerId(), node)
+        return tree_map
+
+    def _is_visible(self, project, layer_id, tree_map=None):
         """Visibility of a layer in the layer tree.
 
         Non-spatial tables (attribute-only tables, e.g. GeoPackage tables used by QGIS relations)
         live in the project but have no node in the layer tree, so findLayer() returns None.
         Treat them as not visible instead of raising AttributeError.
         """
-        node = project.layerTreeRoot().findLayer(layer_id)
+        if tree_map is not None:
+            node = tree_map.get(layer_id)
+        else:
+            node = project.layerTreeRoot().findLayer(layer_id)
         return node.isVisible() if node is not None else False
 
     def _get_layer_type(self, layer):

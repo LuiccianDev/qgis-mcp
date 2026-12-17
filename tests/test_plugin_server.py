@@ -255,7 +255,9 @@ def test_misspelled_parameter_is_rejected_not_silently_ignored(server):
 
     assert response["status"] == "error"
     assert "limits" in response["message"]
-    assert "limit, offset" in response["message"], "the accepted names are the hint"
+    assert "ids_only, include_counts, limit, offset" in response["message"], (
+        "the accepted names are the hint"
+    )
     assert "internal" not in response, "a caller mistake, not a plugin defect"
 
 

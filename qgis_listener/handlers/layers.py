@@ -197,26 +197,31 @@ class LayerHandlers:
         )
 
     @command
-    def get_layers(self, limit=50, offset=0, **kwargs):
+    def get_layers(self, limit=50, offset=0, include_counts=True, ids_only=False, **kwargs):
         project = QgsProject.instance()
         all_layers = list(project.mapLayers().items())
         total_count = len(all_layers)
         page_end = offset + limit
         page = all_layers[offset:page_end]
 
+        if ids_only:
+            layers = [{"id": layer_id} for layer_id, _ in page]
+            return {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
+
+        tree_map = self._layer_tree_map(project) if page else {}
         layers = []
         for layer_id, layer in page:
             layer_info = {
                 "id": layer_id,
                 "name": layer.name(),
                 "type": self._get_layer_type(layer),
-                "visible": self._is_visible(project, layer_id),
+                "visible": self._is_visible(project, layer_id, tree_map=tree_map),
             }
 
             if layer.type() == LAYER_VECTOR:
-                layer_info.update(
-                    {"feature_count": layer.featureCount(), "geometry_type": layer.geometryType()}
-                )
+                layer_info["geometry_type"] = layer.geometryType()
+                if include_counts:
+                    layer_info["feature_count"] = layer.featureCount()
             elif layer.type() == LAYER_RASTER:
                 layer_info.update({"width": layer.width(), "height": layer.height()})
 
@@ -412,9 +417,10 @@ class LayerHandlers:
         project = QgsProject.instance()
         root = project.layerTreeRoot()
         layer_ids = list(dict.fromkeys(layer_ids))  # a repeated id would insert its node twice
+        tree_map = self._layer_tree_map(project)
         nodes = []
         for lid in layer_ids:
-            node = root.findLayer(lid)
+            node = tree_map.get(lid)
             if node is None:
                 raise CommandError(f"Layer not found in layer tree: {lid}")
             nodes.append(node)

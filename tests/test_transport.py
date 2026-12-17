@@ -393,6 +393,56 @@ async def test_handle_completion_ignores_malformed_layer_entries(mock_connection
     completion = await srv.handle_completion(None, SimpleNamespace(name="layer_id", value="roads"))
     assert completion is not None
     assert completion.values == ["roads_1"]
+    mock_connection.send_command.assert_called_once_with(
+        "get_layers", {"limit": 200, "offset": 0, "ids_only": True}, timeout=30
+    )
+
+
+@pytest.mark.asyncio
+async def test_handle_completion_falls_back_when_older_plugin_rejects_ids_only(mock_connection):
+    from types import SimpleNamespace
+
+    srv._completion_cache.clear()
+    srv._completion_cache_at = 0.0
+    mock_connection.send_command.side_effect = [
+        {
+            "status": "error",
+            "message": "get_layers: unexpected parameter(s) ids_only. Accepted: limit, offset",
+        },
+        {
+            "status": "success",
+            "result": {"layers": [{"id": "parcels_1"}, {"id": "roads_1"}]},
+        },
+    ]
+
+    completion = await srv.handle_completion(None, SimpleNamespace(name="layer_id", value="par"))
+    assert completion is not None
+    assert completion.values == ["parcels_1"]
+    assert mock_connection.send_command.call_count == 2
+    assert mock_connection.send_command.call_args_list[0].args == (
+        "get_layers",
+        {"limit": 200, "offset": 0, "ids_only": True},
+    )
+    assert mock_connection.send_command.call_args_list[1].args == (
+        "get_layers",
+        {"limit": 200, "offset": 0},
+    )
+
+
+@pytest.mark.asyncio
+async def test_handle_completion_does_not_retry_unrelated_tool_error(mock_connection):
+    from types import SimpleNamespace
+
+    srv._completion_cache.clear()
+    srv._completion_cache_at = 0.0
+    mock_connection.send_command.return_value = {
+        "status": "error",
+        "message": "QGIS is busy",
+    }
+
+    completion = await srv.handle_completion(None, SimpleNamespace(name="layer_id", value=""))
+    assert completion is None
+    assert mock_connection.send_command.call_count == 1
 
 
 def test_streamable_http_refuses_to_proxy_an_active_shared_token_by_default(monkeypatch):
