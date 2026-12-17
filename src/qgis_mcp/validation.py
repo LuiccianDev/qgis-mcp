@@ -7,7 +7,7 @@ catching invalid inputs early with clear ToolError messages.
 import re
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from qgis_mcp.helpers import ToolError
 
@@ -270,11 +270,87 @@ class MessageLogParams(BaseModel):
     limit: int = Field(default=100, ge=1, le=1000, description="Max log entries (1-1000)")
 
 
+_SENSITIVE_SETTING_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "api-key",
+    "credential",
+    "authcfg",
+    "passphrase",
+    "private_key",
+    "privatekey",
+    "private-key",
+)
+
+_SENSITIVE_SETTING_SEGMENTS = frozenset(
+    {
+        "auth",
+        "proxyuser",
+        "proxy_user",
+    }
+)
+
+_CONNECTION_CREDENTIAL_SEGMENTS = frozenset(
+    {
+        "username",
+        "user",
+        "password",
+        "authcfg",
+    }
+)
+
+
+def _validate_setting_key(key: str) -> str:
+    """Validate a QgsSettings key, rejecting empty, malformed, or sensitive credential paths."""
+    if re.search(r"[\x00-\x1f]", key):
+        raise ValueError("Setting key must not contain control characters")
+    normalized = re.sub(r"/+", "/", key.strip().replace("\\", "/")).strip("/")
+    segments = [seg.strip().lower() for seg in normalized.split("/") if seg.strip()]
+    if not segments:
+        raise ValueError("Setting key must be a non-empty string")
+    canonical = "/".join(segments)
+    if any(sub in canonical for sub in _SENSITIVE_SETTING_SUBSTRINGS) or any(
+        seg in _SENSITIVE_SETTING_SEGMENTS for seg in segments
+    ):
+        raise ValueError(f"Access to sensitive setting key is not allowed: {key!r}")
+    for idx, seg in enumerate(segments[:-1]):
+        rest = segments[idx + 1 :]
+        if (seg == "connections" or seg.startswith("connections-")) and any(
+            sub in _CONNECTION_CREDENTIAL_SEGMENTS for sub in rest
+        ):
+            raise ValueError(f"Access to sensitive setting key is not allowed: {key!r}")
+        if seg == "proxy" and any(sub in ("user", "username") for sub in rest):
+            raise ValueError(f"Access to sensitive setting key is not allowed: {key!r}")
+    return key
+
+
+class SettingKeyParams(BaseModel):
+    """Validation for get_setting and set_setting key parameter."""
+
+    key: str = Field(min_length=1, description="QGIS setting key path")
+
+    @field_validator("key")
+    @classmethod
+    def key_not_sensitive(cls, v: str) -> str:
+        return _validate_setting_key(v)
+
+
 class BatchCommandItem(BaseModel):
     """Validation for a single command item inside batch_commands."""
 
     type: str = Field(min_length=1, description="QGIS command name")
     params: dict[str, Any] = Field(default_factory=dict, description="Command arguments")
+
+    @model_validator(mode="after")
+    def validate_setting_commands(self) -> "BatchCommandItem":
+        if self.type in ("get_setting", "set_setting") and "key" in self.params:
+            SettingKeyParams(key=self.params["key"])
+        return self
 
 
 class LayoutGridParams(BaseModel):
