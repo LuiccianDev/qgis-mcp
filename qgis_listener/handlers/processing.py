@@ -50,6 +50,7 @@ from ..compat import (
 )
 from ..errors import CommandError
 from ..registry import command
+from ..wire import is_high_risk_algorithm
 
 # Reported errors reach the caller, so keep only the informative head of them.
 _MAX_TRACKED_ERRORS = 10
@@ -1048,6 +1049,83 @@ class ProcessingHandlers:
         )
         return registered
 
+    @staticmethod
+    def _child_static_parameters(child):
+        """Extract static string parameters from a model child algorithm, if available."""
+        param_sources = getattr(child, "parameterSources", None)
+        if not callable(param_sources):
+            return None
+        sources_map = param_sources()
+        if not isinstance(sources_map, dict) or not sources_map:
+            return None
+        static_params = {}
+        for pname, sources in sources_map.items():
+            if not isinstance(sources, (list, tuple)) or len(sources) != 1:
+                continue
+            static_val_fn = getattr(sources[0], "staticValue", None)
+            if callable(static_val_fn):
+                val = static_val_fn()
+                if isinstance(val, str):
+                    static_params[pname] = val
+        return static_params or None
+
+    def _find_high_risk_model_algorithms(self, alg, registry=None, _visited=None):
+        """Inspect a model algorithm's child steps (recursively) for high-risk algorithms."""
+        if alg is None:
+            return []
+        child_algs_fn = getattr(alg, "childAlgorithms", None)
+        if not callable(child_algs_fn):
+            return []
+        children = child_algs_fn()
+        if not isinstance(children, dict):
+            return []
+        visited = set() if _visited is None else _visited
+        alg_key = id(alg)
+        if alg_key in visited:
+            return []
+        visited.add(alg_key)
+
+        found = []
+        for child in children.values():
+            alg_id_fn = getattr(child, "algorithmId", None)
+            child_alg_id = alg_id_fn() if callable(alg_id_fn) else None
+            if not isinstance(child_alg_id, str):
+                continue
+            child_alg_fn = getattr(child, "algorithm", None)
+            nested = child_alg_fn() if callable(child_alg_fn) else None
+            if nested is None and registry is not None:
+                nested = registry.algorithmById(child_alg_id)
+            nested_risks = self._find_high_risk_model_algorithms(nested, registry, visited)
+            if nested_risks:
+                found.extend(nested_risks)
+                continue
+            nested_children_fn = getattr(nested, "childAlgorithms", None)
+            if callable(nested_children_fn) and isinstance(nested_children_fn(), dict):
+                continue
+            if is_high_risk_algorithm(child_alg_id, self._child_static_parameters(child)):
+                found.append(child_alg_id)
+        return sorted(set(found))
+
+    def _check_model_steps_risk(self, resolved, registry):
+        """Raise CommandError if any resolved model step (or nested model) is high-risk."""
+        high_risk = []
+        for step, alg_id in resolved:
+            step_alg = registry.algorithmById(alg_id)
+            nested_risks = self._find_high_risk_model_algorithms(step_alg, registry)
+            if nested_risks:
+                high_risk.extend(nested_risks)
+                continue
+            nested_children_fn = getattr(step_alg, "childAlgorithms", None)
+            if callable(nested_children_fn) and isinstance(nested_children_fn(), dict):
+                continue
+            if is_high_risk_algorithm(alg_id, step.get("parameters")):
+                high_risk.append(alg_id)
+        if high_risk:
+            raise CommandError(
+                "Model contains high-risk processing algorithm(s) "
+                f"({', '.join(sorted(set(high_risk)))}) which cannot be embedded in a model"
+            )
+
     @command
     def create_processing_model(
         self,
@@ -1088,6 +1166,7 @@ class ProcessingHandlers:
         defined_inputs = self._add_model_inputs(model, inputs)
         defined_steps = []
         resolved = self._resolve_model_steps(steps, registry)
+        self._check_model_steps_risk(resolved, registry)
         outputs_by_step = self._model_outputs_by_step(outputs, resolved, registry)
 
         for step_idx, (step, alg_id) in enumerate(resolved):
@@ -1139,6 +1218,7 @@ class ProcessingHandlers:
         from qgis.core import QgsProcessingDestinationParameter
 
         parameters = dict(parameters or {})
+        registry = QgsApplication.processingRegistry()
         if isinstance(model, str) and model.lower().endswith(".model3"):
             alg = QgsProcessingModelAlgorithm()
             if not alg.fromFile(model):
@@ -1146,7 +1226,6 @@ class ProcessingHandlers:
             alg.initAlgorithm()
             target = alg
         else:
-            registry = QgsApplication.processingRegistry()
             alg = registry.algorithmById(model)
             # Registered model ids carry a "model:" prefix, but callers see the
             # bare name in create_processing_model's response - accept both.
@@ -1156,6 +1235,13 @@ class ProcessingHandlers:
                 if alg is not None:
                     model = prefixed
             target = model
+
+        high_risk = self._find_high_risk_model_algorithms(alg, registry)
+        if high_risk:
+            raise CommandError(
+                f"Model '{model}' contains high-risk processing algorithm(s) "
+                f"({', '.join(high_risk)}) and cannot be executed through run_model"
+            )
 
         # Destination (sink/output) parameters have no default, so omitting one
         # aborts the run. The Processing GUI defaults them to a temporary layer;

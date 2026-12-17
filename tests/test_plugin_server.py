@@ -90,6 +90,67 @@ def test_batch_rejects_malformed_shapes(server, server_module):
     assert "'batch'" in results[1]["message"]
 
 
+def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(
+        server,
+        "_dispatch",
+        lambda cmd: (dispatched.append(cmd), {"status": "success", "result": {"ok": True}})[1],
+    )
+
+    results = server.batch(
+        [
+            {
+                "type": "execute_processing",
+                "params": {
+                    "algorithm": "native:postgisexecutesql",
+                    "parameters": {"DATABASE": "db", "SQL": "SELECT 1"},
+                },
+            },
+            {
+                "type": "execute_processing",
+                "params": {
+                    "algorithm": "NATIVE:FileDownloader",
+                    "parameters": {"URL": "http://127.0.0.1/m", "OUTPUT": "/tmp/m"},
+                },
+            },
+            {
+                "type": "start_processing_job",
+                "params": {"algorithm": "gdal:translate", "parameters": {"OUTPUT": "/tmp/a.tif"}},
+            },
+            {
+                "type": "execute_processing_batch",
+                "params": {
+                    "algorithm": "script:evil",
+                    "parameters_list": [{}],
+                },
+            },
+            {"type": "run_model", "params": {"model": "model:x"}},
+            {"type": "create_processing_model", "params": {"name": "m", "steps": []}},
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "native:buffer", "parameters": {"OUTPUT": "memory:"}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "gdal:translate", "parameters": {"OUTPUT": "memory:"}},
+            },
+        ]
+    )
+
+    assert [r["status"] for r in results] == [
+        "error",
+        "error",
+        "error",
+        "error",
+        "error",
+        "error",
+        "success",
+        "success",
+    ]
+    assert [c["params"]["algorithm"] for c in dispatched] == ["native:buffer", "gdal:translate"]
+
+
 def test_unserializable_result_is_answered_not_dropped(server, peer):
     (ours,) = server.clients
 

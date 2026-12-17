@@ -201,6 +201,88 @@ def test_overflow_boundary_is_inclusive():
 def test_plugin_and_client_batch_blocklists_match():
     """Both sides must refuse the same commands, or the guard is only advisory."""
     assert BATCH_BLOCKED_COMMANDS == CLIENT_BLOCKED
+    assert {"run_model", "create_processing_model"} <= BATCH_BLOCKED_COMMANDS
+
+
+def test_plugin_and_client_high_risk_algorithm_classifiers_match():
+    """Both sides must classify the exact same algorithms and batch entries as high-risk."""
+    import qgis_mcp.protocol as client_protocol
+
+    assert wire.HIGH_RISK_ALGORITHM_SUBSTRINGS == client_protocol.HIGH_RISK_ALGORITHM_SUBSTRINGS
+    assert wire.HIGH_RISK_ALGORITHMS == client_protocol.HIGH_RISK_ALGORITHMS
+    assert wire.HIGH_RISK_PROVIDER_PREFIXES == client_protocol.HIGH_RISK_PROVIDER_PREFIXES
+    assert (
+        wire.PROCESSING_BATCH_INSPECTED_COMMANDS
+        == client_protocol.PROCESSING_BATCH_INSPECTED_COMMANDS
+    )
+
+    cases = [
+        # SQL & database import algorithms (including casing/whitespace variants)
+        ("native:postgisexecutesql", {"DATABASE": "db", "SQL": "SELECT 1"}, True),
+        ("  NATIVE:PostGISExecuteSQL  ", {"DATABASE": "db", "SQL": "SELECT 1"}, True),
+        ("native:postgisexecuteandloadsql", {"DATABASE": "db", "SQL": "SELECT 1"}, True),
+        ("native:spatialiteexecutesql", {"DATABASE": "db", "SQL": "SELECT 1"}, True),
+        ("gdal:executesql", {"OUTPUT": "memory:"}, True),
+        ("native:importintopostgis", {"DATABASE": "db"}, True),
+        ("qgis:importintospatialite", {"DATABASE": "db"}, True),
+        ("native:exporttopostgresql", {"DATABASE": "db"}, True),
+        # Network downloader
+        ("native:filedownloader", {"URL": "http://127.0.0.1/x", "OUTPUT": "/tmp/x"}, True),
+        ("NATIVE:FILEDOWNLOADER", None, True),
+        # External script & model providers
+        ("script:custom_shell", {}, True),
+        ("model:my_model", {}, True),
+        # GDAL writing outside memory vs explicitly to memory
+        ("gdal:translate", {"INPUT": "r", "OUTPUT": "/tmp/out.tif"}, True),
+        ("gdal:translate", {"INPUT": "r", "OUTPUT": "TEMPORARY_OUTPUT"}, True),
+        ("gdal:translate", {"INPUT": "r"}, True),
+        ("gdal:translate", None, True),
+        ("gdal:translate", {"INPUT": "r", "OUTPUT": "memory:"}, False),
+        ("gdal:translate", {"INPUT": "r", "OUTPUT": "MEMORY:temp_layer"}, False),
+        # Benign spatial algorithms
+        ("native:buffer", {"INPUT": "lyr", "DISTANCE": 10, "OUTPUT": "/tmp/buf.gpkg"}, False),
+        ("native:clip", {"INPUT": "lyr", "OVERLAY": "ov", "OUTPUT": "TEMPORARY_OUTPUT"}, False),
+        ("", None, False),
+        (None, None, False),
+    ]
+    for alg, params, expected in cases:
+        assert wire.is_high_risk_algorithm(alg, params) is expected, (alg, params)
+        assert client_protocol.is_high_risk_algorithm(alg, params) is expected, (alg, params)
+
+    batch_cases = [
+        (
+            "execute_processing",
+            {"algorithm": "native:postgisexecutesql", "parameters": {"SQL": "SELECT 1"}},
+            True,
+        ),
+        (
+            "start_processing_job",
+            {"algorithm": "native:filedownloader", "parameters": {"URL": "http://127.0.0.1/a"}},
+            True,
+        ),
+        (
+            "execute_processing_batch",
+            {
+                "algorithm": "gdal:translate",
+                "parameters_list": [{"OUTPUT": "memory:"}, {"OUTPUT": "/tmp/disk.tif"}],
+            },
+            True,
+        ),
+        (
+            "execute_processing_batch",
+            {"algorithm": "gdal:translate", "parameters_list": [{"OUTPUT": "memory:"}]},
+            False,
+        ),
+        (
+            "execute_processing",
+            {"algorithm": "native:buffer", "parameters": {"INPUT": "a", "OUTPUT": "memory:"}},
+            False,
+        ),
+        ("ping", {"algorithm": "native:postgisexecutesql"}, False),
+    ]
+    for cmd_type, params, expected in batch_cases:
+        assert wire.is_high_risk_processing_command(cmd_type, params) is expected
+        assert client_protocol.is_high_risk_processing_command(cmd_type, params) is expected
 
 
 # ---------------------------------------------------------------------------

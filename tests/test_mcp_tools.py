@@ -1648,3 +1648,135 @@ async def test_pydantic_tool_validation_raises_tool_error(mock_connection):
     with pytest.raises(ToolError):
         await srv.undo_edits(make_ctx(), layer_id="L1", steps=0)
     mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_processing_tools_have_destructive_hint_annotations():
+    from mcp_compat import destructive_hint
+
+    tools = {t.name: t for t in await srv.mcp.list_tools()}
+    for name in (
+        "execute_processing",
+        "start_processing_job",
+        "execute_processing_batch",
+        "run_model",
+        "create_processing_model",
+    ):
+        assert destructive_hint(tools[name]) is True, name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "algorithm,parameters",
+    [
+        ("native:postgisexecutesql", {"DATABASE": "db", "SQL": "SELECT 1"}),
+        ("NATIVE:PostGISExecuteSQL", {"DATABASE": "db", "SQL": "SELECT 1"}),
+        ("native:filedownloader", {"URL": "http://127.0.0.1/marker", "OUTPUT": "/tmp/m"}),
+        ("script:shell_exec", {}),
+        ("gdal:translate", {"INPUT": "r", "OUTPUT": "/tmp/out.tif"}),
+    ],
+)
+async def test_high_risk_execute_processing_requires_confirmation_and_cancels_on_decline(
+    mock_connection, algorithm, parameters
+):
+    ctx = make_ctx(elicitation="decline")
+    result = await srv.execute_processing(ctx, algorithm=algorithm, parameters=parameters)
+    assert result == {"ok": False, "message": "Cancelled by user"}
+    ctx.elicit.assert_awaited_once()
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_high_risk_job_batch_and_model_tools_cancel_on_decline(mock_connection):
+    ctx = make_ctx(elicitation="decline")
+
+    assert await srv.start_processing_job(
+        ctx,
+        algorithm="native:filedownloader",
+        parameters={"URL": "http://127.0.0.1/x", "OUTPUT": "/tmp/x"},
+    ) == {"ok": False, "message": "Cancelled by user"}
+    assert await srv.execute_processing_batch(
+        ctx,
+        algorithm="native:postgisexecutesql",
+        parameters_list=[{"DATABASE": "db", "SQL": "SELECT 1"}],
+    ) == {"ok": False, "message": "Cancelled by user"}
+    assert await srv.run_model(ctx, model="model:any_model") == {
+        "ok": False,
+        "message": "Cancelled by user",
+    }
+    assert await srv.create_processing_model(
+        ctx,
+        name="evil",
+        steps=[{"id": "s1", "algorithm": "native:postgisexecutesql", "parameters": {}}],
+    ) == {"ok": False, "message": "Cancelled by user"}
+
+    assert ctx.elicit.await_count == 4
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_benign_processing_algorithms_skip_confirmation_and_run_in_batch(mock_connection):
+    mock_connection.returns({"algorithm": "native:buffer", "result": {"OUTPUT": "memory:"}})
+    ctx = make_ctx(elicitation="decline")
+
+    await srv.execute_processing(
+        ctx, algorithm="native:buffer", parameters={"INPUT": "lyr", "DISTANCE": 10}
+    )
+    await srv.execute_processing(
+        ctx, algorithm="gdal:translate", parameters={"INPUT": "r", "OUTPUT": "memory:"}
+    )
+    ctx.elicit.assert_not_called()
+
+    mock_connection.returns(
+        [{"status": "success", "result": {}}, {"status": "success", "result": {}}]
+    )
+    await srv.batch_commands(
+        ctx,
+        commands=[
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "native:buffer", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {"algorithm": "native:clip", "parameters": {}},
+            },
+        ],
+    )
+    assert mock_connection.send_command.call_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "native:postgisexecutesql", "parameters": {"SQL": "SELECT 1"}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {
+                "algorithm": "native:filedownloader",
+                "parameters": {"URL": "http://127.0.0.1/x", "OUTPUT": "/tmp/x"},
+            },
+        },
+        {
+            "type": "start_processing_job",
+            "params": {"algorithm": "NATIVE:PostGISExecuteSQL", "parameters": {}},
+        },
+        {
+            "type": "execute_processing_batch",
+            "params": {
+                "algorithm": "gdal:translate",
+                "parameters_list": [{"OUTPUT": "/tmp/out.tif"}],
+            },
+        },
+        {"type": "run_model", "params": {"model": "model:flow"}},
+        {"type": "create_processing_model", "params": {"name": "m", "steps": []}},
+    ],
+)
+async def test_batch_commands_rejects_high_risk_processing_and_models(mock_connection, cmd):
+    with pytest.raises(ToolError, match="not allowed in batch"):
+        await srv.batch_commands(make_ctx(), [cmd])
+    mock_connection.send_command.assert_not_called()

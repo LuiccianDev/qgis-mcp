@@ -22,6 +22,8 @@ from qgis_mcp.helpers import (
     code_failure_message,
     enrich_diagnose,
     feature_limit_error,
+    is_high_risk_algorithm,
+    is_high_risk_processing_command,
     make_image_response,
     make_layer_response,
     make_project_response,
@@ -1030,76 +1032,135 @@ class CompoundToolset:
         ) -> dict[str, Any] | list:
             return await _dispatch("render", render_actions, ctx, action, params)
 
+    async def _confirm_high_risk_algorithm(
+        self, ctx: Context, algorithm: str, parameters: Any, message: str
+    ) -> bool:
+        if not is_high_risk_algorithm(algorithm, parameters):
+            return True
+        return await self._confirm_destructive(ctx, message)
+
+    async def _processing_execute(self, ctx: Context, kwargs: dict[str, Any]) -> dict[str, Any]:
+        algorithm = kwargs["algorithm"]
+        parameters = kwargs["parameters"]
+        if not await self._confirm_high_risk_algorithm(
+            ctx,
+            algorithm,
+            parameters,
+            f"Run high-risk processing algorithm '{algorithm}'? "
+            "This may execute SQL, modify databases, download remote files, or run external commands.",
+        ):
+            return {"ok": False, "message": "Cancelled by user"}
+        await ctx.info(f"Running algorithm: {algorithm}")
+        await ctx.report_progress(0, 100)
+        payload = {"algorithm": algorithm, "parameters": parameters}
+        socket_timeout = _with_timeout(payload, kwargs)
+        if kwargs.get("load_results"):
+            payload["load_results"] = True
+        if kwargs.get("ellipsoid") is not None:
+            payload["ellipsoid"] = kwargs["ellipsoid"]
+        result = await self._send("execute_processing", payload, timeout=socket_timeout)
+        await ctx.report_progress(100, 100)
+        return result
+
+    async def _processing_execute_batch(
+        self, ctx: Context, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        algorithm = kwargs["algorithm"]
+        runs = kwargs["parameters_list"]
+        if is_high_risk_processing_command(
+            "execute_processing_batch",
+            {"algorithm": algorithm, "parameters_list": runs},
+        ) and not await self._confirm_destructive(
+            ctx,
+            f"Run high-risk processing algorithm '{algorithm}' across {len(runs)} "
+            "batch run(s)? This may execute SQL, modify databases, download remote files, "
+            "or run external commands.",
+        ):
+            return {"ok": False, "message": "Cancelled by user"}
+        await ctx.info(f"Batch processing {algorithm}: {len(runs)} run(s)")
+        payload = {"algorithm": algorithm, "parameters_list": runs}
+        if kwargs.get("ellipsoid") is not None:
+            payload["ellipsoid"] = kwargs["ellipsoid"]
+        socket_timeout = _with_timeout(payload, kwargs)
+        return await self._send("execute_processing_batch", payload, timeout=socket_timeout)
+
+    async def _processing_run_model(self, ctx: Context, kwargs: dict[str, Any]) -> dict[str, Any]:
+        model = kwargs["model"]
+        if not await self._confirm_destructive(
+            ctx,
+            f"Run processing model '{model}'? Models can execute multiple processing steps.",
+        ):
+            return {"ok": False, "message": "Cancelled by user"}
+        await ctx.info(f"Running model: {model}")
+        await ctx.report_progress(0, 100)
+        payload = {"model": model, "parameters": kwargs.get("parameters") or {}}
+        if kwargs.get("ellipsoid") is not None:
+            payload["ellipsoid"] = kwargs["ellipsoid"]
+        result = await self._send("run_model", payload, timeout=TIMEOUT_LONG)
+        await ctx.report_progress(100, 100)
+        return result
+
+    async def _processing_create_model(
+        self, ctx: Context, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        steps = kwargs["steps"]
+        high_risk_steps = [
+            step.get("algorithm")
+            for step in steps
+            if isinstance(step, dict)
+            and is_high_risk_algorithm(step.get("algorithm"), step.get("parameters"))
+        ]
+        if high_risk_steps and not await self._confirm_destructive(
+            ctx,
+            f"Create processing model '{kwargs['name']}' containing high-risk algorithm(s) "
+            f"({', '.join(str(a) for a in high_risk_steps)})?",
+        ):
+            return {"ok": False, "message": "Cancelled by user"}
+        await ctx.info(f"Building Processing model: {kwargs['name']} ({len(steps)} step(s))")
+        payload = {
+            "name": kwargs["name"],
+            "steps": steps,
+            "description": kwargs.get("description", ""),
+            "group": kwargs.get("group", "Models"),
+        }
+        for key in ("inputs", "outputs"):
+            if kwargs.get(key) is not None:
+                payload[key] = kwargs[key]
+        return await self._send("create_processing_model", payload, timeout=TIMEOUT_LONG)
+
+    async def _processing_start_job(self, ctx: Context, kwargs: dict[str, Any]) -> dict[str, Any]:
+        algorithm = kwargs["algorithm"]
+        parameters = kwargs["parameters"]
+        if not await self._confirm_high_risk_algorithm(
+            ctx,
+            algorithm,
+            parameters,
+            f"Start background job for high-risk processing algorithm '{algorithm}'? "
+            "This may execute SQL, modify databases, download remote files, or run external commands.",
+        ):
+            return {"ok": False, "message": "Cancelled by user"}
+        payload = {"algorithm": algorithm, "parameters": parameters}
+        if kwargs.get("load_results"):
+            payload["load_results"] = True
+        if kwargs.get("ellipsoid") is not None:
+            payload["ellipsoid"] = kwargs["ellipsoid"]
+        return await self._send("start_processing_job", payload)
+
     def _processing_actions(self) -> dict[str, _Action]:
-        async def processing_execute(ctx, kwargs):
-            await ctx.info(f"Running algorithm: {kwargs['algorithm']}")
-            await ctx.report_progress(0, 100)
-            payload = {"algorithm": kwargs["algorithm"], "parameters": kwargs["parameters"]}
-            socket_timeout = _with_timeout(payload, kwargs)
-            if kwargs.get("load_results"):
-                payload["load_results"] = True
-            if kwargs.get("ellipsoid") is not None:
-                payload["ellipsoid"] = kwargs["ellipsoid"]
-            result = await self._send("execute_processing", payload, timeout=socket_timeout)
-            await ctx.report_progress(100, 100)
-            return result
-
-        async def processing_execute_batch(ctx, kwargs):
-            runs = kwargs["parameters_list"]
-            await ctx.info(f"Batch processing {kwargs['algorithm']}: {len(runs)} run(s)")
-            payload = {"algorithm": kwargs["algorithm"], "parameters_list": runs}
-            if kwargs.get("ellipsoid") is not None:
-                payload["ellipsoid"] = kwargs["ellipsoid"]
-            socket_timeout = _with_timeout(payload, kwargs)
-            return await self._send("execute_processing_batch", payload, timeout=socket_timeout)
-
-        async def processing_run_model(ctx, kwargs):
-            await ctx.info(f"Running model: {kwargs['model']}")
-            await ctx.report_progress(0, 100)
-            payload = {"model": kwargs["model"], "parameters": kwargs.get("parameters") or {}}
-            if kwargs.get("ellipsoid") is not None:
-                payload["ellipsoid"] = kwargs["ellipsoid"]
-            result = await self._send("run_model", payload, timeout=TIMEOUT_LONG)
-            await ctx.report_progress(100, 100)
-            return result
-
-        async def processing_create_model(ctx, kwargs):
-            await ctx.info(
-                f"Building Processing model: {kwargs['name']} ({len(kwargs['steps'])} step(s))"
-            )
-            payload = {
-                "name": kwargs["name"],
-                "steps": kwargs["steps"],
-                "description": kwargs.get("description", ""),
-                "group": kwargs.get("group", "Models"),
-            }
-            for key in ("inputs", "outputs"):
-                if kwargs.get(key) is not None:
-                    payload[key] = kwargs[key]
-            return await self._send("create_processing_model", payload, timeout=TIMEOUT_LONG)
-
-        async def processing_start_job(ctx, kwargs):
-            payload = {"algorithm": kwargs["algorithm"], "parameters": kwargs["parameters"]}
-            if kwargs.get("load_results"):
-                payload["load_results"] = True
-            if kwargs.get("ellipsoid") is not None:
-                payload["ellipsoid"] = kwargs["ellipsoid"]
-            return await self._send("start_processing_job", payload)
-
         return {
-            "execute": processing_execute,
-            "execute_batch": processing_execute_batch,
+            "execute": self._processing_execute,
+            "execute_batch": self._processing_execute_batch,
             "list_algorithms": lambda ctx, kwargs: self._send(
                 "list_processing_algorithms", _picked(kwargs, (), ("search", "provider"))
             ),
             "get_providers": lambda ctx, kwargs: self._send("get_processing_providers"),
             "list_models": lambda ctx, kwargs: self._send("list_processing_models"),
-            "run_model": processing_run_model,
+            "run_model": self._processing_run_model,
             "get_help": lambda ctx, kwargs: self._send(
                 "get_algorithm_help", {"algorithm_id": kwargs["algorithm_id"]}
             ),
-            "create_model": processing_create_model,
-            "start_job": processing_start_job,
+            "create_model": self._processing_create_model,
+            "start_job": self._processing_start_job,
             "get_job": lambda ctx, kwargs: self._send(
                 "get_processing_job", {"job_id": kwargs["job_id"]} if kwargs.get("job_id") else {}
             ),
@@ -1154,6 +1215,7 @@ class CompoundToolset:
                 "- cancel_job: job_id (str)"
                 f"{_PARAMS_NOTE}"
             ),
+            annotations=ToolAnnotations(destructiveHint=True),
         )
         async def processing(
             ctx: Context, action: str, params: dict[str, Any] | None = None
@@ -1206,6 +1268,12 @@ class CompoundToolset:
                     raise ToolError(
                         f"Command {cmd_type!r} is not allowed in batch, "
                         "call it individually so confirmation can be requested"
+                    )
+                if is_high_risk_processing_command(cmd_type, cmd.get("params")):
+                    alg = (cmd.get("params") or {}).get("algorithm", "")
+                    raise ToolError(
+                        f"High-risk processing algorithm {alg!r} in {cmd_type!r} is not allowed "
+                        "in batch, call it individually so confirmation can be requested"
                     )
             return await self._send("batch", {"commands": commands}, timeout=TIMEOUT_LONG)
 

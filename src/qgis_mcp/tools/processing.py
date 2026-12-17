@@ -4,7 +4,11 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from qgis_mcp.helpers import checked_timeout
+from qgis_mcp.helpers import (
+    checked_timeout,
+    is_high_risk_algorithm,
+    is_high_risk_processing_command,
+)
 from qgis_mcp.tools.base import BaseToolset, Context
 from qgis_mcp.validation import ProcessingParams
 
@@ -17,10 +21,12 @@ class ProcessingToolset(BaseToolset):
     def _register_sync_tools(self) -> None:
         mcp = self.mcp
         _send = self._send
+        _confirm_destructive = self._confirm_destructive
         timeout_long = self.context.timeout_long
 
         @mcp.tool(
             title="Execute Processing",
+            annotations=ToolAnnotations(destructiveHint=True),
             description="Execute a QGIS Processing algorithm. Use get_algorithm_help to discover parameters. "
             "Layer params accept layer IDs or file paths. Set OUTPUT to 'memory:' for temp layers. "
             "timeout: seconds before the algorithm is cancelled (default 55). Raise it for heavy "
@@ -42,6 +48,12 @@ class ProcessingToolset(BaseToolset):
             instance: str | None = None,
         ) -> dict:
             self.validate(ProcessingParams, timeout=timeout)
+            if is_high_risk_algorithm(algorithm, parameters) and not await _confirm_destructive(
+                ctx,
+                f"Run high-risk processing algorithm '{algorithm}'? "
+                "This may execute SQL, modify databases, download remote files, or run external commands.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
             await ctx.info(f"Running algorithm: {algorithm}")
             await ctx.report_progress(0, 100)
             params: dict[str, Any] = {"algorithm": algorithm, "parameters": parameters}
@@ -65,6 +77,7 @@ class ProcessingToolset(BaseToolset):
 
         @mcp.tool(
             title="Start Processing Job",
+            annotations=ToolAnnotations(destructiveHint=True),
             description="Run a Processing algorithm as a QGIS background task, with no time limit, "
             "and return its job id at once. QGIS stays usable while it runs. Poll "
             "get_processing_job for progress and the result; cancel_processing_job stops it. Use it "
@@ -82,6 +95,12 @@ class ProcessingToolset(BaseToolset):
             ellipsoid: str | None = None,
             instance: str | None = None,
         ) -> dict:
+            if is_high_risk_algorithm(algorithm, parameters) and not await _confirm_destructive(
+                ctx,
+                f"Start background job for high-risk processing algorithm '{algorithm}'? "
+                "This may execute SQL, modify databases, download remote files, or run external commands.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
             params: dict[str, Any] = {"algorithm": algorithm, "parameters": parameters}
             if load_results:
                 params["load_results"] = True
@@ -117,6 +136,7 @@ class ProcessingToolset(BaseToolset):
     def _register_discovery_and_batch_tools(self) -> None:
         mcp = self.mcp
         _send = self._send
+        _confirm_destructive = self._confirm_destructive
         timeout_long = self.context.timeout_long
 
         @mcp.tool(
@@ -169,6 +189,7 @@ class ProcessingToolset(BaseToolset):
 
         @mcp.tool(
             title="Execute Processing Batch",
+            annotations=ToolAnnotations(destructiveHint=True),
             description="Run one algorithm once per parameter dict in 'parameters_list'. "
             "Returns a per-run result with index and success/error status. Use for applying "
             "the same operation over many inputs in a single round-trip. timeout: seconds for the "
@@ -184,6 +205,16 @@ class ProcessingToolset(BaseToolset):
             ellipsoid: str | None = None,
             instance: str | None = None,
         ) -> dict:
+            if is_high_risk_processing_command(
+                "execute_processing_batch",
+                {"algorithm": algorithm, "parameters_list": parameters_list},
+            ) and not await _confirm_destructive(
+                ctx,
+                f"Run high-risk processing algorithm '{algorithm}' across {len(parameters_list)} "
+                "batch run(s)? This may execute SQL, modify databases, download remote files, "
+                "or run external commands.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
             await ctx.info(f"Batch processing {algorithm}: {len(parameters_list)} run(s)")
             params: dict[str, Any] = {"algorithm": algorithm, "parameters_list": parameters_list}
             if ellipsoid is not None:
@@ -200,10 +231,12 @@ class ProcessingToolset(BaseToolset):
     def _register_model_tools(self) -> None:
         mcp = self.mcp
         _send = self._send
+        _confirm_destructive = self._confirm_destructive
         timeout_long = self.context.timeout_long
 
         @mcp.tool(
             title="Create Processing Model",
+            annotations=ToolAnnotations(destructiveHint=True),
             description=(
                 "Build QGIS Processing Model (.model3) from structured spec; save to user models folder, "
                 "register in Processing Toolbox. Only call needed: algorithm discovery + param validation "
@@ -238,6 +271,18 @@ class ProcessingToolset(BaseToolset):
             group: str = "Models",
             instance: str | None = None,
         ) -> dict[str, Any]:
+            high_risk_steps = [
+                step.get("algorithm")
+                for step in steps
+                if isinstance(step, dict)
+                and is_high_risk_algorithm(step.get("algorithm"), step.get("parameters"))
+            ]
+            if high_risk_steps and not await _confirm_destructive(
+                ctx,
+                f"Create processing model '{name}' containing high-risk algorithm(s) "
+                f"({', '.join(str(a) for a in high_risk_steps)})?",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
             await ctx.info(f"Building Processing model: {name} ({len(steps)} step(s))")
             params: dict[str, Any] = {
                 "name": name,
@@ -267,6 +312,7 @@ class ProcessingToolset(BaseToolset):
 
         @mcp.tool(
             title="Run Model",
+            annotations=ToolAnnotations(destructiveHint=True),
             description="Run a Processing model by registered id (e.g. 'model:myflow') or by a "
             ".model3 file path. 'parameters' maps the model's input names to values "
             "(layer ids/paths, numbers, etc.). ellipsoid: ellipsoid for distance/area measurements "
@@ -279,6 +325,11 @@ class ProcessingToolset(BaseToolset):
             ellipsoid: str | None = None,
             instance: str | None = None,
         ) -> dict:
+            if not await _confirm_destructive(
+                ctx,
+                f"Run processing model '{model}'? Models can execute multiple processing steps.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
             await ctx.info(f"Running model: {model}")
             await ctx.report_progress(0, 100)
             params: dict[str, Any] = {"model": model, "parameters": parameters or {}}
