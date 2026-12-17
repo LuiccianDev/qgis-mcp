@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 from typing import ClassVar
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 from qgis.core import (
     QgsLayerTreeGroup,
@@ -674,12 +674,6 @@ class LayerHandlers:
         "wfs": "srsname='{crs}' ",
     }
     _WEB_FIXED_CRS = "EPSG:3857"
-
-    @staticmethod
-    def _validate_http_url(value):
-        parsed = urlsplit(value)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-            raise CommandError("Web layer URL must use http:// or https://")
 
     @classmethod
     def _validate_web_source(cls, service, url):

@@ -36,6 +36,20 @@ def env_port():
     return port
 
 
+def allow_local_urls():
+    """Whether QGIS_MCP_ALLOW_LOCAL_URLS explicitly permits loopback/private web layer hosts.
+
+    Disabled by default to prevent SSRF against local services. Link-local
+    metadata ranges (169.254.0.0/16, fe80::/10) remain blocked regardless.
+    """
+    return os.environ.get("QGIS_MCP_ALLOW_LOCAL_URLS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 # The plugin package directory - where metadata.txt and icons/ live. Anchored
 # here rather than on each module's own ``__file__`` so a module inside a
 # subpackage (``handlers/``) still resolves them correctly.

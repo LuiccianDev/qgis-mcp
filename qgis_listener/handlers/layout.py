@@ -291,6 +291,7 @@ class LayoutHandlers:
         """Add a picture/SVG (logo, north arrow) to a print layout."""
         from qgis.core import QgsLayoutItemPicture
 
+        self._validate_local_picture_path(path)
         layout = self._get_layout(layout_name)
         pic = QgsLayoutItemPicture(layout)
         pic.setPicturePath(path)
