@@ -152,3 +152,47 @@ def test_extract_changelog_section_returns_version_body_and_fallback(tmp_path):
 
     missing = release.extract_changelog_section(fake_repo, "v9.9.9")
     assert "9.9.9" in missing
+
+
+def test_github_workflows_pin_all_external_actions_to_full_shas_and_configure_dependabot(tmp_path):
+    import re
+
+    import pytest
+    from scripts import release
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pinned = release.verify_workflow_action_pins(repo_root)
+    assert pinned >= 29
+
+    # Every non-local `uses:` must also carry a trailing `# vX.Y.Z` version comment
+    pin_with_comment_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}\s+#\s+v\d+\.\d+\.\d+$")
+    for wf in sorted((repo_root / ".github" / "workflows").glob("*.yml")):
+        for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), start=1):
+            match = release.WORKFLOW_USES_RE.match(line)
+            if not match:
+                continue
+            value = match.group(1).strip()
+            if value.startswith("./"):
+                continue
+            assert pin_with_comment_re.match(value), f"{wf.name}:{lineno}: {value}"
+
+    # Dependabot must be configured for weekly github-actions updates at "/"
+    dependabot = (repo_root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    assert 'package-ecosystem: "github-actions"' in dependabot
+    assert 'directory: "/"' in dependabot
+    assert 'interval: "weekly"' in dependabot
+
+    # verify_workflow_action_pins must reject mutable tags and short SHAs, while allowing local calls
+    fake_wf_dir = tmp_path / ".github" / "workflows"
+    fake_wf_dir.mkdir(parents=True)
+    (fake_wf_dir / "bad.yml").write_text(
+        "jobs:\n"
+        "  a:\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v7\n"
+        "      - uses: actions/setup-python@abcdef1\n"
+        "      - uses: ./.github/workflows/tests.yml\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unpinned GitHub Actions"):
+        release.verify_workflow_action_pins(tmp_path)
