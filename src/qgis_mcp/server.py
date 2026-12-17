@@ -850,7 +850,14 @@ async def handle_completion(ref, argument: CompletionArgument, context=None):
         try:
             now = time.monotonic()
             if now - _completion_cache_at >= _COMPLETION_TTL or not _completion_cache:
-                result = await _send("get_layers", {"limit": 200, "offset": 0})
+                try:
+                    result = await _send(
+                        "get_layers", {"limit": 200, "offset": 0, "ids_only": True}
+                    )
+                except ToolError as exc:
+                    if "ids_only" not in str(exc):
+                        raise
+                    result = await _send("get_layers", {"limit": 200, "offset": 0})
                 layers = result.get("layers", [])
                 _completion_cache = [
                     layer["id"]

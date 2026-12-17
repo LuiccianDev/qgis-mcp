@@ -195,7 +195,8 @@ class SessionHandlers:
         project.setDirty(True)
         self.iface.mapCanvas().refresh()
         while self._journal and self._journal[-1]["seq"] > checkpoint["seq"]:
-            self._journal.pop()
+            evicted = self._journal.pop()
+            self._journal_bytes = max(0, self._journal_bytes - evicted.get("bytes", 0))
         QgsMessageLog.logMessage(f"Checkpoint {checkpoint_id} restored", self.LOG_TAG, MSG_INFO)
         response = {"restored": checkpoint_id, **self._checkpoint_summary(checkpoint)}
         if unavailable:
@@ -216,8 +217,13 @@ class SessionHandlers:
         response = {"command_count": len(entries)}
         if self._journal_truncated:
             response["truncated"] = True
+            if self.MAX_JOURNAL_BYTES >= 1024 * 1024:
+                size_cap = f"{self.MAX_JOURNAL_BYTES / (1024 * 1024):g} MiB"
+            else:
+                size_cap = f"{self.MAX_JOURNAL_BYTES} bytes"
             response["note"] = (
-                f"The oldest commands were dropped: only {self.MAX_JOURNAL} are kept."
+                f"The oldest commands were dropped: the journal keeps at most "
+                f"{self.MAX_JOURNAL} commands and {size_cap}."
             )
         if path:
             with open(path, "w", encoding="utf-8") as fh:
@@ -227,5 +233,6 @@ class SessionHandlers:
             response["script"] = script
         if clear:
             self._journal.clear()
+            self._journal_bytes = 0
             self._journal_truncated = False
         return response
