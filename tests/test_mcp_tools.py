@@ -1652,7 +1652,21 @@ async def test_pydantic_tool_validation_raises_tool_error(mock_connection):
     with pytest.raises(ToolError):
         await srv.add_vector_layer(make_ctx(), path="/tmp/a.gpkg", provider="postgres")
     with pytest.raises(ToolError):
+        await srv.add_vector_layer(
+            make_ctx(),
+            path="<OGRVRTDataSource><OGRVRTLayer name='p'><SrcDataSource>&#47;vsicurl&#47;http&#58;//192.0.2.1/probe.geojson</SrcDataSource></OGRVRTLayer></OGRVRTDataSource>",
+        )
+    with pytest.raises(ToolError):
+        await srv.add_vector_layer(make_ctx(), path=r"\\192.0.2.1\share\probe.gpkg")
+    with pytest.raises(ToolError):
         await srv.add_raster_layer(make_ctx(), path="/tmp/a.tif", provider="wms")
+    with pytest.raises(ToolError):
+        await srv.add_raster_layer(
+            make_ctx(),
+            path="<GDAL_WMS><Service name='WMS'><ServerUrl>http&#58;//192.0.2.1/probe</ServerUrl></Service></GDAL_WMS>",
+        )
+    with pytest.raises(ToolError):
+        await srv.add_raster_layer(make_ctx(), path="//192.0.2.1/share/probe.tif")
     mock_connection.send_command.assert_not_called()
 
 
