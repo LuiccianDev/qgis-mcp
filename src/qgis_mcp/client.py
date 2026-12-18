@@ -160,7 +160,7 @@ class QgisMCPClient:
         """Serialize *command* to UTF-8 JSON bytes and enforce ``MAX_MESSAGE_SIZE``."""
         try:
             data = json.dumps(command, allow_nan=False).encode("utf-8")
-        except (TypeError, RecursionError) as err:
+        except (TypeError, ValueError, RecursionError) as err:
             raise SerializationError(
                 f"Command {command.get('type')!r} is not JSON serializable: {err}"
             ) from err

@@ -392,20 +392,65 @@ def test_client_send_command_rejects_invalid_timeouts_without_disconnecting(bad_
 
 @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
 def test_client_rejects_non_finite_floats_without_dropping_socket(bad_value):
+    from qgis_mcp.protocol import SerializationError
+
     client = QgisMCPClient()
     sock = MagicMock()
     client.socket = sock
 
-    with pytest.raises(ValueError):
+    with pytest.raises(SerializationError, match="not JSON serializable"):
         client.send_command("set_canvas_scale", {"scale": bad_value})
     sock.sendall.assert_not_called()
     sock.close.assert_not_called()
     assert client.socket is sock
 
-    with pytest.raises(ValueError):
+    with pytest.raises(SerializationError, match="not JSON serializable"):
         client._send_and_recv_frame({"type": "ping", "params": {"x": bad_value}}, timeout=30)
     sock.sendall.assert_not_called()
     sock.close.assert_not_called()
+    assert client.socket is sock
+
+
+@pytest.mark.parametrize("kind", ["list", "dict"])
+def test_client_rejects_circular_references_without_dropping_socket_or_retrying(connected, kind):
+    from qgis_mcp.protocol import SerializationError
+
+    if kind == "list":
+        payload = []
+        payload.append(payload)
+    else:
+        payload = {}
+        payload["self"] = payload
+
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+
+    with pytest.raises(SerializationError, match="not JSON serializable"):
+        client.send_command("ping", {"cycle": payload})
+    sock.sendall.assert_not_called()
+    sock.close.assert_not_called()
+    assert client.socket is sock
+
+    with pytest.raises(SerializationError, match="not JSON serializable"):
+        client._send_and_recv_frame({"type": "ping", "params": {"cycle": payload}}, timeout=30)
+    sock.sendall.assert_not_called()
+    sock.close.assert_not_called()
+    assert client.socket is sock
+
+    connected("default")
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+        patch("qgis_mcp.server._invalidate_connection") as mock_invalidate,
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+        patch.object(client, "send_command", wraps=client.send_command) as spy_send,
+        pytest.raises(SerializationError, match="not JSON serializable"),
+    ):
+        _send_sync("ping", {"cycle": payload})
+
+    assert spy_send.call_count == 1
+    mock_sleep.assert_not_called()
+    mock_invalidate.assert_not_called()
     assert client.socket is sock
 
 
