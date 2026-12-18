@@ -233,6 +233,9 @@ class ConnectionHandlers:
         if name in existing:
             raise CommandError(f"A saved PostgreSQL connection named {name!r} already exists")
 
+        if connection_mode == "endpoint_using_auth_manager":
+            self._validate_host(given["host"], port, label="PostgreSQL host")
+
         uri = QgsDataSourceUri()
         target = getattr(self, builder)(uri, given, ssl_value)
         connection = self._probe_connection(metadata, uri, target)

@@ -173,7 +173,12 @@ class HandlerBase:
         if mapped is not None:
             candidates.append(mapped)
         for addr in candidates:
-            if addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+            if (
+                addr.is_link_local
+                or addr.is_multicast
+                or addr.is_unspecified
+                or (addr.is_reserved and not addr.is_loopback)
+            ):
                 raise CommandError(f"{label} target address is not allowed: {ip}")
             if not allow_local and (addr.is_loopback or addr.is_private):
                 raise CommandError(
@@ -309,6 +314,56 @@ class HandlerBase:
             resolved_host = info[4][0].split("%", 1)[0]
             cls._check_ip_address(ipaddress.ip_address(resolved_host), allow_local, label)
         if resolved_hosts is not None:
+            resolved_hosts.add(key)
+
+    @classmethod
+    def _validate_host(cls, host, port, label="PostgreSQL host"):
+        """Validate a network host (or libpq comma-separated host list) against SSRF targets."""
+        if not isinstance(host, str) or not host.strip():
+            raise CommandError(f"Invalid {label}")
+        parts = [part.strip() for part in host.split(",")]
+        if any(not part for part in parts):
+            raise CommandError(f"Invalid {label}: {host}")
+
+        allow_local = allow_local_urls()
+        resolved_hosts = set()
+        deadline = time.monotonic() + cls._DNS_TOTAL_BUDGET
+        for raw_part in parts:
+            if raw_part.startswith("[") or raw_part.endswith("]"):
+                if not (raw_part.startswith("[") and raw_part.endswith("]")):
+                    raise CommandError(f"Invalid {label}: {host}")
+                candidate = raw_part[1:-1]
+            else:
+                candidate = raw_part
+            if not candidate:
+                raise CommandError(f"Invalid {label}: {host}")
+
+            bare_host = candidate.split("%", 1)[0]
+            try:
+                ip = ipaddress.ip_address(bare_host)
+            except ValueError:
+                ip = None
+
+            if ip is not None:
+                cls._check_ip_address(ip, allow_local, label)
+                continue
+
+            key = (candidate.lower(), port)
+            if key in resolved_hosts:
+                continue
+            if len(resolved_hosts) >= cls._DNS_MAX_DISTINCT_HOSTS:
+                raise CommandError(
+                    f"Too many distinct hostnames to resolve in {label} "
+                    f"(max {cls._DNS_MAX_DISTINCT_HOSTS})"
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CommandError(f"DNS validation budget exceeded for {label}")
+            timeout = min(cls._DNS_TIMEOUT, remaining)
+            infos = cls._resolve_host_bounded(candidate, port, label=label, timeout=timeout)
+            for info in infos:
+                resolved_host = info[4][0].split("%", 1)[0]
+                cls._check_ip_address(ipaddress.ip_address(resolved_host), allow_local, label)
             resolved_hosts.add(key)
 
     @staticmethod

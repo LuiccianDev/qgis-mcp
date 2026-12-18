@@ -193,6 +193,25 @@ def make_render_response(result: dict, width: int, height: int, path: str | None
     return content
 
 
+def pg_connection_confirm_message(
+    name: str,
+    host: str | None = None,
+    port: int | None = None,
+    service: str | None = None,
+) -> str:
+    """Format a destructive-confirmation prompt for create_postgresql_connection."""
+    parts: list[str] = []
+    if host:
+        endpoint = f"{host}:{port}" if port is not None else host
+        parts.append(f"host '{endpoint}'")
+    elif port is not None:
+        parts.append(f"port {port}")
+    if service:
+        parts.append(f"service '{service}'")
+    target = f" ({', '.join(parts)})" if parts else ""
+    return f"Create and probe PostgreSQL connection '{name}'{target}?"
+
+
 LLMS_CONTEXT_TEXT = """# QGIS MCP - LLM Context
 
 ## Overview
