@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from conftest import COMPOUND_TOOL_COUNT, make_ctx
-from mcp_compat import connect, schema
+from mcp_compat import connect, is_error, schema
 from qgis_mcp.compound_tools import FastMCP, register_compound_tools
 from qgis_mcp.server import ToolError
 
@@ -148,7 +148,7 @@ async def test_compound_field_and_analysis_dispatch():
             res = await client.call_tool(
                 "processing", {"action": "run_model", "params": {"model": bad_model}}
             )
-            assert res.isError is True
+            assert is_error(res) is True
         send.assert_not_called()
 
 
