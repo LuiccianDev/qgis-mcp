@@ -13,6 +13,7 @@ import os
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -170,12 +171,10 @@ def test_invalidate_connection_only_drops_its_own_instance(clean_pool):
     client_a = MagicMock(spec=QgisMCPClient)
     client_b = MagicMock(spec=QgisMCPClient)
     srv._qgis_connections.update({"a": client_a, "b": client_b})
-    srv._connection_validated_at.update({"a": 1.0, "b": 2.0})
 
     srv._invalidate_connection("a")
 
     assert srv._qgis_connections == {"b": client_b}
-    assert srv._connection_validated_at == {"b": 2.0}
     client_a.disconnect.assert_called_once()
     client_b.disconnect.assert_not_called()
 
@@ -296,7 +295,10 @@ async def test_every_tool_forwards_instance():
     assert len(tool_fns) == len(tools), "some tools are not module-level functions"
 
     checked, skipped = 0, []
-    with patch("qgis_mcp.server._send_sync", fake_send_sync):
+    with (
+        patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "default=9878,probe=9879"}, clear=True),
+        patch("qgis_mcp.server._send_sync", fake_send_sync),
+    ):
         for fn in tool_fns:
             sig = inspect.signature(fn)
             if "instance" not in sig.parameters:
@@ -534,9 +536,13 @@ def test_client_names_a_foreign_listener_on_framing_errors():
     thread.start()
     client = QgisMCPClient("127.0.0.1", port)
     try:
+        from qgis_mcp.protocol import FramingError
+
         assert client.connect()
-        with pytest.raises(ConnectionError, match=rf"127\.0\.0\.1:{port}.*another program"):
+        with pytest.raises(FramingError, match=rf"127\.0\.0\.1:{port}") as exc_info:
             client.send_command("ping", timeout=5)
+        assert not isinstance(exc_info.value, ConnectionError)
+        assert "another program" not in str(exc_info.value)
         assert client.socket is None
     finally:
         done.set()
@@ -841,3 +847,562 @@ async def test_async_send_preserves_retry_schedules_and_error_hints(cold_start):
 
     assert client.send_command.call_count == 1
     mock_async_sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env", "expected_match"),
+    [
+        ({"QGIS_MCP_INSTANCES": "bad_entry_without_port"}, "must be 'name=port'"),
+        ({"QGIS_MCP_PORT": "not-a-port"}, "QGIS_MCP_PORT must be an integer 1-65535"),
+    ],
+)
+async def test_list_qgis_instances_wraps_invalid_config_as_tool_error(env, expected_match):
+    """Invalid QGIS_MCP_INSTANCES or QGIS_MCP_PORT surfaces as ToolError, not raw ValueError."""
+    with (
+        patch.dict(os.environ, env, clear=True),
+        pytest.raises(ToolError, match=expected_match),
+    ):
+        await srv.list_qgis_instances(make_ctx())
+
+
+@pytest.mark.asyncio
+async def test_cancelling_inflight_calls_does_not_starve_healthy_instance_or_default_executor(
+    connected,
+):
+    """Repeated in-flight cancellations on a blocked instance must not exhaust the default pool."""
+    loop = asyncio.get_running_loop()
+    prev_default_executor = getattr(loop, "_default_executor", None)
+    bounded_default = ThreadPoolExecutor(max_workers=2, thread_name_prefix="test-bounded-default")
+    loop.set_default_executor(bounded_default)
+
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    in_flight = 0
+    max_in_flight = 0
+    worker_threads: set[int] = set()
+    counter_lock = threading.Lock()
+
+    def slow_send(command_type, params=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        with counter_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            worker_threads.add(threading.get_ident())
+        slow_started.set()
+        try:
+            release_slow.wait(timeout=5.0)
+            return {"status": "success", "result": {"cmd": command_type}}
+        finally:
+            with counter_lock:
+                in_flight -= 1
+
+    slow_client = MagicMock(spec=QgisMCPClient)
+    slow_client.socket = MagicMock()
+    slow_client.send_command.side_effect = slow_send
+
+    healthy_client = MagicMock(spec=QgisMCPClient)
+    healthy_client.socket = MagicMock()
+    healthy_client.send_command.return_value = {
+        "status": "success",
+        "result": {"pong": True, "qgis_version": "3.40.0", "profile_folder": "/p/default"},
+    }
+    clients = {"slow": slow_client, "healthy": healthy_client}
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(5)
+    healthy_port = listener.getsockname()[1]
+
+    cache_uri = srv._cache_as_resource({"hello": "world"})
+    cache_id = cache_uri.rsplit("/", 1)[-1]
+
+    try:
+        with (
+            patch.dict(
+                os.environ,
+                {"QGIS_MCP_INSTANCES": f"slow=127.0.0.1:9876,healthy=127.0.0.1:{healthy_port}"},
+                clear=True,
+            ),
+            patch("qgis_mcp.server.get_qgis_connection", side_effect=lambda name: clients[name]),
+            patch(
+                "qgis_mcp.server._probe_instance",
+                side_effect=lambda name, host, port: name == "healthy",
+            ),
+        ):
+            connected("slow", "healthy")
+
+            # Start and cancel more in-flight calls than the bounded default executor has workers.
+            for idx in range(4):
+                task = asyncio.create_task(srv._send(f"render_{idx}", instance="slow"))
+                if idx == 0:
+                    assert await asyncio.to_thread(slow_started.wait, 5.0)
+                else:
+                    await asyncio.sleep(0.01)
+                t0 = time.perf_counter()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                cancel_elapsed = time.perf_counter() - t0
+                assert cancel_elapsed < 0.1, (
+                    f"cancelled caller blocked for {cancel_elapsed * 1000:.1f} ms"
+                )
+
+            # Healthy instance, list_qgis_instances, and cached_resource must stay responsive.
+            t0 = time.perf_counter()
+            ping_res = await asyncio.wait_for(srv._send("ping", instance="healthy"), timeout=0.5)
+            assert ping_res["pong"] is True
+            assert time.perf_counter() - t0 < 0.2
+
+            t0 = time.perf_counter()
+            listed = await asyncio.wait_for(srv.list_qgis_instances(make_ctx()), timeout=0.5)
+            assert listed["count"] == 2
+            assert time.perf_counter() - t0 < 0.2
+
+            t0 = time.perf_counter()
+            cached = await asyncio.wait_for(srv.cached_resource(cache_id), timeout=0.5)
+            assert json.loads(cached) == {"hello": "world"}
+            assert time.perf_counter() - t0 < 0.2
+
+            # Release the blocked worker and confirm a follow-up call uses the same single worker.
+            release_slow.set()
+            followup = await asyncio.wait_for(srv._send("after", instance="slow"), timeout=1.0)
+            assert followup == {"cmd": "after"}
+            assert max_in_flight == 1
+            assert len(worker_threads) == 1
+    finally:
+        release_slow.set()
+        srv._resource_cache.pop(cache_id, None)
+        listener.close()
+        if prev_default_executor is not None:
+            loop.set_default_executor(prev_default_executor)
+            bounded_default.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_followup_after_inflight_cancellation_waits_for_prior_worker_asynchronously(
+    connected,
+):
+    """A follow-up call after in-flight cancellation waits on the prior worker without overlapping."""
+    started = threading.Event()
+    release = threading.Event()
+    in_flight = 0
+    max_in_flight = 0
+    calls: list[str] = []
+    counter_lock = threading.Lock()
+
+    def gated_send(command_type, params=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        with counter_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            calls.append(command_type)
+        try:
+            if command_type == "first":
+                started.set()
+                release.wait(timeout=5.0)
+                raise CommandTimeout("first timed out after caller cancelled")
+            return {"status": "success", "result": {"cmd": command_type}}
+        finally:
+            with counter_lock:
+                in_flight -= 1
+
+    client = MagicMock(spec=QgisMCPClient)
+    client.socket = MagicMock()
+    client.send_command.side_effect = gated_send
+
+    try:
+        with (
+            patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "a=9876"}, clear=True),
+            patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+            patch("qgis_mcp.server._invalidate_connection"),
+        ):
+            connected("a")
+            first = asyncio.create_task(srv._send("first", instance="a"))
+            assert await asyncio.to_thread(started.wait, 5.0)
+
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            # Second caller waits asynchronously on the orphaned worker; cancelling it is prompt too.
+            second = asyncio.create_task(srv._send("second", instance="a"))
+            await asyncio.sleep(0.02)
+            assert not second.done()
+            assert calls == ["first"]
+
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+
+            # Third caller waits for the first worker, ignores its orphaned error, then runs cleanly.
+            third = asyncio.create_task(srv._send("third", instance="a"))
+            await asyncio.sleep(0.02)
+            assert not third.done()
+            assert calls == ["first"]
+
+            release.set()
+            assert await asyncio.wait_for(third, timeout=1.0) == {"cmd": "third"}
+            assert max_in_flight == 1
+            assert calls == ["first", "third"]
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_unknown_instance_names_do_not_allocate_locks_or_executors():
+    """Rejecting unknown instance names in _send must add zero lock or executor entries."""
+    loop = asyncio.get_running_loop()
+    locks_before = set(srv._async_instance_locks.get(loop, ()))
+    inflight_before = set(srv._inflight_instance_workers.get(loop, ()))
+    executors_before = set(srv._instance_executors)
+
+    with patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "a=9876,b=9877"}, clear=True):
+        for name in ["", *(f"unknown_{i}" for i in range(25))]:
+            with pytest.raises(
+                ToolError,
+                match=r"Unknown QGIS instance: .*Configured instances: a, b",
+            ):
+                await srv._send("ping", instance=name)
+
+    assert set(srv._async_instance_locks.get(loop, ())) == locks_before
+    assert set(srv._inflight_instance_workers.get(loop, ())) == inflight_before
+    assert set(srv._instance_executors) == executors_before
+
+
+@pytest.mark.asyncio
+async def test_server_lifespan_shutdown_clears_executors_without_hanging_on_stalled_worker(
+    connected,
+):
+    """server_lifespan teardown shuts down per-instance executors without waiting on stalled sockets."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def stalled_send(command_type, params=None, timeout=30):
+        started.set()
+        release.wait(timeout=5.0)
+        return {"status": "success", "result": {"ok": True}}
+
+    client = MagicMock(spec=QgisMCPClient)
+    client.socket = MagicMock()
+    client.send_command.side_effect = stalled_send
+
+    try:
+        with (
+            patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "stalled=9876"}, clear=True),
+            patch("qgis_mcp.server.get_qgis_connection", return_value=client),
+        ):
+            connected("stalled")
+            t_exit_start = 0.0
+            async with srv.server_lifespan(srv.mcp):
+                task = asyncio.create_task(srv._send("render_map", instance="stalled"))
+                assert await asyncio.to_thread(started.wait, 5.0)
+                assert "stalled" in srv._instance_executors
+
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                t_exit_start = time.perf_counter()
+
+            shutdown_elapsed = time.perf_counter() - t_exit_start
+            assert shutdown_elapsed < 0.2, (
+                f"lifespan shutdown stalled for {shutdown_elapsed * 1000:.1f} ms"
+            )
+            assert srv._instance_executors == {}
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency", [4, 8])
+async def test_concurrent_cold_start_coalesces_reconnect_attempts(
+    cold_start, clean_pool, concurrency
+):
+    """4 or 8 concurrent cold-start calls share one 5-attempt / 11.0s reconnect schedule."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+
+    connect_calls = 0
+    real_connect = QgisMCPClient.connect
+
+    def counting_connect(self, timeout=3.0):
+        nonlocal connect_calls
+        connect_calls += 1
+        return real_connect(self, timeout=timeout)
+
+    with (
+        patch.dict(os.environ, {"QGIS_MCP_INSTANCES": f"a=127.0.0.1:{closed_port}"}, clear=True),
+        patch.object(QgisMCPClient, "connect", autospec=True, side_effect=counting_connect),
+        patch("qgis_mcp.server.asyncio.sleep", new_callable=AsyncMock) as mock_async_sleep,
+        patch("qgis_mcp.server.time.sleep") as mock_time_sleep,
+    ):
+        results = await asyncio.gather(
+            *(srv._send("ping", instance="a") for _ in range(concurrency)),
+            return_exceptions=True,
+        )
+
+    assert len(results) == concurrency
+    for res in results:
+        assert isinstance(res, ToolError)
+        assert "Could not connect to QGIS instance 'a'" in str(res)
+    assert connect_calls == srv._FIRST_CONNECT_RETRIES
+    assert [c.args[0] for c in mock_async_sleep.await_args_list] == list(srv._FIRST_CONNECT_DELAYS)
+    mock_time_sleep.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_post_connect_timeout_coalesces_reconnect_attempts(connected, clean_pool):
+    """4 concurrent post-connect TimeoutError calls share one 3-attempt reconnect schedule."""
+    connect_calls = 0
+
+    def timeout_connect(self, timeout=3.0):
+        nonlocal connect_calls
+        connect_calls += 1
+        self.last_error = TimeoutError("timed out")
+        return False
+
+    with (
+        patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "a=127.0.0.1:9876"}, clear=True),
+        patch.object(QgisMCPClient, "connect", autospec=True, side_effect=timeout_connect),
+        patch("qgis_mcp.server.asyncio.sleep", new_callable=AsyncMock) as mock_async_sleep,
+        patch("qgis_mcp.server.time.sleep") as mock_time_sleep,
+    ):
+        connected("a")
+        results = await asyncio.gather(
+            *(srv._send("ping", instance="a") for _ in range(4)),
+            return_exceptions=True,
+        )
+
+    assert len(results) == 4
+    for res in results:
+        assert isinstance(res, ToolError)
+        assert "Could not connect to QGIS instance 'a'" in str(res)
+    assert connect_calls == srv._MAX_RETRIES
+    assert [c.args[0] for c in mock_async_sleep.await_args_list] == list(srv._RETRY_DELAYS)
+    mock_time_sleep.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_coalesced_followers_preserve_error_hint_formatting(cold_start, clean_pool):
+    """Terminal leader errors reach every coalesced follower with _get_error_hint intact."""
+    with (
+        patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "a=127.0.0.1:9876"}, clear=True),
+        patch(
+            "qgis_mcp.server.get_qgis_connection",
+            side_effect=ConnectionRefusedError("Connection refused"),
+        ) as mock_get_conn,
+        patch("qgis_mcp.server.asyncio.sleep", new_callable=AsyncMock) as mock_async_sleep,
+    ):
+        results = await asyncio.gather(
+            *(srv._send("ping", instance="a") for _ in range(4)),
+            return_exceptions=True,
+        )
+
+    assert len(results) == 4
+    for res in results:
+        assert isinstance(res, ToolError)
+        assert "Connection refused" in str(res)
+        assert "HINT:" in str(res)
+    assert mock_get_conn.call_count == srv._FIRST_CONNECT_RETRIES
+    assert [c.args[0] for c in mock_async_sleep.await_args_list] == list(srv._FIRST_CONNECT_DELAYS)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cold_start_recovers_on_late_connect(cold_start, clean_pool):
+    """When QGIS starts on attempt 3, all waiting callers reuse the socket and succeed serially."""
+    connect_calls = 0
+    in_flight = 0
+    max_in_flight = 0
+    counter_lock = threading.Lock()
+
+    def late_connect(self, timeout=3.0):
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls < 3:
+            self.last_error = ConnectionRefusedError("Connection refused")
+            return False
+        self.socket = MagicMock()
+        self.socket.getpeername.return_value = ("127.0.0.1", 9876)
+        self.last_error = None
+        return True
+
+    def serialized_send(self, command_type, params=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        with counter_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            time.sleep(0.01)
+            return {"status": "success", "result": {"cmd": command_type}}
+        finally:
+            with counter_lock:
+                in_flight -= 1
+
+    with (
+        patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "a=127.0.0.1:9876"}, clear=True),
+        patch.object(QgisMCPClient, "connect", autospec=True, side_effect=late_connect),
+        patch.object(
+            QgisMCPClient,
+            "is_alive",
+            autospec=True,
+            side_effect=lambda self: self.socket is not None,
+        ),
+        patch.object(QgisMCPClient, "send_command", autospec=True, side_effect=serialized_send),
+        patch("qgis_mcp.server.asyncio.sleep", new_callable=AsyncMock) as mock_async_sleep,
+    ):
+        results = await asyncio.gather(
+            srv._send("cmd_0", instance="a"),
+            srv._send("cmd_1", instance="a"),
+            srv._send("cmd_2", instance="a"),
+            srv._send("cmd_3", instance="a"),
+        )
+
+    assert results == [{"cmd": f"cmd_{i}"} for i in range(4)]
+    assert connect_calls == 3
+    assert max_in_flight == 1
+    assert [c.args[0] for c in mock_async_sleep.await_args_list] == [1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_leader_caller_keeps_followers_healthy_and_cleans_up_last_waiter(
+    cold_start, clean_pool
+):
+    """Cancelling the leader caller preserves followers; cancelling the last waiter cancels leader."""
+    loop = asyncio.get_running_loop()
+    sleep_entered = asyncio.Event()
+    release_sleep = asyncio.Event()
+    allow_connect = False
+    connect_calls = 0
+
+    def controlled_connect(self, timeout=3.0):
+        nonlocal connect_calls
+        connect_calls += 1
+        if not allow_connect:
+            self.last_error = ConnectionRefusedError("Connection refused")
+            return False
+        self.socket = MagicMock()
+        self.socket.getpeername.return_value = ("127.0.0.1", 9876)
+        self.last_error = None
+        return True
+
+    def ok_send(self, command_type, params=None, timeout=30):
+        return {"status": "success", "result": {"cmd": command_type}}
+
+    async def gated_sleep(delay):
+        sleep_entered.set()
+        await release_sleep.wait()
+
+    real_sleep = asyncio.sleep
+    with (
+        patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "a=127.0.0.1:9876"}, clear=True),
+        patch.object(QgisMCPClient, "connect", autospec=True, side_effect=controlled_connect),
+        patch.object(
+            QgisMCPClient,
+            "is_alive",
+            autospec=True,
+            side_effect=lambda self: self.socket is not None,
+        ),
+        patch.object(QgisMCPClient, "send_command", autospec=True, side_effect=ok_send),
+        patch("qgis_mcp.server.asyncio.sleep", side_effect=gated_sleep),
+    ):
+        # 1. Cancel the leader caller while two followers wait: followers still recover.
+        leader_caller = asyncio.create_task(srv._send("leader_cmd", instance="a"))
+        await sleep_entered.wait()
+
+        follower_1 = asyncio.create_task(srv._send("f1", instance="a"))
+        follower_2 = asyncio.create_task(srv._send("f2", instance="a"))
+        await real_sleep(0)
+        await real_sleep(0)
+
+        flight = srv._get_active_reconnect(loop, "a")
+        assert flight is not None
+        assert flight.waiters == 3
+
+        leader_caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader_caller
+
+        assert not flight.task.done()
+        assert flight.waiters == 2
+
+        allow_connect = True
+        release_sleep.set()
+        res_1, res_2 = await asyncio.gather(follower_1, follower_2)
+        assert res_1 == {"cmd": "f1"}
+        assert res_2 == {"cmd": "f2"}
+        assert flight.task.done()
+        assert srv._get_active_reconnect(loop, "a") is None
+        assert connect_calls == 2
+
+        # 2. Cancel all waiters on a new flight: leader task is cancelled cleanly with no leak.
+        srv._invalidate_connection("a")
+        srv._first_connected.clear()
+        allow_connect = False
+        sleep_entered.clear()
+        release_sleep.clear()
+
+        w1 = asyncio.create_task(srv._send("w1", instance="a"))
+        await sleep_entered.wait()
+        w2 = asyncio.create_task(srv._send("w2", instance="a"))
+        await real_sleep(0)
+        await real_sleep(0)
+
+        flight2 = srv._get_active_reconnect(loop, "a")
+        assert flight2 is not None
+        assert flight2.waiters == 2
+
+        w1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w1
+        assert not flight2.task.done()
+        assert flight2.waiters == 1
+
+        w2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w2
+        assert flight2.task.done()
+        assert flight2.task.cancelled()
+        assert srv._get_active_reconnect(loop, "a") is None
+
+
+@pytest.mark.asyncio
+async def test_fast_fail_retries_1_does_not_wait_on_sleeping_reconnect_leader(
+    cold_start, clean_pool
+):
+    """Explicit retries=1 bypasses an active cold-start leader sleeping in asyncio.sleep."""
+    sleep_entered = asyncio.Event()
+    release_sleep = asyncio.Event()
+    connect_calls = 0
+
+    def failing_connect(self, timeout=3.0):
+        nonlocal connect_calls
+        connect_calls += 1
+        self.last_error = ConnectionRefusedError("Connection refused")
+        return False
+
+    async def gated_sleep(delay):
+        sleep_entered.set()
+        await release_sleep.wait()
+
+    with (
+        patch.dict(os.environ, {"QGIS_MCP_INSTANCES": "a=127.0.0.1:9876"}, clear=True),
+        patch.object(QgisMCPClient, "connect", autospec=True, side_effect=failing_connect),
+        patch("qgis_mcp.server.asyncio.sleep", side_effect=gated_sleep),
+    ):
+        leader_caller = asyncio.create_task(srv._send("ping", instance="a"))
+        try:
+            await sleep_entered.wait()
+            assert connect_calls == 1
+
+            # Fast-fail probe must not block on the sleeping leader's release_sleep event.
+            with pytest.raises(ToolError, match="Could not connect"):
+                await asyncio.wait_for(
+                    srv._send("get_qgis_info", instance="a", retries=1),
+                    timeout=1.0,
+                )
+            assert connect_calls == 2
+        finally:
+            leader_caller.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await leader_caller
