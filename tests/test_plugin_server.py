@@ -1951,3 +1951,88 @@ def test_get_message_log_allows_none_level(server):
     resp = server._dispatch({"type": "get_message_log", "params": {"level": None}})
     assert resp["status"] == "success"
     assert resp["result"]["count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("cmd_type", "path", "provider"),
+    [
+        ("add_raster_layer", "/vsis3?bucket=marker-bucket&key=probe.tif", "gdal"),
+        ("add_raster_layer", "/vsigs?bucket=marker&key=a.tif", "gdal"),
+        ("add_raster_layer", "/vsizip//vsis3?bucket=marker&key=a.zip/dem.tif", "gdal"),
+        ("add_raster_layer", "/vsicurl_streaming?url=https://example.invalid/a.tif", "gdal"),
+        ("add_raster_layer", "%2Fvsis3%3Fbucket=marker-bucket&key=probe.tif", "gdal"),
+        ("add_raster_layer", "&#47;vsis3&#63;bucket=marker&amp;key=a.tif", "gdal"),
+        ("add_vector_layer", "file://marker.invalid/share/probe.csv", "delimitedtext"),
+        ("add_vector_layer", "FILE://marker.invalid/share/probe.csv", "delimitedtext"),
+        ("add_vector_layer", "file:////marker.invalid/share/probe.csv", "delimitedtext"),
+        ("add_vector_layer", "file:%2F%2Fmarker.invalid/share/probe.csv", "delimitedtext"),
+        ("add_vector_layer", r"file:\\marker.invalid\share\probe.csv", "delimitedtext"),
+        ("add_vector_layer", r"\/marker.invalid\share\probe.gpkg", "ogr"),
+        ("add_vector_layer", r"/\marker.invalid/share/probe.gpkg", "ogr"),
+        ("add_vector_layer", "%5C%2Fmarker.invalid%5Cshare%5Cprobe.gpkg", "ogr"),
+        ("add_vector_layer", "postgresql:host=marker.invalid dbname=probe", "ogr"),
+        ("add_raster_layer", "wmts:url=https://example.invalid/wmts", "gdal"),
+        ("add_vector_layer", "odbc:DSN=marker", "ogr"),
+        ("add_vector_layer", "ogcapi:https://example.invalid/ogc", "ogr"),
+        ("add_raster_layer", "xyz:https://example.invalid/{z}/{x}/{y}.png", "gdal"),
+        ("add_vector_layer", "mongodb:mongodb://marker.invalid/db", "ogr"),
+        ("add_vector_layer", "mongodbv3:mongodb://marker.invalid/db", "ogr"),
+        ("add_raster_layer", "dods:https://example.invalid/dods", "gdal"),
+        ("add_vector_layer", "postgresql%3Ahost=marker.invalid dbname=probe", "ogr"),
+    ],
+)
+def test_execute_command_rejects_remote_vsi_uri_unc_and_driver_bypasses(
+    server, plugin_handlers, monkeypatch, cmd_type, path, provider
+):
+    from unittest.mock import MagicMock
+
+    vector_ctor = MagicMock()
+    raster_ctor = MagicMock()
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", vector_ctor)
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
+
+    resp = server.execute_command(
+        {"type": cmd_type, "params": {"path": path, "provider": provider}}
+    )
+    assert resp["status"] == "error", f"Bypassed: {path}"
+    vector_ctor.assert_not_called()
+    raster_ctor.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("cmd_type", "path", "provider"),
+    [
+        ("add_vector_layer", r"C:\data\roads.gpkg", "ogr"),
+        ("add_vector_layer", "C:/data/roads.gpkg", "ogr"),
+        ("add_vector_layer", "/tmp/roads.gpkg", "ogr"),
+        ("add_vector_layer", "file:///tmp/roads.csv", "delimitedtext"),
+        ("add_vector_layer", "file://localhost/tmp/roads.csv", "delimitedtext"),
+        ("add_vector_layer", "file://LOCALHOST/tmp/roads.csv", "delimitedtext"),
+        ("add_vector_layer", "Point?crs=epsg:4326", "memory"),
+        ("add_vector_layer", "GPKG:/path/to/file.gpkg:layer_name", "ogr"),
+        ("add_raster_layer", 'NETCDF:"/path/file.nc":band', "gdal"),
+    ],
+)
+def test_execute_command_accepts_valid_local_layer_sources(
+    server, plugin_handlers, monkeypatch, cmd_type, path, provider
+):
+    from unittest.mock import MagicMock
+
+    layer = MagicMock()
+    layer.isValid.return_value = True
+    layer.id.return_value = "L1"
+    layer.name.return_value = "data"
+    layer.featureCount.return_value = 1
+    layer.width.return_value = 10
+    layer.height.return_value = 10
+    layer.crs.return_value.authid.return_value = "EPSG:4326"
+    layer.crs.return_value.isValid.return_value = True
+    layer.isSpatial.return_value = True
+
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", MagicMock(return_value=layer))
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", MagicMock(return_value=layer))
+
+    resp = server.execute_command(
+        {"type": cmd_type, "params": {"path": path, "provider": provider}}
+    )
+    assert resp["status"] == "success", f"Rejected valid path: {path} -> {resp}"
