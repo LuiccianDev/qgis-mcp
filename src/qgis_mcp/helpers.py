@@ -17,13 +17,17 @@ except ImportError:  # mcp >= 2.0 renamed the package
 
 from qgis_mcp.protocol import (  # noqa: F401 - re-exported for server-side importers
     BATCH_BLOCKED_COMMANDS,
+    BATCH_TIME_BUDGET,
     DEFAULT_HOST,
     DEFAULT_PORT,
     HEADER_STRUCT,
+    MAX_BATCH_COMMANDS,
+    MAX_FRAMES_PER_TICK,
     MAX_MESSAGE_SIZE,
     MAX_RESPONSE_SIZE,
     RECV_CHUNK_SIZE,
     RETRYABLE_READ_ONLY_COMMANDS,
+    TICK_TIME_BUDGET,
     TIMEOUT_DEFAULT,
     TIMEOUT_LONG,
     CommandTimeout,

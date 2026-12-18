@@ -24,6 +24,14 @@ MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB - plugin-side inbound request limit
 MAX_RESPONSE_SIZE = 64 * 1024 * 1024  # 64 MB - shared outbound/inbound response limit
 HEADER_STRUCT = struct.Struct(">I")  # 4-byte big-endian uint32 length prefix
 
+# Bounded batch execution & per-tick socket drain budgets (mirrored in qgis_listener/wire.py).
+MAX_BATCH_COMMANDS = 100  # max commands per batch call
+BATCH_TIME_BUDGET = (
+    55.0  # seconds - below TIMEOUT_LONG (60s) so plugin returns partial results first
+)
+MAX_FRAMES_PER_TICK = 16  # max framed requests dispatched per event-loop tick across clients
+TICK_TIME_BUDGET = 0.05  # seconds (50ms) - wall-clock budget per tick before yielding to Qt
+
 BATCH_BLOCKED_COMMANDS = frozenset(
     {
         "batch",

@@ -13,7 +13,7 @@ import pytest
 
 @pytest.fixture
 def system(plugin_handlers):
-    class Server(plugin_handlers.system.SystemHandlers):
+    class Server(plugin_handlers.system.SystemHandlers, plugin_handlers.base.HandlerBase):
         LOG_TAG = "test"
         iface = None
 
@@ -72,9 +72,45 @@ def test_execute_code_errors_still_carry_elapsed(system):
     assert "elapsed" in result
 
 
+@pytest.mark.parametrize("bad_code", [None, 123, ["print(1)"], {}])
+def test_execute_code_rejects_non_string_code(plugin_handlers, system, bad_code):
+    with pytest.raises(plugin_handlers.base.CommandError, match="code must be a string"):
+        system.execute_code(bad_code)
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [True, False, 0, -1, -0.5, float("nan"), float("inf"), float("-inf"), "5", []],
+)
+def test_execute_code_rejects_invalid_timeout(plugin_handlers, system, bad_timeout):
+    with pytest.raises(plugin_handlers.base.CommandError, match="timeout"):
+        system.execute_code("x = 1", timeout=bad_timeout)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("print('out'); import sys; sys.exit(2)", "SystemExit: 2"),
+        ("print('out'); raise KeyboardInterrupt()", "KeyboardInterrupt"),
+    ],
+)
+def test_execute_code_catches_base_exception_and_restores_hooks(system, code, expected):
+    before_stdout, before_stderr, before_trace = sys.stdout, sys.stderr, sys.gettrace()
+
+    result = system.execute_code(code)
+
+    assert result["executed"] is False
+    assert result["error"] == expected
+    assert result["stdout"] == "out\n"
+    assert "elapsed" in result
+    assert sys.stdout is before_stdout
+    assert sys.stderr is before_stderr
+    assert sys.gettrace() is before_trace
+
+
 @pytest.fixture
 def processing(plugin_handlers, monkeypatch):
-    class Server(plugin_handlers.processing.ProcessingHandlers):
+    class Server(plugin_handlers.processing.ProcessingHandlers, plugin_handlers.base.HandlerBase):
         LOG_TAG = "test"
 
     server = Server()
@@ -112,3 +148,91 @@ def test_batch_custom_timeout_above_default_is_not_capped(processing):
     result = server.execute_processing_batch("native:buffer", [{"sleep": 0}], timeout=120)
     assert [r["status"] for r in result["results"]] == ["success"]
     assert budgets[0] > 100.0
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "nan",
+        "NaN",
+        "inf",
+        "-inf",
+        0,
+        -1,
+        601,
+        True,
+        False,
+    ],
+)
+def test_timeout_guards_reject_non_finite_non_positive_and_unbounded_values(
+    system, processing, plugin_handlers, bad_timeout
+):
+    server, _budgets = processing
+    command_error = plugin_handlers.base.CommandError
+
+    with pytest.raises(command_error, match="timeout"):
+        system.execute_code("x = 1", timeout=bad_timeout)
+
+    with pytest.raises(command_error, match="timeout"):
+        server.execute_processing("native:buffer", {}, timeout=bad_timeout)
+
+    with pytest.raises(command_error, match="timeout"):
+        server.execute_processing_batch("native:buffer", [{"sleep": 0}], timeout=bad_timeout)
+
+
+def test_responsive_feedback_pumps_with_throttling_and_cancels_at_deadline(
+    plugin_handlers, monkeypatch
+):
+    now = [10.0]
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: now[0])
+    process_events = plugin_handlers.base.QCoreApplication.processEvents
+    process_events.reset_mock()
+
+    fb = plugin_handlers.base.ResponsiveFeedback(1.0)
+    cancelled = []
+    monkeypatch.setattr(fb, "cancel", lambda: cancelled.append(True))
+
+    fb.setProgress(10)
+    assert process_events.call_count == 1
+    assert fb.timed_out is False
+
+    # Within the 0.05s pump interval: should not pump again.
+    now[0] += 0.02
+    fb.setProgress(20)
+    assert process_events.call_count == 1
+
+    # Past the 0.05s interval: pumps again.
+    now[0] += 0.04
+    fb.setProgress(30)
+    assert process_events.call_count == 2
+    assert fb.timed_out is False
+
+    # At/past deadline: marks timed_out and cancels without pumping.
+    now[0] = 11.0
+    fb.setProgress(40)
+    assert fb.timed_out is True
+    assert cancelled == [True]
+    assert process_events.call_count == 2
+
+
+def test_processing_feedback_reuses_shared_responsive_mixin(plugin_handlers, monkeypatch):
+    now = [20.0]
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: now[0])
+    process_events = plugin_handlers.base.QCoreApplication.processEvents
+    process_events.reset_mock()
+
+    fb = plugin_handlers.processing._ResponsiveFeedback(0.5)
+    cancelled = []
+    monkeypatch.setattr(fb, "cancel", lambda: cancelled.append(True))
+
+    fb.pushInfo("step 1")
+    assert process_events.call_count == 1
+    assert fb.timed_out is False
+
+    now[0] = 20.6
+    fb.pushInfo("step 2")
+    assert fb.timed_out is True
+    assert cancelled == [True]

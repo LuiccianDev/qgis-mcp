@@ -8,6 +8,7 @@ import tempfile
 
 from qgis.core import (
     QgsCoordinateTransform,
+    QgsCsException,
     QgsLayoutExporter,
     QgsLayoutPoint,
     QgsLayoutSize,
@@ -24,6 +25,7 @@ from qgis.PyQt.QtGui import QColor, QImage
 
 from ..compat import IODEVICE_WRITEONLY, LAYOUT_SUCCESS, SIMPLIFY_ANTIALIAS, SIMPLIFY_GEOMETRY
 from ..errors import CommandError
+from ..limits import MAX_POINTS_BATCH, validate_list_length, validate_render_size
 from ..registry import command
 
 
@@ -44,6 +46,9 @@ class CanvasHandlers:
 
     @command
     def set_canvas_extent(self, xmin, ymin, xmax, ymax, crs=None, **kwargs):
+        xmin, ymin, xmax, ymax = self._parse_extent(
+            xmin, ymin, xmax, ymax, allow_antimeridian=True, allow_degenerate=True, label="extent"
+        )
         canvas = self._canvas()
         rect = QgsRectangle(xmin, ymin, xmax, ymax)
         dst_crs = canvas.mapSettings().destinationCrs()
@@ -55,8 +60,11 @@ class CanvasHandlers:
             src_crs = self._parse_crs(crs)
             if src_crs != dst_crs:
                 transform = QgsCoordinateTransform(src_crs, dst_crs, QgsProject.instance())
-                crossing = transform.transformBoundingBox(rect, handle180Crossover=True)
-                rect = transform.transformBoundingBox(rect)
+                try:
+                    crossing = transform.transformBoundingBox(rect, handle180Crossover=True)
+                    rect = transform.transformBoundingBox(rect)
+                except QgsCsException as exc:
+                    raise CommandError(f"Coordinate transformation failed: {exc}") from exc
                 if crossing.xMinimum() > crossing.xMaximum():
                     # One canvas extent cannot wrap; it spans the long way round.
                     response["warning"] = (
@@ -119,6 +127,7 @@ class CanvasHandlers:
     @command
     def render_map_base64(self, width=800, height=600, path=None, **kwargs):
         """Render the map and return base64-encoded PNG data."""
+        width, height = validate_render_size(width, height)
         try:
             canvas = self._canvas()
             ms = self._clone_canvas_map_settings(canvas, width, height)
@@ -145,8 +154,15 @@ class CanvasHandlers:
 
             timeout_timer.stop()
             if timed_out:
+                cancelled = getattr(self, "_cancelled_renders", None)
+                if cancelled is None:
+                    cancelled = set()
+                    self._cancelled_renders = cancelled
+                cancelled.add(render)
+                render.finished.connect(lambda r=render, s=cancelled: s.discard(r))
                 render.cancelWithoutBlocking()
-                render.waitForFinished()
+                if finished:
+                    cancelled.discard(render)
                 raise CommandError(f"Render timed out after {self._RENDER_TIMEOUT}s")
 
             img = render.renderedImage()
@@ -237,6 +253,12 @@ class CanvasHandlers:
         """
         view_index = int(view_index)
         dpi = max(10, min(int(dpi), 600))  # clamp: bound render cost / memory use
+        if pitch is not None:
+            pitch = self._parse_finite_float(pitch, "pitch", min_value=-90.0, max_value=90.0)
+        if heading is not None:
+            heading = self._parse_finite_float(heading, "heading")
+        if distance is not None:
+            distance = self._parse_finite_float(distance, "distance", min_value=0.01, max_value=1e8)
         try:
             from qgis._3d import Qgs3DMapSettings
         except ImportError as e:
@@ -264,11 +286,11 @@ class CanvasHandlers:
         # Optional camera overrides - applied only to this captured copy, so the
         # live 3D view is left untouched.
         if pitch is not None:
-            pose.setPitchAngle(max(0.0, min(float(pitch), 90.0)))
+            pose.setPitchAngle(max(0.0, min(pitch, 90.0)))
         if heading is not None:
-            pose.setHeadingAngle(float(heading) % 360.0)
-        if distance is not None and float(distance) > 0:
-            pose.setDistanceFromCenterPoint(float(distance))
+            pose.setHeadingAngle(heading % 360.0)
+        if distance is not None:
+            pose.setDistanceFromCenterPoint(distance)
 
         # Match the output image to the 3D view's aspect ratio.
         size = canvas3d.size()
@@ -289,6 +311,43 @@ class CanvasHandlers:
             "open_3d_views": len(views),
         }
 
+    @classmethod
+    def _transform_point(cls, xform, point):
+        """Validate and transform a single point, converting QgsCsException to CommandError."""
+        x, y = cls._parse_xy(point, "point")
+        try:
+            pt = xform.transform(QgsPointXY(x, y))
+        except QgsCsException as exc:
+            raise CommandError(f"Coordinate transformation failed: {exc}") from exc
+        return {"x": pt.x(), "y": pt.y()}
+
+    @classmethod
+    def _transform_bbox(cls, xform, bbox):
+        """Validate and transform a bbox dict, converting QgsCsException to CommandError."""
+        bbox_keys = ("xmin", "ymin", "xmax", "ymax")
+        cls._check_item_keys(bbox, bbox_keys, required=bbox_keys, label="bbox")
+        xmin, ymin, xmax, ymax = cls._parse_extent(
+            bbox["xmin"],
+            bbox["ymin"],
+            bbox["xmax"],
+            bbox["ymax"],
+            allow_antimeridian=True,
+            allow_degenerate=True,
+            label="bbox",
+        )
+        rect = QgsRectangle(xmin, ymin, xmax, ymax)
+        # Without the crossover handling a box spanning 180 deg came back
+        # spanning the other ~350 deg of longitude. With it, a crossing box
+        # comes back with xmin > xmax, which is flagged rather than hidden.
+        try:
+            transformed_rect = xform.transformBoundingBox(rect, handle180Crossover=True)
+        except QgsCsException as exc:
+            raise CommandError(f"Coordinate transformation failed: {exc}") from exc
+        return (
+            cls._extent_dict(transformed_rect),
+            transformed_rect.xMinimum() > transformed_rect.xMaximum(),
+        )
+
     @command
     def transform_coordinates(
         self, source_crs, target_crs, point=None, points=None, bbox=None, **kwargs
@@ -301,30 +360,21 @@ class CanvasHandlers:
         result = {"source_crs": source_crs, "target_crs": target_crs}
 
         if point is not None:
-            x, y = self._parse_xy(point, "point")
-            pt = xform.transform(QgsPointXY(x, y))
-            result["point"] = {"x": pt.x(), "y": pt.y()}
+            result["point"] = self._transform_point(xform, point)
 
         if points is not None:
             if not isinstance(points, list):
                 raise CommandError("points must be a list")
+            validate_list_length(points, MAX_POINTS_BATCH, "points")
+            deadline = self._make_deadline("transform_coordinates")
             transformed = []
             for p in points:
-                x, y = self._parse_xy(p, "point")
-                pt = xform.transform(QgsPointXY(x, y))
-                transformed.append({"x": pt.x(), "y": pt.y()})
+                deadline.check()
+                transformed.append(self._transform_point(xform, p))
             result["points"] = transformed
 
-        if bbox:
-            rect = QgsRectangle(bbox["xmin"], bbox["ymin"], bbox["xmax"], bbox["ymax"])
-            # Without the crossover handling a box spanning 180 deg came back
-            # spanning the other ~350 deg of longitude. With it, a crossing box
-            # comes back with xmin > xmax, which is flagged rather than hidden.
-            transformed_rect = xform.transformBoundingBox(rect, handle180Crossover=True)
-            result["bbox"] = self._extent_dict(transformed_rect)
-            result["crosses_antimeridian"] = (
-                transformed_rect.xMinimum() > transformed_rect.xMaximum()
-            )
+        if bbox is not None:
+            result["bbox"], result["crosses_antimeridian"] = self._transform_bbox(xform, bbox)
 
         return result
 
@@ -341,6 +391,12 @@ class CanvasHandlers:
     @command
     def set_canvas_scale(self, scale=None, rotation=None, **kwargs):
         """Set map canvas scale and/or rotation."""
+        if scale is not None:
+            scale = self._parse_finite_float(
+                scale, "scale", min_value=0.0, max_value=100000000.0, strict_min=True
+            )
+        if rotation is not None:
+            rotation = self._parse_finite_float(rotation, "rotation")
         canvas = self._canvas()
         if scale is not None:
             canvas.zoomScale(scale)

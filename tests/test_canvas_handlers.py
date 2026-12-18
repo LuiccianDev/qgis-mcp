@@ -204,3 +204,190 @@ def test_add_layout_scalebar_applies_width_and_height(plugin_handlers, monkeypat
 
     Server().add_layout_scalebar("Map1", x=10, y=20, width=95, height=25)
     fake_bar.attemptResize.assert_called_once_with(("size", 95, 25))
+
+
+def test_set_canvas_extent_converts_qgs_cs_exception_to_command_error(
+    canvas_module, plugin_handlers, monkeypatch
+):
+    class FailingTransform:
+        def __init__(self, src, dst, project):
+            pass
+
+        def transformBoundingBox(self, rect, handle180Crossover=False):
+            raise canvas_module.QgsCsException("out of projection domain")
+
+    monkeypatch.setattr(canvas_module, "QgsCoordinateTransform", FailingTransform)
+    monkeypatch.setattr(canvas_module, "QgsProject", MagicMock())
+    monkeypatch.setattr(
+        plugin_handlers.base,
+        "QgsCoordinateReferenceSystem",
+        lambda s: MagicMock(**{"isValid.return_value": True, "authid.return_value": s}),
+    )
+
+    class Server(canvas_module.CanvasHandlers, plugin_handlers.base.HandlerBase):
+        iface = MagicMock()
+
+    server = Server()
+    server.iface.mapCanvas.return_value.mapSettings.return_value.destinationCrs.return_value = (
+        MagicMock(**{"authid.return_value": "EPSG:3857"})
+    )
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Coordinate transformation failed"):
+        server.set_canvas_extent(0, 0, 1, 1, crs="EPSG:4326")
+
+    server.iface.mapCanvas.return_value.setExtent.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_val", [True, "not-a-number", float("nan"), float("inf"), None])
+def test_set_canvas_extent_rejects_invalid_numeric_bounds(canvas_module, plugin_handlers, bad_val):
+    class Server(canvas_module.CanvasHandlers, plugin_handlers.base.HandlerBase):
+        iface = MagicMock()
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="extent xmin"):
+        Server().set_canvas_extent(bad_val, 0, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "bad_bbox",
+    [
+        "not-a-dict",
+        [0, 0, 1, 1],
+        {},
+        {"xmin": 0, "ymin": 0, "xmax": 1},
+        {"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1, "extra": 2},
+        {"xmin": True, "ymin": 0, "xmax": 1, "ymax": 1},
+        {"xmin": float("nan"), "ymin": 0, "xmax": 1, "ymax": 1},
+    ],
+)
+def test_transform_coordinates_rejects_malformed_bbox(
+    canvas_module, plugin_handlers, monkeypatch, bad_bbox
+):
+    monkeypatch.setattr(canvas_module, "QgsProject", MagicMock())
+    monkeypatch.setattr(
+        plugin_handlers.base,
+        "QgsCoordinateReferenceSystem",
+        lambda s: MagicMock(**{"isValid.return_value": True, "authid.return_value": s}),
+    )
+
+    class Server(canvas_module.CanvasHandlers, plugin_handlers.base.HandlerBase):
+        pass
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="bbox"):
+        Server().transform_coordinates("EPSG:4326", "EPSG:3857", bbox=bad_bbox)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"point": [1.0, 2.0]},
+        {"points": [[1.0, 2.0]]},
+        {"bbox": {"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1}},
+    ],
+)
+def test_transform_coordinates_converts_qgs_cs_exception_to_command_error(
+    canvas_module, plugin_handlers, monkeypatch, kwargs
+):
+    class FailingTransform:
+        def __init__(self, src, dst, project):
+            pass
+
+        def transform(self, pt):
+            raise canvas_module.QgsCsException("point out of bounds")
+
+        def transformBoundingBox(self, rect, handle180Crossover=False):
+            raise canvas_module.QgsCsException("bbox out of bounds")
+
+    monkeypatch.setattr(canvas_module, "QgsCoordinateTransform", FailingTransform)
+    monkeypatch.setattr(canvas_module, "QgsProject", MagicMock())
+    monkeypatch.setattr(
+        plugin_handlers.base,
+        "QgsCoordinateReferenceSystem",
+        lambda s: MagicMock(**{"isValid.return_value": True, "authid.return_value": s}),
+    )
+
+    class Server(canvas_module.CanvasHandlers, plugin_handlers.base.HandlerBase):
+        pass
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Coordinate transformation failed"):
+        Server().transform_coordinates("EPSG:4326", "EPSG:3857", **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"scale": 0}, "scale"),
+        ({"scale": -100}, "scale"),
+        ({"scale": True}, "scale"),
+        ({"scale": float("inf")}, "scale"),
+        ({"rotation": float("nan")}, "rotation"),
+        ({"rotation": "north"}, "rotation"),
+    ],
+)
+def test_set_canvas_scale_rejects_invalid_numeric_inputs(
+    canvas_module, plugin_handlers, kwargs, match
+):
+    class Server(canvas_module.CanvasHandlers, plugin_handlers.base.HandlerBase):
+        iface = MagicMock()
+
+    with pytest.raises(plugin_handlers.base.CommandError, match=match):
+        Server().set_canvas_scale(**kwargs)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), "nan", "inf", "-inf"])
+def test_canvas_handlers_reject_non_finite_floats_and_strings(
+    canvas_module, plugin_handlers, monkeypatch, bad
+):
+    monkeypatch.setattr(canvas_module, "QgsProject", MagicMock())
+    command_error = plugin_handlers.base.CommandError
+
+    class Server(canvas_module.CanvasHandlers, plugin_handlers.base.HandlerBase):
+        iface = MagicMock()
+
+    srv = Server()
+
+    with pytest.raises(command_error, match="extent"):
+        srv.set_canvas_extent(bad, 0, 10, 10)
+    with pytest.raises(command_error, match="scale"):
+        srv.set_canvas_scale(scale=bad)
+    with pytest.raises(command_error, match="rotation"):
+        srv.set_canvas_scale(rotation=bad)
+    with pytest.raises(command_error, match="pitch"):
+        srv.get_3d_screenshot(pitch=bad)
+    with pytest.raises(command_error, match="heading"):
+        srv.get_3d_screenshot(heading=bad)
+    with pytest.raises(command_error, match="distance"):
+        srv.get_3d_screenshot(distance=bad)
+    with pytest.raises(command_error, match="bbox"):
+        srv.transform_coordinates(
+            "EPSG:4326",
+            "EPSG:3857",
+            bbox={"xmin": bad, "ymin": 0, "xmax": 10, "ymax": 10},
+        )
+
+
+def test_canvas_extent_and_transform_allow_antimeridian_and_reject_inverted_y(
+    canvas_module, plugin_handlers, monkeypatch
+):
+    monkeypatch.setattr(canvas_module, "QgsProject", MagicMock())
+    monkeypatch.setattr(canvas_module, "QgsRectangle", lambda *a: MagicMock())
+    command_error = plugin_handlers.base.CommandError
+
+    class Server(canvas_module.CanvasHandlers, plugin_handlers.base.HandlerBase):
+        iface = MagicMock()
+
+    srv = Server()
+
+    with pytest.raises(command_error, match="ymin <= ymax"):
+        srv.set_canvas_extent(0, 10, 10, 5)
+    with pytest.raises(command_error, match="ymin <= ymax"):
+        srv.transform_coordinates(
+            "EPSG:4326",
+            "EPSG:3857",
+            bbox={"xmin": 0, "ymin": 10, "xmax": 10, "ymax": 5},
+        )
+
+    # Antimeridian crossing (xmin > xmax) and large projected coordinates remain accepted.
+    res = srv.set_canvas_extent(170, -10, -170, 10)
+    assert "extent" in res
+    res_proj = srv.set_canvas_extent(-20037508.34, -20037508.34, 20037508.34, 20037508.34)
+    assert "extent" in res_proj

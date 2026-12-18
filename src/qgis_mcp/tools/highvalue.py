@@ -58,11 +58,12 @@ class HighValueToolset(BaseToolset):
             instance: str | None = None,
         ) -> dict:
             params: dict[str, Any] = {}
-            if scale is not None:
-                validated = self.validate(CanvasScaleParams, scale=scale)
-                params["scale"] = validated.scale
-            if rotation is not None:
-                params["rotation"] = rotation
+            if scale is not None or rotation is not None:
+                validated = self.validate(CanvasScaleParams, scale=scale, rotation=rotation)
+                if validated.scale is not None:
+                    params["scale"] = validated.scale
+                if validated.rotation is not None:
+                    params["rotation"] = validated.rotation
             return await _send("set_canvas_scale", params, instance=instance)
 
         @mcp.tool(

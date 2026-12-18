@@ -433,6 +433,10 @@ class LayerHandlers:
         added afterwards would silently draw behind everything; any existing
         custom order is cleared for the same reason.
         """
+        if not isinstance(layer_ids, list) or not layer_ids:
+            raise CommandError("layer_ids must be a non-empty list")
+        if any(not isinstance(lid, str) or not lid for lid in layer_ids):
+            raise CommandError("layer_ids must contain non-empty strings")
         project = QgsProject.instance()
         root = project.layerTreeRoot()
         layer_ids = list(dict.fromkeys(layer_ids))  # a repeated id would insert its node twice

@@ -22,7 +22,7 @@ class _OutputLayerDefinition:
 
 @pytest.fixture
 def processing(plugin_handlers, monkeypatch):
-    class Server(plugin_handlers.processing.ProcessingHandlers):
+    class Server(plugin_handlers.processing.ProcessingHandlers, plugin_handlers.base.HandlerBase):
         LOG_TAG = "test"
 
     server = Server()
@@ -320,7 +320,8 @@ def calculator(plugin_handlers, monkeypatch):
         def __init__(self, *args):
             calls["args"] = args
 
-        def processCalculation(self):
+        def processCalculation(self, feedback=None):
+            calls["feedback"] = feedback
             return 0
 
         def lastError(self):
@@ -328,7 +329,7 @@ def calculator(plugin_handlers, monkeypatch):
 
     monkeypatch.setattr(sys.modules["qgis.analysis"], "QgsRasterCalculator", Calc, raising=False)
 
-    class Server(plugin_handlers.processing.ProcessingHandlers):
+    class Server(plugin_handlers.processing.ProcessingHandlers, plugin_handlers.base.HandlerBase):
         LOG_TAG = "test"
 
     def load(*layers):
@@ -406,11 +407,118 @@ def test_raster_calculator_failure_carries_last_error(calculator, plugin_handler
     server, _, load = calculator
     load(_Raster(plugin_handlers, "a_id", "a"))
     calc = sys.modules["qgis.analysis"].QgsRasterCalculator
-    monkeypatch.setattr(calc, "processCalculation", lambda self: 2)
+    monkeypatch.setattr(calc, "processCalculation", lambda self, feedback=None: 2)
     monkeypatch.setattr(calc, "lastError", lambda self: "Could not open input a@1")
 
     with pytest.raises(plugin_handlers.processing.CommandError, match="Could not open input"):
         server.raster_calculator('"a@1"', "/tmp/o.tif")
+
+
+def test_raster_calculator_passes_responsive_feedback_and_custom_timeout(
+    calculator, plugin_handlers
+):
+    server, calls, load = calculator
+    load(_Raster(plugin_handlers, "a_id", "a"))
+
+    response = server.raster_calculator('"a@1"', "/tmp/o.tif")
+    assert response["ok"] is True
+    fb = calls["feedback"]
+    assert isinstance(fb, plugin_handlers.base.ResponsiveFeedback)
+    assert fb.budget == server._PROCESSING_TIMEOUT
+
+    server.raster_calculator('"a@1"', "/tmp/o.tif", timeout=120)
+    assert calls["feedback"].budget == 120.0
+
+
+def test_raster_calculator_pumps_events_and_cancels_on_timeout(
+    calculator, plugin_handlers, monkeypatch
+):
+    server, _, load = calculator
+    load(_Raster(plugin_handlers, "a_id", "a"))
+    calc = sys.modules["qgis.analysis"].QgsRasterCalculator
+
+    process_events = plugin_handlers.base.QCoreApplication.processEvents
+    process_events.reset_mock()
+    cancelled = []
+
+    now = [100.0]
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: now[0])
+
+    def slow_calc(self, feedback=None):
+        monkeypatch.setattr(feedback, "cancel", lambda: cancelled.append(True))
+        # First tick pumps events; rapid second tick is throttled; past deadline cancels.
+        feedback.setProgress(10)
+        now[0] += 0.01
+        feedback.setProgress(20)
+        now[0] += 0.06
+        feedback.setProgress(30)
+        now[0] += 1.0
+        feedback.setProgress(40)
+        return 7
+
+    monkeypatch.setattr(calc, "processCalculation", slow_calc)
+
+    with pytest.raises(plugin_handlers.processing.CommandError, match=r"cancelled after 0\.5s"):
+        server.raster_calculator('"a@1"', "/tmp/o.tif", timeout=0.5)
+
+    assert process_events.call_count == 2
+    assert cancelled == [True]
+
+
+def test_raster_calculator_filters_unreferenced_rasters_and_basemaps(
+    calculator, plugin_handlers, monkeypatch
+):
+    class _Entry:
+        pass
+
+    monkeypatch.setattr(
+        sys.modules["qgis.analysis"], "QgsRasterCalculatorEntry", _Entry, raising=False
+    )
+
+    class _MultiBandRaster(_Raster):
+        def __init__(self, plugin_handlers, layer_id, name, bands=1, **kwargs):
+            super().__init__(plugin_handlers, layer_id, name, **kwargs)
+            self._bands = bands
+
+        def bandCount(self):
+            return self._bands
+
+    server, calls, load = calculator
+    load(
+        _MultiBandRaster(plugin_handlers, "osm", "OSM", bands=4, provider="wms"),
+        _MultiBandRaster(plugin_handlers, "unused", "other_dem", bands=3),
+        _MultiBandRaster(plugin_handlers, "dem_id", "dem", bands=2),
+    )
+
+    response = server.raster_calculator('"dem@1" + "dem@2"', "/tmp/o.tif")
+
+    entries = calls["args"][7]
+    assert [e.ref for e in entries] == ["dem@1", "dem@2"]
+    # Full raster list is preserved for default reference lookup (first file-based raster).
+    assert response["reference_layer"] == "other_dem"
+    assert response["reference_layer_id"] == "unused"
+
+
+def test_raster_calculator_allows_unreferenced_reference_layer(
+    calculator, plugin_handlers, monkeypatch
+):
+    class _Entry:
+        pass
+
+    monkeypatch.setattr(
+        sys.modules["qgis.analysis"], "QgsRasterCalculatorEntry", _Entry, raising=False
+    )
+    server, calls, load = calculator
+    load(
+        _Raster(plugin_handlers, "ref_id", "ref_grid"),
+        _Raster(plugin_handlers, "dem_id", "dem"),
+    )
+
+    response = server.raster_calculator('"dem@1" * 2', "/tmp/o.tif", reference_layer="ref_id")
+
+    entries = calls["args"][7]
+    assert [e.ref for e in entries] == ["dem@1"]
+    assert response["reference_layer_id"] == "ref_id"
 
 
 # --- ellipsoid on batch and model runs ----------------------------------------

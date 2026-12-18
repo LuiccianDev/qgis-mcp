@@ -33,12 +33,12 @@ from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
     AddRasterLayerParams,
     AddVectorLayerParams,
-    BatchCommandItem,
     FeatureQueryParams,
     LayerPaginationParams,
     PostgreSQLConnectionParams,
     RenderMapParams,
     SettingKeyParams,
+    validate_batch_commands,
     validate_params,
 )
 
@@ -972,16 +972,14 @@ class CompoundToolset:
 
         async def render_export_atlas(ctx, kwargs):
             await ctx.info(f"Exporting atlas '{kwargs['layout_name']}'")
-            return await self._send(
-                "export_atlas",
-                {
-                    "layout_name": kwargs["layout_name"],
-                    "output_path": kwargs["output_path"],
-                    "format": kwargs.get("format", "pdf"),
-                    "dpi": kwargs.get("dpi", 300),
-                },
-                timeout=TIMEOUT_LONG,
-            )
+            payload: dict[str, Any] = {
+                "layout_name": kwargs["layout_name"],
+                "output_path": kwargs["output_path"],
+                "format": kwargs.get("format", "pdf"),
+                "dpi": kwargs.get("dpi", 300),
+            }
+            socket_timeout = _with_timeout(payload, kwargs)
+            return await self._send("export_atlas", payload, timeout=socket_timeout)
 
         render_actions: dict[str, _Action] = {
             "map": render_map,
@@ -1044,7 +1042,8 @@ class CompoundToolset:
                 "- configure_atlas: layout_name (str), coverage_layer (str), enabled (bool), "
                 "page_name_expression/filter_expression/sort_expression (str, optional)\n"
                 "- export_layout: layout_name (str), path (str), format (str, default 'pdf'), dpi (int, default 300)\n"
-                "- export_atlas: layout_name (str), output_path (str), format (str, default 'pdf'), dpi (int, default 300)"
+                "- export_atlas: layout_name (str), output_path (str), format (str, default 'pdf'), "
+                "dpi (int, default 300), timeout (int, optional - default 55)"
                 f"{_PARAMS_NOTE}"
             ),
             annotations=ToolAnnotations(destructiveHint=True),
@@ -1280,23 +1279,7 @@ class CompoundToolset:
             return await _dispatch("code", code_actions, ctx, action, params)
 
         async def batch_execute(ctx, kwargs):
-            commands = kwargs["commands"]
-            for cmd in commands:
-                if not isinstance(cmd, dict):
-                    raise ToolError(f"Each command must be an object, got {type(cmd).__name__}")
-                validate_params(BatchCommandItem, **cmd)
-                cmd_type = cmd.get("type", "")
-                if cmd_type in BATCH_BLOCKED_COMMANDS:
-                    raise ToolError(
-                        f"Command {cmd_type!r} is not allowed in batch, "
-                        "call it individually so confirmation can be requested"
-                    )
-                if is_high_risk_processing_command(cmd_type, cmd.get("params")):
-                    alg = (cmd.get("params") or {}).get("algorithm", "")
-                    raise ToolError(
-                        f"High-risk processing algorithm {alg!r} in {cmd_type!r} is not allowed "
-                        "in batch, call it individually so confirmation can be requested"
-                    )
+            commands = validate_batch_commands(kwargs["commands"])
             return await self._send("batch", {"commands": commands}, timeout=TIMEOUT_LONG)
 
         batch_actions: dict[str, _Action] = {"execute": batch_execute}
@@ -1686,15 +1669,13 @@ class CompoundToolset:
 
         async def analysis_raster_calculator(ctx, kwargs):
             await ctx.info("Computing raster expression...")
-            return await self._send(
-                "raster_calculator",
-                {
-                    "expression": kwargs["expression"],
-                    "output_path": kwargs["output_path"],
-                    "reference_layer": kwargs.get("reference_layer"),
-                },
-                timeout=TIMEOUT_LONG,
-            )
+            payload: dict[str, Any] = {
+                "expression": kwargs["expression"],
+                "output_path": kwargs["output_path"],
+                "reference_layer": kwargs.get("reference_layer"),
+            }
+            socket_timeout = _with_timeout(payload, kwargs)
+            return await self._send("raster_calculator", payload, timeout=socket_timeout)
 
         analysis_actions: dict[str, _Action] = {
             "spatial_join": analysis_spatial_join,
@@ -1727,7 +1708,8 @@ class CompoundToolset:
                 "3=median 4=stdev 5=min 6=max 7=range 8=minority 9=majority 10=variety 11=variance), "
                 "output_path (str, optional - omit for an in-memory layer)\n"
                 "- raster_calculator: expression (str, reference bands as 'LayerName@band'), "
-                "output_path (str, GeoTIFF), reference_layer (str, optional - grid/extent source)\n"
+                "output_path (str, GeoTIFF), reference_layer (str, optional - grid/extent source), "
+                "timeout (int, optional - default 55)\n"
                 "- sample_raster: raster_layer (str), points (list[[x, y]] in crs or the raster "
                 "CRS), band (int, optional - omit to sample all bands), crs (str, optional)"
                 f"{_PARAMS_NOTE}"

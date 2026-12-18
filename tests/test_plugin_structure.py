@@ -18,7 +18,15 @@ MCP_SRC = os.path.join(HERE, "..", "src", "qgis_mcp")
 # reach them with two dots; one dot resolves inside handlers/ and fails at
 # import time - which no compile check or unit test catches, because the plugin
 # is only ever imported by QGIS.
-PACKAGE_ROOT_MODULES = ("compat", "constants", "credentials", "errors", "registry", "wire")
+PACKAGE_ROOT_MODULES = (
+    "compat",
+    "constants",
+    "credentials",
+    "errors",
+    "limits",
+    "registry",
+    "wire",
+)
 
 
 def _read(path):

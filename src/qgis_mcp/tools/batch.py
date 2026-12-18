@@ -2,9 +2,8 @@
 
 from typing import Any
 
-from qgis_mcp.helpers import ToolError, is_high_risk_processing_command
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import BatchCommandItem
+from qgis_mcp.validation import validate_batch_commands
 
 
 class BatchToolset(BaseToolset):
@@ -16,6 +15,7 @@ class BatchToolset(BaseToolset):
         mcp = self.mcp
         _send = self._send
         blocked_commands = self.context.batch_blocked_commands
+        timeout_long = self.context.timeout_long
 
         @mcp.tool(
             title="Batch Commands",
@@ -27,20 +27,7 @@ class BatchToolset(BaseToolset):
         async def batch_commands(
             ctx: Context, commands: list[dict], instance: str | None = None
         ) -> list[dict[str, Any]]:
-            for cmd in commands:
-                if not isinstance(cmd, dict):
-                    raise ToolError(f"Each command must be an object, got {type(cmd).__name__}")
-                cmd_type = cmd.get("type", "")
-                if cmd_type in blocked_commands:
-                    raise ToolError(
-                        f"Command {cmd_type!r} is not allowed in batch, "
-                        "call it individually so confirmation can be requested"
-                    )
-                if is_high_risk_processing_command(cmd_type, cmd.get("params")):
-                    alg = (cmd.get("params") or {}).get("algorithm", "")
-                    raise ToolError(
-                        f"High-risk processing algorithm {alg!r} in {cmd_type!r} is not allowed "
-                        "in batch, call it individually so confirmation can be requested"
-                    )
-                self.validate(BatchCommandItem, **cmd)
-            return await _send("batch", {"commands": commands}, instance=instance)
+            validate_batch_commands(commands, blocked_commands=blocked_commands)
+            return await _send(
+                "batch", {"commands": commands}, timeout=timeout_long, instance=instance
+            )

@@ -577,6 +577,125 @@ async def test_compound_processing_destructive_gate_and_batch_block():
 
 
 @pytest.mark.asyncio
+async def test_compound_export_atlas_and_raster_calculator_timeout_plumbing():
+    send = AsyncMock(return_value={"ok": True})
+    mcp = FastMCP("compound-timeout-plumbing-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+    ctx = MagicMock(info=AsyncMock(), report_progress=AsyncMock())
+
+    render_fn = mcp._tool_manager.get_tool("render").fn
+    analysis_fn = mcp._tool_manager.get_tool("analysis").fn
+
+    # Default timeouts: no 'timeout' forwarded, socket timeout = TIMEOUT_LONG (60)
+    await render_fn(
+        ctx=ctx,
+        action="export_atlas",
+        params={"layout_name": "Map1", "output_path": "/out.pdf"},
+    )
+    send.assert_called_with(
+        "export_atlas",
+        {"layout_name": "Map1", "output_path": "/out.pdf", "format": "pdf", "dpi": 300},
+        timeout=60,
+    )
+
+    await analysis_fn(
+        ctx=ctx,
+        action="raster_calculator",
+        params={"expression": '"dem@1"', "output_path": "/out.tif"},
+    )
+    send.assert_called_with(
+        "raster_calculator",
+        {"expression": '"dem@1"', "output_path": "/out.tif", "reference_layer": None},
+        timeout=60,
+    )
+
+    # Custom timeouts: forwarded in payload, socket timeout = timeout + 5
+    await render_fn(
+        ctx=ctx,
+        action="export_atlas",
+        params={"layout_name": "Map1", "output_path": "/out.pdf", "timeout": 180},
+    )
+    send.assert_called_with(
+        "export_atlas",
+        {
+            "layout_name": "Map1",
+            "output_path": "/out.pdf",
+            "format": "pdf",
+            "dpi": 300,
+            "timeout": 180,
+        },
+        timeout=185,
+    )
+
+    await analysis_fn(
+        ctx=ctx,
+        action="raster_calculator",
+        params={"expression": '"dem@1"', "output_path": "/out.tif", "timeout": 120},
+    )
+    send.assert_called_with(
+        "raster_calculator",
+        {
+            "expression": '"dem@1"',
+            "output_path": "/out.tif",
+            "reference_layer": None,
+            "timeout": 120,
+        },
+        timeout=125,
+    )
+
+    # Out-of-range timeouts rejected via checked_timeout
+    with pytest.raises(ToolError, match="timeout"):
+        await render_fn(
+            ctx=ctx,
+            action="export_atlas",
+            params={"layout_name": "Map1", "output_path": "/out.pdf", "timeout": 0},
+        )
+    with pytest.raises(ToolError, match="timeout"):
+        await analysis_fn(
+            ctx=ctx,
+            action="raster_calculator",
+            params={"expression": '"dem@1"', "output_path": "/out.tif", "timeout": 601},
+        )
+
+
+@pytest.mark.asyncio
+async def test_compound_batch_enforces_limits_and_shared_param_validation():
+    from qgis_mcp.protocol import MAX_BATCH_COMMANDS
+
+    send = AsyncMock(return_value=[])
+    confirm = AsyncMock(return_value=True)
+    mcp = FastMCP("compound-batch-validation-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=confirm)
+    ctx = make_ctx()
+    batch_fn = mcp._tool_manager.get_tool("batch").fn
+
+    with pytest.raises(ToolError, match=f"maximum of {MAX_BATCH_COMMANDS}"):
+        await batch_fn(
+            ctx=ctx,
+            action="execute",
+            params={"commands": [{"type": "ping"}] * (MAX_BATCH_COMMANDS + 1)},
+        )
+
+    for bad_commands in (
+        "not-a-list",
+        [{"type": ["ping"]}],
+        [{"type": "ping", "model_cls": "x"}],
+        [{"type": "ping", "self": "x"}],
+        [{"type": "render_map", "params": {"width": 10001}}],
+        [
+            {
+                "type": "export_layout",
+                "params": {"layout_name": "Map1", "path": "/tmp/a.pdf", "dpi": 1},
+            }
+        ],
+    ):
+        with pytest.raises(ToolError):
+            await batch_fn(ctx=ctx, action="execute", params={"commands": bad_commands})
+
+    send.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_compound_raster_exact_stats_forwarding():
     """layer:get_raster_info and style:set_raster default exact_stats=False and forward True."""
     send = AsyncMock(return_value={"ok": True})

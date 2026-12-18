@@ -11,6 +11,7 @@ import selectors
 import socket
 import threading
 import time
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -1425,6 +1426,261 @@ def test_send_response_returns_structured_error_when_exceeding_max_response_size
     assert "Response too large" in reply["message"]
     assert "max 256 bytes" in reply["message"]
     assert ours in server.clients
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_inbound_non_finite_json_tokens_are_rejected_and_socket_stays_usable(server, peer, token):
+    raw_bad = f'{{"type": "set_canvas_scale", "params": {{"scale": {token}}}}}'.encode()
+    peer.sendall(HEADER_STRUCT.pack(len(raw_bad)) + raw_bad + _frame({"type": "ping"}))
+
+    server.process_server()
+
+    err_reply = _read_frame(peer)
+    assert err_reply["status"] == "error"
+    assert "Invalid JSON" in err_reply["message"]
+    assert token in err_reply["message"]
+
+    ok_reply = _read_frame(peer)
+    assert ok_reply == {"status": "success", "result": {"pong": True}}
+    assert len(server.clients) == 1
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), "nan", "inf", "-inf"])
+def test_layout_and_style_handlers_reject_non_finite_floats_and_strings(server, monkeypatch, bad):
+    from unittest.mock import MagicMock
+
+    from qgis_listener.errors import CommandError
+
+    layer = MagicMock()
+    layer.id.return_value = "L1"
+    symbol = MagicMock()
+    renderer = MagicMock()
+    renderer.symbol.return_value = symbol
+    monkeypatch.setattr(server, "iface", MagicMock())
+    monkeypatch.setattr(server, "_get_vector_layer", lambda lid: layer)
+    monkeypatch.setattr(server, "_style_single", lambda *a: renderer)
+
+    with pytest.raises(CommandError, match="opacity"):
+        server.set_layer_style(layer_id="L1", style_type="single", opacity=bad)
+    with pytest.raises(CommandError, match="size"):
+        server.set_layer_style(layer_id="L1", style_type="single", size=bad)
+    with pytest.raises(CommandError, match="min_value"):
+        server._band_range(MagicMock(), 1, bad, 10.0)
+    with pytest.raises(CommandError, match="max_value"):
+        server._band_range(MagicMock(), 1, 0.0, bad)
+
+    with pytest.raises(CommandError, match="extent"):
+        server.add_layout_map("L", 0, 0, 100, 100, extent=[bad, 0, 10, 10])
+    with pytest.raises(CommandError, match="scale"):
+        server.add_layout_map("L", 0, 0, 100, 100, scale=bad)
+    with pytest.raises(CommandError, match="width"):
+        server.add_layout_map("L", 0, 0, bad, 100)
+    with pytest.raises(CommandError, match="interval_x"):
+        server.add_layout_grid("L", interval_x=bad, interval_y=1.0)
+    with pytest.raises(CommandError, match="interval_y"):
+        server.add_layout_grid("L", interval_x=1.0, interval_y=bad)
+    with pytest.raises(CommandError, match="x"):
+        server.update_layout_item("L", "item1", x=bad)
+    with pytest.raises(CommandError, match="width"):
+        server.update_layout_item("L", "item1", width=bad)
+
+
+def test_layout_grid_rejects_near_zero_interval_in_handler(server):
+    from qgis_listener.errors import CommandError
+
+    with pytest.raises(CommandError, match="interval_x"):
+        server.add_layout_grid("L", interval_x=1e-12, interval_y=1.0)
+    with pytest.raises(CommandError, match="interval_y"):
+        server.add_layout_grid("L", interval_x=1.0, interval_y=0.0)
+
+
+# ---------------------------------------------------------------------------
+# Bounded batch execution & per-tick socket frame drain budgets
+# ---------------------------------------------------------------------------
+
+
+def test_batch_enforces_max_commands_and_guards_unhashable_type(server, server_module):
+    oversized = [{"type": "ping"} for _ in range(server.MAX_BATCH_COMMANDS + 1)]
+    with pytest.raises(server_module.CommandError, match=f"maximum of {server.MAX_BATCH_COMMANDS}"):
+        server.batch(oversized)
+
+    # Also returns structured error envelope when invoked through _dispatch (direct socket call)
+    resp = server._dispatch({"type": "batch", "params": {"commands": oversized}})
+    assert resp["status"] == "error"
+    assert str(server.MAX_BATCH_COMMANDS) in resp["message"]
+
+    # Unhashable `type` (e.g. list) returns a slot error instead of raising TypeError
+    results = server.batch([{"type": ["ping"]}, {"type": "ping"}])
+    assert results[0]["status"] == "error"
+    assert "string" in results[0]["message"]
+    assert results[1] == {"status": "success", "result": {"pong": True}}
+
+
+def test_batch_stops_at_time_budget_and_pumps_qt_events(server, server_module, monkeypatch):
+    monkeypatch.setattr(server, "BATCH_TIME_BUDGET", 0.15)
+    monkeypatch.setattr(server, "_BATCH_PUMP_INTERVAL", 0.05)
+
+    pumps = []
+    monkeypatch.setattr(
+        server_module,
+        "QCoreApplication",
+        SimpleNamespace(processEvents=lambda: pumps.append(1)),
+    )
+
+    executed = []
+
+    def slow_dispatch(cmd):
+        executed.append(cmd["params"]["idx"])
+        time.sleep(0.06)
+        return {"status": "success", "result": {"idx": cmd["params"]["idx"]}}
+
+    monkeypatch.setattr(server, "_dispatch", slow_dispatch)
+
+    commands = [{"type": "ping", "params": {"idx": i}} for i in range(6)]
+    results = server.batch(commands)
+
+    assert len(results) == 6
+    assert len(executed) < 6, "batch must stop before running every command past budget"
+    assert len(executed) >= 2
+    assert len(pumps) >= 1, "batch must pump Qt events during multi-command execution"
+    for i in range(len(executed)):
+        assert results[i] == {"status": "success", "result": {"idx": i}}
+    for i in range(len(executed), 6):
+        assert results[i]["status"] == "error"
+        assert results[i]["timed_out"] is True
+        assert "budget" in results[i]["message"]
+
+
+def test_pipelined_frames_exceeding_tick_cap_drain_across_ticks_without_loss(
+    server, peer, monkeypatch
+):
+    monkeypatch.setattr(server, "MAX_FRAMES_PER_TICK", 4)
+    monkeypatch.setattr(server, "TICK_TIME_BUDGET", 5.0)
+    (ours,) = server.clients
+
+    total = 10
+    payload = b"".join(_frame({"type": "ping"}) for _ in range(total))
+    peer.sendall(payload)
+
+    # Tick 1: dispatches 4 frames and keeps 6 buffered
+    server.process_server()
+    replies = [_read_frame(peer) for _ in range(4)]
+    assert all(r["result"] == {"pong": True} for r in replies)
+    assert len(server.clients[ours]) > 0, "remaining frames must stay buffered"
+
+    # Tick 2: drains 4 more from buffer without losing or duplicating frames
+    server.process_server()
+    replies.extend(_read_frame(peer) for _ in range(4))
+    assert len(server.clients[ours]) > 0
+
+    # Tick 3: drains final 2 frames
+    server.process_server()
+    replies.extend(_read_frame(peer) for _ in range(2))
+    assert len(replies) == total
+    assert all(r["result"] == {"pong": True} for r in replies)
+    assert bytes(server.clients[ours]) == b""
+
+
+def test_tick_time_budget_defers_remaining_frames_to_next_tick(server, peer, monkeypatch):
+    monkeypatch.setattr(server, "MAX_FRAMES_PER_TICK", 16)
+    monkeypatch.setattr(server, "TICK_TIME_BUDGET", 0.05)
+
+    seen = []
+
+    def slow_exec(req):
+        seen.append(req["params"]["seq"])
+        time.sleep(0.03)
+        return {"status": "success", "result": {"seq": req["params"]["seq"]}}
+
+    monkeypatch.setattr(server, "execute_command", slow_exec)
+
+    total = 5
+    peer.sendall(b"".join(_frame({"type": "ping", "params": {"seq": i}}) for i in range(total)))
+
+    server.process_server()
+    assert 1 <= len(seen) < total, "tick time budget must stop early"
+
+    ticks = 1
+    while len(seen) < total and ticks < 10:
+        server.process_server()
+        ticks += 1
+
+    assert seen == list(range(total)), "every buffered frame runs once in order across ticks"
+    replies = [_read_frame(peer)["result"]["seq"] for _ in range(total)]
+    assert replies == list(range(total))
+
+
+def test_pipelined_burst_on_one_client_does_not_starve_other_client(server, monkeypatch):
+    monkeypatch.setattr(server, "MAX_FRAMES_PER_TICK", 6)
+    monkeypatch.setattr(server, "TICK_TIME_BUDGET", 5.0)
+
+    s1, c1 = socket.socketpair()
+    s2, c2 = socket.socketpair()
+    try:
+        for s in (s1, s2):
+            s.setblocking(False)
+            server.clients[s] = bytearray()
+        for c in (c1, c2):
+            c.settimeout(1)
+
+        # Client 1 pipelines 10 frames; client 2 sends 2 frames
+        c1.sendall(b"".join(_frame({"type": "ping"}) for _ in range(10)))
+        c2.sendall(b"".join(_frame({"type": "ping"}) for _ in range(2)))
+
+        # Tick 1: client 2 must receive both of its responses without waiting for client 1's burst
+        server.process_server()
+        assert _read_frame(c2)["result"] == {"pong": True}
+        assert _read_frame(c2)["result"] == {"pong": True}
+
+        # Client 1 received 4 frames in tick 1 (total 6 across both clients)
+        c1_replies = [_read_frame(c1) for _ in range(4)]
+
+        # Tick 2: remaining 6 frames for client 1 complete
+        server.process_server()
+        c1_replies.extend(_read_frame(c1) for _ in range(6))
+        assert len(c1_replies) == 10
+        assert all(r["result"] == {"pong": True} for r in c1_replies)
+    finally:
+        for sock in (s1, c1, s2, c2):
+            sock.close()
+
+
+def test_notifier_mode_schedules_deferred_drain_when_tick_budget_hit(
+    server_module, fake_qt, monkeypatch
+):
+    _, fake_timer = fake_qt
+    srv = server_module.QgisMCPServer(host="127.0.0.1", port=0)
+    monkeypatch.setattr(srv, "MAX_FRAMES_PER_TICK", 2)
+    monkeypatch.setattr(srv, "TICK_TIME_BUDGET", 5.0)
+    assert srv.start() is True
+    try:
+        port = srv.socket.getsockname()[1]
+        c1 = socket.create_connection(("127.0.0.1", port), timeout=1)
+        try:
+            srv._listen_notifier.activated.emit(srv._listen_notifier.fd)
+            (s1,) = srv.clients
+            read_n = srv._read_notifiers[s1]
+
+            c1.sendall(b"".join(_frame({"type": "ping"}) for _ in range(4)))
+            readable, _, _ = select.select([s1], [], [], 1.0)
+            assert readable == [s1]
+            read_n.activated.emit(read_n.fd)
+
+            # First 2 frames dispatched; deferred drain scheduled for the buffered 2
+            assert _read_frame(c1)["result"] == {"pong": True}
+            assert _read_frame(c1)["result"] == {"pong": True}
+            assert len(fake_timer.single_shots) == 1
+            delay, cb = fake_timer.single_shots.pop(0)
+            assert delay == 0
+            cb()
+
+            assert _read_frame(c1)["result"] == {"pong": True}
+            assert _read_frame(c1)["result"] == {"pong": True}
+            assert bytes(srv.clients[s1]) == b""
+        finally:
+            c1.close()
+    finally:
+        srv.stop()
 
 
 @pytest.mark.parametrize(

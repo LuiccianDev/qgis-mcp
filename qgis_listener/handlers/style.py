@@ -43,6 +43,7 @@ from ..compat import (
     band_statistics,
 )
 from ..errors import CommandError
+from ..limits import MAX_CATEGORIZED_SYMBOLS
 from ..registry import command
 from ..wire import zip_strict
 
@@ -74,8 +75,8 @@ class StyleHandlers:
         "graduated": "_style_graduated",
     }
 
-    @staticmethod
-    def _apply_symbol_overrides(symbol, color=None, size=None):
+    @classmethod
+    def _apply_symbol_overrides(cls, symbol, color=None, size=None):
         """Apply optional color and marker size / line width to a QgsSymbol."""
         if color is not None:
             qcolor = QColor(color)
@@ -83,9 +84,9 @@ class StyleHandlers:
                 raise CommandError(f"Invalid color: {color!r}")
             symbol.setColor(qcolor)
         if size is not None:
-            size = float(size)
-            if size <= 0:
-                raise CommandError("size must be positive")
+            size = cls._parse_finite_float(
+                size, "size", min_value=0.0, max_value=500.0, strict_min=True
+            )
             if hasattr(symbol, "setSize"):
                 symbol.setSize(size)
             elif hasattr(symbol, "setWidth"):
@@ -108,21 +109,34 @@ class StyleHandlers:
                 renderer.updateCategorySymbol(idx, sym)
 
     @staticmethod
-    def _style_single(layer, field, classes, color_ramp):
-        return QgsSingleSymbolRenderer(QgsSymbol.defaultSymbol(layer.geometryType()))
+    def _default_symbol(layer):
+        """Return the default symbol for *layer*, or raise if the layer has no geometry."""
+        symbol = QgsSymbol.defaultSymbol(layer.geometryType())
+        if symbol is None:
+            raise CommandError(f"Layer '{layer.name()}' has no geometry and cannot be styled")
+        return symbol
+
+    @classmethod
+    def _style_single(cls, layer, field, classes, color_ramp):
+        return QgsSingleSymbolRenderer(cls._default_symbol(layer))
 
     @classmethod
     def _style_categorized(cls, layer, field, classes, color_ramp):
         idx = cls._field_index(layer, field, "categorized")
-        unique_values = sorted(
-            layer.uniqueValues(idx), key=lambda x: str(x) if x is not None else ""
-        )
+        cls._default_symbol(layer)
+        raw_values = layer.uniqueValues(idx, MAX_CATEGORIZED_SYMBOLS + 1)
+        if len(raw_values) > MAX_CATEGORIZED_SYMBOLS:
+            raise CommandError(
+                f"Field '{field}' has more than {MAX_CATEGORIZED_SYMBOLS} unique values; "
+                "use graduated styling or filter the layer before categorized styling"
+            )
+        unique_values = sorted(raw_values, key=lambda x: str(x) if x is not None else "")
         ramp = cls._color_ramp(color_ramp)
 
         categories = []
         n = max(len(unique_values) - 1, 1)
         for i, value in enumerate(unique_values):
-            symbol = QgsSymbol.defaultSymbol(layer.geometryType())
+            symbol = cls._default_symbol(layer)
             symbol.setColor(ramp.color(i / n))
             label = str(value) if value is not None else "NULL"
             categories.append(QgsRendererCategory(value, symbol, label))
@@ -132,7 +146,7 @@ class StyleHandlers:
     def _style_graduated(cls, layer, field, classes, color_ramp):
         cls._field_index(layer, field, "graduated")
         renderer = QgsGraduatedSymbolRenderer(field)
-        renderer.setSourceSymbol(QgsSymbol.defaultSymbol(layer.geometryType()).clone())
+        renderer.setSourceSymbol(cls._default_symbol(layer).clone())
         renderer.setSourceColorRamp(cls._color_ramp(color_ramp))
         renderer.setClassificationMethod(QgsClassificationEqualInterval())
         renderer.updateClasses(layer, classes)
@@ -151,9 +165,7 @@ class StyleHandlers:
         size=None,
         **kwargs,
     ):
-        opacity = float(opacity)
-        if not 0.0 <= opacity <= 1.0:
-            raise CommandError("opacity must be between 0.0 and 1.0")
+        opacity = self._parse_finite_float(opacity, "opacity", min_value=0.0, max_value=1.0)
         layer = self._get_vector_layer(layer_id)
         builder = self._pick(self._VECTOR_STYLES, style_type, "style_type")
         renderer = getattr(self, builder)(layer, field, classes, color_ramp)
@@ -191,13 +203,16 @@ class StyleHandlers:
 
     def _band_range(self, provider, band, min_value, max_value, exact_stats=False):
         """Resolve a band's min/max, falling back to its statistics."""
-        if min_value is not None and max_value is not None:
-            return float(min_value), float(max_value)
+        lo = None if min_value is None else self._parse_finite_float(min_value, "min_value")
+        hi = None if max_value is None else self._parse_finite_float(max_value, "max_value")
+        if lo is not None and hi is not None:
+            return lo, hi
         sample_size = 0 if exact_stats else DEFAULT_RASTER_STATS_SAMPLE_SIZE
         stats = band_statistics(provider, band, stats=RASTER_STATS_MIN_MAX, sample_size=sample_size)
-        lo = stats.minimumValue if min_value is None else float(min_value)
-        hi = stats.maximumValue if max_value is None else float(max_value)
-        return float(lo), float(hi)
+        return (
+            float(stats.minimumValue) if lo is None else lo,
+            float(stats.maximumValue) if hi is None else hi,
+        )
 
     # style_type -> renderer builder. Each takes the provider, a band-range
     # checker and the styling options, and returns (renderer, applied) - what
@@ -292,8 +307,11 @@ class StyleHandlers:
 
     def _raster_hillshade(self, provider, check_band, opts):
         band = check_band(opts["band"], "band")
-        azimuth, altitude = float(opts["azimuth"]), float(opts["altitude"])
-        z_factor = float(opts["z_factor"])
+        azimuth = self._parse_finite_float(opts["azimuth"], "azimuth")
+        altitude = self._parse_finite_float(opts["altitude"], "altitude")
+        z_factor = self._parse_finite_float(
+            opts["z_factor"], "z_factor", min_value=0.0, strict_min=True
+        )
         renderer = QgsHillshadeRenderer(provider, band, azimuth, altitude)
         renderer.setZFactor(z_factor)
         applied = {

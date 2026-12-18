@@ -9,6 +9,7 @@ big-endian unsigned int indicating the JSON payload size in bytes.
 import contextlib
 import json
 import logging
+import math
 import select
 import socket
 
@@ -158,8 +159,8 @@ class QgisMCPClient:
     def _encode_command(command):
         """Serialize *command* to UTF-8 JSON bytes and enforce ``MAX_MESSAGE_SIZE``."""
         try:
-            data = json.dumps(command).encode("utf-8")
-        except (TypeError, ValueError, RecursionError) as err:
+            data = json.dumps(command, allow_nan=False).encode("utf-8")
+        except (TypeError, RecursionError) as err:
             raise SerializationError(
                 f"Command {command.get('type')!r} is not JSON serializable: {err}"
             ) from err
@@ -216,12 +217,19 @@ class QgisMCPClient:
         """Send a command over the connected socket and return the parsed JSON response."""
         if not self.socket:
             raise ConnectionError("Not connected to server")
-        if timeout is not None and timeout <= 0:
-            raise ValueError(f"timeout must be positive, got {timeout!r}")
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(f"timeout must be positive and finite, got {timeout!r}")
 
         command = self._build_command_envelope(command_type, params)
         try:
             return self._send_and_recv_frame(command, timeout)
+        except ValueError:
+            raise
         except TimeoutError as err:
             # Frame state is unrecoverable: close so the cache reconnects on the next call.
             logger.warning("Socket operation timed out after %ds", timeout)

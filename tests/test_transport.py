@@ -375,6 +375,40 @@ def test_client_send_command_rejects_non_positive_timeout_before_socket_io():
     client.socket.sendall.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True, False, "10"],
+)
+def test_client_send_command_rejects_invalid_timeouts_without_disconnecting(bad_timeout):
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+    with pytest.raises(ValueError, match="timeout must be positive"):
+        client.send_command("ping", timeout=bad_timeout)
+    sock.sendall.assert_not_called()
+    sock.close.assert_not_called()
+    assert client.socket is sock
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_client_rejects_non_finite_floats_without_dropping_socket(bad_value):
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+
+    with pytest.raises(ValueError):
+        client.send_command("set_canvas_scale", {"scale": bad_value})
+    sock.sendall.assert_not_called()
+    sock.close.assert_not_called()
+    assert client.socket is sock
+
+    with pytest.raises(ValueError):
+        client._send_and_recv_frame({"type": "ping", "params": {"x": bad_value}}, timeout=30)
+    sock.sendall.assert_not_called()
+    sock.close.assert_not_called()
+    assert client.socket is sock
+
+
 @pytest.mark.asyncio
 async def test_handle_completion_ignores_malformed_layer_entries(mock_connection):
     from types import SimpleNamespace

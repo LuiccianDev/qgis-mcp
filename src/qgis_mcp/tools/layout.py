@@ -4,6 +4,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from qgis_mcp.helpers import checked_timeout
 from qgis_mcp.tools.base import BaseToolset, Context
 from qgis_mcp.validation import (
     LayoutExportParams,
@@ -328,7 +329,8 @@ class LayoutToolset(BaseToolset):
             annotations=ToolAnnotations(idempotentHint=True),
             description="Export a configured atlas. format 'pdf' writes a single multi-page file at "
             "output_path; image formats ('png','jpg','tif') write one file per feature into the "
-            "output_path directory. Call configure_atlas first.",
+            "output_path directory. Call configure_atlas first. "
+            "timeout: seconds before the export is cancelled (default 55).",
         )
         async def export_atlas(
             ctx: Context,
@@ -336,18 +338,25 @@ class LayoutToolset(BaseToolset):
             output_path: str,
             format: str = "pdf",
             dpi: int = 300,
+            timeout: int | None = None,
             instance: str | None = None,
         ) -> dict:
             await ctx.info(f"Exporting atlas '{layout_name}' as {format} to {output_path}")
+            params: dict[str, Any] = {
+                "layout_name": layout_name,
+                "output_path": output_path,
+                "format": format,
+                "dpi": dpi,
+            }
+            if timeout is None:
+                socket_timeout = timeout_long
+            else:
+                params["timeout"] = checked_timeout(timeout)
+                socket_timeout = int(timeout) + 5
             return await _send(
                 "export_atlas",
-                {
-                    "layout_name": layout_name,
-                    "output_path": output_path,
-                    "format": format,
-                    "dpi": dpi,
-                },
-                timeout=timeout_long,
+                params,
+                timeout=socket_timeout,
                 instance=instance,
             )
 

@@ -42,6 +42,15 @@ from ..compat import (
     make_field,
 )
 from ..errors import CommandError
+from ..limits import (
+    LONG_LOOP_TIMEOUT,
+    MAX_FEATURE_LIMIT,
+    MAX_FEATURE_OFFSET,
+    MAX_SQL_ROWS,
+    MAX_UNIQUE_VALUES,
+    resolve_row_limit,
+    validate_int_range,
+)
 from ..registry import command
 
 # Child accessors of each QgsExpressionNode kind; PyQGIS has no findNodes().
@@ -135,12 +144,13 @@ class FeatureHandlers:
     def get_layer_features(
         self, layer_id, limit=10, offset=0, expression=None, include_geometry=False, **kwargs
     ):
-        if limit < 0 or offset < 0:
-            raise CommandError("limit and offset must be >= 0")
+        limit = validate_int_range(limit, "limit", 0, MAX_FEATURE_LIMIT)
+        offset = validate_int_range(offset, "offset", 0, MAX_FEATURE_OFFSET)
         layer = self._get_vector_layer(layer_id)
 
         field_names = [field.name() for field in layer.fields()]
         feature_count = layer.featureCount()
+        deadline = self._make_deadline("get_layer_features")
 
         request = QgsFeatureRequest()
         matched = feature_count
@@ -155,7 +165,10 @@ class FeatureHandlers:
             counter.setNoAttributes()
             if not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
                 counter.setFlags(FEATURE_REQ_NO_GEOMETRY)
-            matched = sum(1 for _ in layer.getFeatures(counter))
+            matched = 0
+            for _ in layer.getFeatures(counter):
+                deadline.check()
+                matched += 1
 
         if not include_geometry and not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
             request.setFlags(FEATURE_REQ_NO_GEOMETRY)
@@ -167,6 +180,7 @@ class FeatureHandlers:
         features = []
         skipped = 0
         for feature in layer.getFeatures(request):
+            deadline.check()
             if skipped < offset:
                 skipped += 1
                 continue
@@ -306,14 +320,17 @@ class FeatureHandlers:
                     )
                 f.setAttribute(idx, value)
             wkt = feat_data.get("geometry_wkt")
-            if wkt:
-                geom = QgsGeometry.fromWkt(wkt)
-                if geom.isNull():
+            if wkt is not None:
+                if not isinstance(wkt, str):
                     raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
-                warnings.extend(self._geometry_warnings(i, geom, layer))
-                if to_layer is not None:
-                    geom.transform(to_layer)
-                f.setGeometry(geom)
+                if wkt:
+                    geom = QgsGeometry.fromWkt(wkt)
+                    if geom.isNull():
+                        raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
+                    warnings.extend(self._geometry_warnings(i, geom, layer))
+                    if to_layer is not None:
+                        geom.transform(to_layer)
+                    f.setGeometry(geom)
             qgs_features.append(f)
 
         # An open edit session owns the layer: writing straight to the provider
@@ -574,13 +591,18 @@ class FeatureHandlers:
             )
         existing_fids = self._fetch_existing_fids(layer, [upd["fid"] for upd in updates])
         geom_map = {}
+        warnings = []
         for i, upd in enumerate(updates):
             fid = upd["fid"]
             if fid not in existing_fids:
                 raise CommandError(f"Update {i}: no feature with fid {fid} in layer")
-            geom = QgsGeometry.fromWkt(upd["geometry_wkt"])
+            wkt = upd["geometry_wkt"]
+            if not isinstance(wkt, str) or not wkt.strip():
+                raise CommandError(f"Update {i}: invalid geometry_wkt: {wkt!r}")
+            geom = QgsGeometry.fromWkt(wkt)
             if geom.isNull():
-                raise CommandError(f"Update {i}: invalid geometry_wkt: {upd['geometry_wkt']!r}")
+                raise CommandError(f"Update {i}: invalid geometry_wkt: {wkt!r}")
+            warnings.extend(self._geometry_warnings(i, geom, layer))
             geom_map[fid] = geom
 
         if geom_map:
@@ -599,7 +621,10 @@ class FeatureHandlers:
                 )
             layer.updateExtents()
             layer.triggerRepaint()
-        return {"updated": len(geom_map), "buffered": layer.isEditable()}
+        response = {"updated": len(geom_map), "buffered": layer.isEditable()}
+        if warnings:
+            response["warnings"] = warnings
+        return response
 
     @command
     def select_features(self, layer_id, expression=None, fids=None, **kwargs):
@@ -691,21 +716,20 @@ class FeatureHandlers:
             measurement["planimetric_units"] = QgsUnitTypes.encodeUnit(layer.crs().mapUnits())
         return measurement
 
-    def _ensure_calc_field(self, layer, field_name, field_type, length, precision):
-        """Return ``(field_index, created)``, adding the field to *layer* if absent."""
+    def _prepare_calc_field(self, layer, field_name, field_type, length, precision):
+        """Validate target field inputs before editing; return ``(idx, new_field)``."""
+        if not isinstance(field_name, str) or not field_name.strip():
+            raise CommandError("field_name must be a non-empty string")
         idx = layer.fields().indexOf(field_name)
         if idx >= 0:
-            return idx, False
+            return idx, None
+        if not isinstance(field_type, str):
+            raise CommandError(
+                f"Unknown field_type: {field_type!r}. Use one of {sorted(_FIELD_TYPE_MAP)}"
+            )
         canonical_type = self._pick(_FIELD_TYPE_MAP, field_type.lower(), "field_type")
-        self._provider_mutate(
-            layer,
-            lambda dp: dp.addAttributes(
-                [make_field(field_name, canonical_type, field_type, length, precision)]
-            ),
-            f"Failed to add field: {field_name}",
-            update_fields=True,
-        )
-        return layer.fields().indexOf(field_name), True
+        new_field = make_field(field_name, canonical_type, field_type, length or 0, precision or 0)
+        return -1, new_field
 
     @staticmethod
     def _all_attributes_markers():
@@ -734,6 +758,37 @@ class FeatureHandlers:
             request.setSubsetOfAttributes(sorted(cols), layer.fields())
         return request
 
+    def _write_calc_results(self, layer, field_name, idx, new_field, evaluated):
+        """Create *new_field* if needed and batch-write *evaluated* values, cleaning up on failure."""
+        if new_field is not None:
+            self._provider_mutate(
+                layer,
+                lambda dp: dp.addAttributes([new_field]),
+                f"Failed to add field: {field_name}",
+            )
+            layer.updateFields()
+            idx = layer.fields().indexOf(field_name)
+            if idx < 0:
+                raise CommandError(f"Failed to add field: {field_name}")
+
+        if evaluated:
+            attr_map = {fid: {idx: val} for fid, val in evaluated.items()}
+            try:
+                self._provider_mutate(
+                    layer,
+                    lambda dp: dp.changeAttributeValues(attr_map),
+                    f"Failed to update field '{field_name}'",
+                )
+            except BaseException:
+                if new_field is not None:
+                    # Clean up the newly added field so a failed write does not
+                    # leave an orphaned column on the layer.
+                    with contextlib.suppress(Exception):
+                        layer.dataProvider().deleteAttributes([idx])
+                        layer.updateFields()
+                raise
+            layer.triggerRepaint()
+
     @command
     def field_calculator(
         self,
@@ -747,26 +802,30 @@ class FeatureHandlers:
     ):
         """Add (if missing) and populate a field from a QGIS expression, in-place."""
         layer = self._get_vector_layer(layer_id)
-        # Everything that can refuse the call runs before the schema changes:
-        # a bad expression or an open session used to fail after the new
-        # field had been added, leaving it behind empty.
+        # Everything that can refuse the call runs before starting an edit
+        # session or changing the schema.
         if layer.isEditable():
             raise CommandError(
                 f"'{layer.name()}' has an open edit session; commit_edits or rollback_edits first"
             )
         self._check_filter_expression(layer, expression)
-        idx, created = self._ensure_calc_field(layer, field_name, field_type, length, precision)
+        idx, new_field = self._prepare_calc_field(layer, field_name, field_type, length, precision)
+        created = new_field is not None
 
         expr = QgsExpression(expression)
         ctx = QgsExpressionContext()
         ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
         expr.prepare(ctx)
 
+        # Evaluate before touching the schema or provider so an exception in
+        # expression evaluation never leaves an orphaned column behind.
+        deadline = self._make_deadline("field_calculator")
         request = self._calc_feature_request(layer, expr)
-        attr_map = {}
+        evaluated = {}
         failed = 0
         first_error = None
         for feat in layer.getFeatures(request):
+            deadline.check()
             ctx.setFeature(feat)
             val = expr.evaluate(ctx)
             # A feature the expression fails on keeps its old value; count it
@@ -776,21 +835,15 @@ class FeatureHandlers:
                 if first_error is None:
                     first_error = f"fid {feat.id()}: {expr.evalErrorString()}"
                 continue
-            attr_map[feat.id()] = {idx: val}
+            evaluated[feat.id()] = val
 
-        if attr_map:
-            self._provider_mutate(
-                layer,
-                lambda dp: dp.changeAttributeValues(attr_map),
-                f"Failed to update field '{field_name}'",
-            )
-            layer.triggerRepaint()
+        self._write_calc_results(layer, field_name, idx, new_field, evaluated)
 
         response = {
             "ok": True,
             "field_name": field_name,
             "created": created,
-            "updated": len(attr_map),
+            "updated": len(evaluated),
             "failed": failed,
         }
         if first_error:
@@ -802,20 +855,27 @@ class FeatureHandlers:
 
     @command
     def get_unique_values(self, layer_id, field, limit=1000, **kwargs):
-        """Return distinct values of a field (limit -1 for all)."""
+        """Return distinct values of a field (limit -1 caps at MAX_UNIQUE_VALUES)."""
+        limit = resolve_row_limit(limit, MAX_UNIQUE_VALUES, "limit")
         layer = self._get_vector_layer(layer_id)
         idx = self._field_index(layer, field)
+        deadline = self._make_deadline("get_unique_values")
         # Two past the limit (room for NULL plus one), so a capped list says so
         # instead of reading as the whole set.
-        raw = layer.uniqueValues(idx, limit + 2 if limit >= 0 else -1)
-        values = [self._convert_attribute(v) for v in raw if v is not None and str(v) != "NULL"]
-        truncated = limit >= 0 and len(values) > limit
+        raw = layer.uniqueValues(idx, limit + 2)
+        values = []
+        has_null = False
+        for v in raw:
+            deadline.check()
+            if v is None or str(v) == "NULL":
+                has_null = True
+            else:
+                values.append(self._convert_attribute(v))
+        truncated = len(values) > limit
         with contextlib.suppress(TypeError):
             values = sorted(values, key=lambda x: (str(type(x)), x))
-        if limit >= 0:
-            values = values[:limit]
+        values = values[:limit]
         # NULL is dropped from values; say whether the field has any.
-        has_null = any(v is None or str(v) == "NULL" for v in raw)
         if truncated and not has_null:
             # A capped sample can miss NULL, so ask for one directly.
             request = QgsFeatureRequest().setFilterExpression(
@@ -921,6 +981,7 @@ class FeatureHandlers:
         **kwargs,
     ):
         """Run SQL across loaded layers via a virtual layer. Reference layers by name."""
+        limit = resolve_row_limit(limit, MAX_SQL_ROWS, "limit")
         project = QgsProject.instance()
         definition, sources = self._virtual_layer_definition(
             project, query, layers, geometry_field, uid_field
@@ -939,11 +1000,12 @@ class FeatureHandlers:
                 "feature_count": vlayer.featureCount(),
             }
         fields = [f.name() for f in vlayer.fields()]
-        limit = int(limit)
+        deadline = self._make_deadline("execute_sql", timeout=LONG_LOOP_TIMEOUT)
         rows = []
         truncated = False
         for feat in vlayer.getFeatures():
-            if limit >= 0 and len(rows) >= limit:
+            deadline.check()
+            if len(rows) >= limit:
                 truncated = True
                 break
             rows.append({fn: self._convert_attribute(feat[fn]) for fn in fields})

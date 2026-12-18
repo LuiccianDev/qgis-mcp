@@ -18,6 +18,7 @@ from qgis.core import (
     QgsExpression,
     QgsExpressionContext,
     QgsExpressionContextUtils,
+    QgsFeedback,
     QgsProject,
 )
 from qgis.PyQt.QtCore import QCoreApplication, QTimer, QVariant
@@ -26,6 +27,80 @@ from qgis.PyQt.QtWidgets import QApplication
 from ..compat import LAYER_RASTER, LAYER_VECTOR
 from ..constants import allow_local_urls
 from ..errors import CommandError, LayerNotFound, WrongLayerType
+from ..limits import DEFAULT_LOOP_TIMEOUT, EVENT_PUMP_INTERVAL
+
+
+class CooperativeDeadline:
+    """Track a monotonic deadline and pump Qt events at a bounded interval.
+
+    Safe inside a dispatched command because ``QgisMCPServer._in_dispatch``
+    prevents ``QCoreApplication.processEvents()`` from running a nested command.
+    """
+
+    def __init__(self, operation, timeout=DEFAULT_LOOP_TIMEOUT, pump_interval=EVENT_PUMP_INTERVAL):
+        self.operation = operation
+        self.timeout = float(timeout)
+        start = time.monotonic()
+        self._deadline = start + self.timeout
+        self._pump_interval = float(pump_interval)
+        self._last_pump = start
+
+    def check(self):
+        """Raise ``CommandError`` past the deadline; pump Qt events periodically."""
+        now = time.monotonic()
+        if now >= self._deadline:
+            raise CommandError(f"{self.operation} timed out after {self.timeout:g}s")
+        if now - self._last_pump >= self._pump_interval:
+            self._last_pump = now
+            QCoreApplication.processEvents()
+
+
+class _ResponsiveMixin:
+    """Shared monotonic deadline and throttled Qt event-pumping logic.
+
+    Synchronous QGIS operations called from the server's callback block Qt's
+    event loop for their whole duration, freezing the QGIS window under the
+    user's cursor. Pumping ``QCoreApplication.processEvents()`` at most every
+    ``_PUMP_INTERVAL`` seconds during progress ticks keeps the UI responsive
+    and gives the operation a clean cancellation point before the client socket
+    times out.
+
+    Re-entrancy is safe: ``processEvents`` re-fires the server timer, but
+    ``_in_dispatch`` makes ``process_server`` return immediately, so no nested
+    command runs inside this one.
+    """
+
+    # Pump at most this often; processEvents() on every progress tick of a fast
+    # operation costs more than the responsiveness it buys.
+    _PUMP_INTERVAL = 0.05  # seconds
+
+    def _init_budget(self, budget_seconds):
+        self.budget = budget_seconds
+        self._deadline = time.monotonic() + budget_seconds
+        self._last_pump = 0.0
+        self.timed_out = False
+
+    def _tick(self):
+        now = time.monotonic()
+        if now >= self._deadline:
+            self.timed_out = True
+            self.cancel()
+            return
+        if now - self._last_pump >= self._PUMP_INTERVAL:
+            self._last_pump = now
+            QCoreApplication.processEvents()
+
+    def setProgress(self, progress):
+        self._tick()
+        super().setProgress(progress)
+
+
+class ResponsiveFeedback(_ResponsiveMixin, QgsFeedback):
+    """``QgsFeedback`` that keeps the Qt GUI alive and enforces a deadline."""
+
+    def __init__(self, budget_seconds):
+        super().__init__()
+        self._init_budget(budget_seconds)
 
 
 class HandlerBase:
@@ -44,6 +119,11 @@ class HandlerBase:
         re.IGNORECASE,
     )
     _URI_USERINFO_RE = re.compile(r"(://[^/\s:@]*:)([^/\s?#]+)(@)")
+
+    @staticmethod
+    def _make_deadline(operation, timeout=DEFAULT_LOOP_TIMEOUT):
+        """Create a cooperative main-thread deadline for *operation*."""
+        return CooperativeDeadline(operation, timeout=timeout)
 
     @classmethod
     def _redact_uri(cls, uri):
@@ -307,6 +387,93 @@ class HandlerBase:
             raise CommandError("Map canvas is not available")
         return canvas
 
+    _MAX_TIMEOUT = 600.0
+
+    @staticmethod
+    def _parse_finite_float(
+        value,
+        label="value",
+        min_value=None,
+        max_value=None,
+        strict_min=False,
+        strict_max=False,
+    ):
+        """Parse *value* as a finite float within optional bounds, or raise CommandError."""
+        if isinstance(value, bool):
+            raise CommandError(f"{label} must be a finite number, got {value!r}")
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError) as exc:
+            raise CommandError(f"{label} must be a finite number, got {value!r}") from exc
+        if not math.isfinite(parsed):
+            raise CommandError(f"{label} must be finite, got {value!r}")
+        if min_value is not None:
+            if strict_min and parsed <= min_value:
+                raise CommandError(f"{label} must be greater than {min_value}, got {value!r}")
+            if not strict_min and parsed < min_value:
+                raise CommandError(f"{label} must be at least {min_value}, got {value!r}")
+        if max_value is not None:
+            if strict_max and parsed >= max_value:
+                raise CommandError(f"{label} must be less than {max_value}, got {value!r}")
+            if not strict_max and parsed > max_value:
+                raise CommandError(f"{label} must be at most {max_value}, got {value!r}")
+        return parsed
+
+    @classmethod
+    def _parse_timeout(cls, timeout, default, max_timeout=None, label="timeout"):
+        """Validate an optional execution timeout as a finite positive bounded budget."""
+        if timeout is None:
+            return float(default)
+        cap = cls._MAX_TIMEOUT if max_timeout is None else max_timeout
+        return cls._parse_finite_float(
+            timeout,
+            label=label,
+            min_value=0.0,
+            max_value=cap,
+            strict_min=True,
+        )
+
+    @classmethod
+    def _parse_extent(
+        cls,
+        xmin,
+        ymin,
+        xmax,
+        ymax,
+        allow_antimeridian=False,
+        allow_degenerate=False,
+        label="extent",
+    ):
+        """Validate finite extent bounds and ordering, or raise CommandError."""
+        x0 = cls._parse_finite_float(xmin, label=f"{label} xmin")
+        y0 = cls._parse_finite_float(ymin, label=f"{label} ymin")
+        x1 = cls._parse_finite_float(xmax, label=f"{label} xmax")
+        y1 = cls._parse_finite_float(ymax, label=f"{label} ymax")
+        if allow_degenerate:
+            if y0 > y1:
+                raise CommandError(f"{label} must satisfy ymin <= ymax")
+            if not allow_antimeridian and x0 > x1:
+                raise CommandError(f"{label} must satisfy xmin <= xmax and ymin <= ymax")
+        else:
+            if y0 >= y1:
+                raise CommandError(f"{label} must satisfy ymin < ymax")
+            if not allow_antimeridian and x0 >= x1:
+                raise CommandError(f"{label} must satisfy xmin < xmax and ymin < ymax")
+        return x0, y0, x1, y1
+
+    @staticmethod
+    def _finite_float(value, label="value"):
+        """Parse *value* as a finite float, rejecting booleans and non-finite numbers."""
+        if isinstance(value, bool):
+            raise CommandError(f"Invalid {label}: expected a number, got bool")
+        try:
+            num = float(value)
+        except (TypeError, ValueError) as exc:
+            raise CommandError(f"Invalid {label}: {value!r}") from exc
+        if not math.isfinite(num):
+            raise CommandError(f"Invalid {label}: must be finite, got {value!r}")
+        return num
+
     @staticmethod
     def _parse_xy(pt, label="point"):
         """Extract finite ``(x, y)`` floats from ``[x, y]`` or ``{'x': x, 'y': y}``."""
@@ -397,7 +564,11 @@ class HandlerBase:
     def _refresh_layer_symbology(self, layer):
         """Repaint *layer* and refresh its legend node in the layer tree view."""
         layer.triggerRepaint()
-        self.iface.layerTreeView().refreshLayerSymbology(layer.id())
+        iface = getattr(self, "iface", None)
+        if iface is not None:
+            tree_view = iface.layerTreeView()
+            if tree_view is not None:
+                tree_view.refreshLayerSymbology(layer.id())
 
     @staticmethod
     def _check_filter_expression(layer, expression):

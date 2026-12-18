@@ -30,6 +30,7 @@ PLUGIN_TESTS = (
     "test_feature_handlers.py",
     "test_install.py",
     "test_instances.py",
+    "test_layout_handler.py",
     "test_partial_results.py",
     "test_plugin_auth_file.py",
     "test_plugin_server.py",
@@ -39,6 +40,7 @@ PLUGIN_TESTS = (
     "test_py39_compat.py",
     "test_raster_stats.py",
     "test_rebrand.py",
+    "test_resource_limits.py",
     "test_session.py",
     "test_silent_success.py",
     "test_time_budgets.py",
@@ -116,6 +118,15 @@ class FakeQObject:
     def __init__(self, *args, **kwargs):
         pass
 
+    def setProgress(self, progress):
+        pass
+
+    def pushInfo(self, info):
+        pass
+
+    def cancel(self):
+        pass
+
     def __getattr__(self, name):
         return lambda *args, **kwargs: None
 
@@ -146,6 +157,10 @@ class FakeCredentials(FakeQObject):
         FakeCredentials.current = instance
 
 
+class FakeQgsCsException(Exception):
+    """Real Exception subclass so ``except QgsCsException`` works under mocked qgis.core."""
+
+
 @pytest.fixture(scope="session")
 def plugin_handlers():
     """The plugin's handler package imported against a stubbed qgis (no QGIS needed)."""
@@ -153,6 +168,8 @@ def plugin_handlers():
     for name in QGIS_MODULES:
         sys.modules[name] = MagicMock()
     sys.modules["qgis.core"].QgsCredentials = FakeCredentials
+    sys.modules["qgis.core"].QgsCsException = FakeQgsCsException
+    sys.modules["qgis.core"].QgsFeedback = FakeQObject
     sys.modules["qgis.core"].QgsProcessingFeedback = FakeQObject
     sys.modules["qgis.core"].QgsProviderConnectionException = FakeProviderConnectionException
     sys.modules["qgis.PyQt.QtCore"].QObject = FakeQObject  # QgisMCPServer subclasses it

@@ -14,6 +14,12 @@ HEADER_STRUCT = struct.Struct(">I")  # 4-byte big-endian uint32 length prefix
 RECV_CHUNK_SIZE = 65536
 MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB - inbound frame/buffer limit
 
+# Bounded batch execution & per-tick socket drain budgets (mirrors qgis_mcp.protocol).
+MAX_BATCH_COMMANDS = 100
+BATCH_TIME_BUDGET = 55.0
+MAX_FRAMES_PER_TICK = 16
+TICK_TIME_BUDGET = 0.05
+
 # Cap on bytes queued for one client that has stopped reading. Renders and
 # screenshots are base64 and can legitimately reach several MB, so this sits
 # well above a single large response but still bounds a stalled peer.
