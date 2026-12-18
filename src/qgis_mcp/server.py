@@ -5,6 +5,7 @@ QGIS MCP Server - Exposes QGIS operations as MCP tools, resources, and prompts.
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 from typing import Any
@@ -45,9 +47,12 @@ from qgis_mcp.helpers import (
     DEFAULT_HOST,
     DEFAULT_PORT,
     LLMS_CONTEXT_TEXT,
+    RETRYABLE_READ_ONLY_COMMANDS,
     TIMEOUT_DEFAULT,
     TIMEOUT_LONG,
     CommandTimeout,
+    PostSendConnectionError,
+    ProtocolError,
     TokenFileError,
     ToolError,
     code_failure_message,
@@ -222,15 +227,33 @@ def resolve_instance(instance: str | None) -> str:
 # ---------------------------------------------------------------------------
 
 _qgis_connections: dict[str, QgisMCPClient] = {}
-_connection_validated_at: dict[str, float] = {}
-_CONNECTION_TTL: float = 5.0  # seconds between getpeername() validations
 # One lock per instance: concurrent asyncio.to_thread calls to the SAME instance
 # must not interleave frames on its shared socket, but two instances have
 # separate sockets and must not serialize against each other.
 _qgis_locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()  # guards creation of entries in _qgis_locks
+
+
+class _ReconnectFlight:
+    """Shared singleflight reconnect state for one (event loop, instance) pair."""
+
+    __slots__ = ("task", "waiters")
+
+    def __init__(self, task: asyncio.Task[int], waiters: int = 0) -> None:
+        self.task = task
+        self.waiters = waiters
+
+
 _async_instance_locks: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+_instance_executors: dict[str, ThreadPoolExecutor] = {}
+_executors_guard = threading.Lock()  # guards creation/teardown of entries in _instance_executors
+_inflight_instance_workers: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Future[Any]]
+] = weakref.WeakKeyDictionary()
+_async_reconnects: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, _ReconnectFlight]
 ] = weakref.WeakKeyDictionary()
 
 
@@ -255,38 +278,61 @@ def _get_async_instance_lock(instance: str) -> asyncio.Lock:
     return lock
 
 
+def _get_instance_executor(instance: str) -> ThreadPoolExecutor:
+    """Return the single-worker ThreadPoolExecutor for *instance*, creating it on first use."""
+    with _executors_guard:
+        executor = _instance_executors.get(instance)
+        if executor is None:
+            executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix=f"qgis-mcp-{instance}",
+            )
+            _instance_executors[instance] = executor
+        return executor
+
+
+def _shutdown_instance_executors() -> None:
+    """Shut down and clear all per-instance executors without blocking the event loop."""
+    with _executors_guard:
+        executors = list(_instance_executors.items())
+        _instance_executors.clear()
+    for name, executor in executors:
+        logger.debug("Shutting down executor for QGIS instance %r", name)
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _get_inflight_workers() -> dict[str, asyncio.Future[Any]]:
+    """Return the per-event-loop map of active in-flight worker futures."""
+    loop = asyncio.get_running_loop()
+    return _inflight_instance_workers.setdefault(loop, {})
+
+
 def _resolve_async_lock_key(instance: str | None) -> str:
-    """Resolve the async lock key without rejecting unknown explicit names early."""
-    if instance is not None:
-        return instance
-    instances = get_instances()
-    return implicit_instance(instances) if instances else DEFAULT_INSTANCE
+    """Validate and resolve the async lock key for *instance*."""
+    return resolve_instance(instance)
 
 
 def get_qgis_connection(instance: str = DEFAULT_INSTANCE) -> QgisMCPClient:
     """Get or create the persistent QGIS connection for *instance*.
 
-    Uses a TTL cache for connection validation: getpeername() is only
-    called at most once per _CONNECTION_TTL seconds, avoiding a syscall
-    on every tool invocation. The TTL is tracked per instance.
+    Probes the pooled socket with a non-blocking readiness check on every
+    checkout so peer-closed sockets (e.g. ``CLOSE_WAIT``) or sockets with
+    unexpected residual bytes are replaced before any command bytes are written.
     """
     conn = _qgis_connections.get(instance)
     if conn is not None:
-        now = time.monotonic()
-        if now - _connection_validated_at.get(instance, 0.0) < _CONNECTION_TTL:
-            return conn
         try:
-            conn.socket.getpeername()
-            _connection_validated_at[instance] = now
-            return conn
+            alive = bool(conn.is_alive())
         except Exception:
-            logger.warning(
-                "Existing connection to instance %r is no longer valid, reconnecting", instance
-            )
-            with contextlib.suppress(Exception):
-                conn.disconnect()
-            _qgis_connections.pop(instance, None)
-            _connection_validated_at.pop(instance, None)
+            alive = False
+        if alive:
+            return conn
+        logger.warning(
+            "Existing connection to instance %r is no longer valid, reconnecting", instance
+        )
+        with contextlib.suppress(Exception):
+            conn.disconnect()
+        _qgis_connections.pop(instance, None)
 
     instances = get_instances()
     if instance not in instances:
@@ -302,7 +348,6 @@ def get_qgis_connection(instance: str = DEFAULT_INSTANCE) -> QgisMCPClient:
             "Make sure the QGIS plugin is running."
         ) from conn.last_error
     _qgis_connections[instance] = conn
-    _connection_validated_at[instance] = time.monotonic()
     logger.info(f"Created new persistent connection to QGIS instance {instance!r} at {host}:{port}")
     return conn
 
@@ -334,7 +379,12 @@ def _invalidate_connection(instance: str = DEFAULT_INSTANCE) -> None:
     if conn is not None:
         with contextlib.suppress(Exception):
             conn.disconnect()
-    _connection_validated_at.pop(instance, None)
+
+
+def _invalidate_connection_locked(instance: str = DEFAULT_INSTANCE) -> None:
+    """Acquire the instance socket lock before invalidating its cached connection."""
+    with _get_instance_lock(instance):
+        _invalidate_connection(instance)
 
 
 _CONNECTION_ERRORS = (OSError, ConnectionError)
@@ -386,6 +436,21 @@ def _retry_delay_or_raise(
         if log_terminal:
             logger.warning(
                 "Command %r timed out on instance %r - not retrying (%s)",
+                command_type,
+                name,
+                exc,
+            )
+        raise exc
+    if (
+        isinstance(exc, PostSendConnectionError)
+        and command_type not in RETRYABLE_READ_ONLY_COMMANDS
+    ):
+        # Request bytes were already handed to the socket before the disconnect
+        # or framing error. Retrying a non-read-only command risks executing a
+        # mutation twice; fail fast so the caller can verify project state.
+        if log_terminal:
+            logger.warning(
+                "Command %r failed after send on instance %r - not retrying (%s)",
                 command_type,
                 name,
                 exc,
@@ -452,7 +517,7 @@ def _http_unauth_allowed() -> bool:
 
 
 def _ensure_http_transport_safe() -> None:
-    if os.environ.get("QGIS_MCP_TRANSPORT", "stdio") != "streamable-http":
+    if os.environ.get("QGIS_MCP_TRANSPORT", "stdio").strip() != "streamable-http":
         return
     try:
         has_token = bool(get_auth_token())
@@ -501,6 +566,10 @@ def _send_sync(
                 result = qgis.send_command(command_type, params, timeout=timeout)
                 _first_connected.add(name)
                 break
+            except ProtocolError as exc:
+                if exc.reset_connection:
+                    _invalidate_connection(name)
+                raise
             except _CONNECTION_ERRORS as exc:
                 last_exc = exc
                 _handle_send_error(exc, command_type, name, attempt, max_retries, delays)
@@ -508,17 +577,18 @@ def _send_sync(
             raise last_exc  # type: ignore[misc]  # unreachable, but satisfies type checker
 
     if not result or result.get("status") == "error":
-        raise ToolError(result.get("message", "Command failed") if result else "No response")
+        message = result.get("message", "Command failed") if result else "No response"
+        raise ToolError(_format_error_with_hint(message))
     return result.get("result", {})
 
 
 def _get_error_hint(message: str) -> str | None:
     """Return a helpful hint based on common QGIS/MCP error messages."""
     msg = message.lower()
-    if "not found" in msg and "layer" in msg:
-        return "Try calling 'get_layers' to see all valid layer IDs."
     if "field" in msg and "not found" in msg:
         return "Check the layer schema using 'qgis://layers/{layer_id}/schema'."
+    if "not found" in msg and "layer" in msg:
+        return "Try calling 'get_layers' to see all valid layer IDs."
     if "crs" in msg or "projection" in msg:
         return "Verify CRS strings (e.g., 'EPSG:4326') or use 'transform_coordinates'."
     if "connection" in msg or "refused" in msg:
@@ -528,6 +598,221 @@ def _get_error_hint(message: str) -> str | None:
     return None
 
 
+def _format_error_with_hint(message: str) -> str:
+    """Append a matching recovery hint unless one is already present."""
+    if "\n\nHINT: " in message:
+        return message
+    hint = _get_error_hint(message)
+    if hint:
+        logger.warning(f"Error hint added for: {message}")
+        return f"{message}\n\nHINT: {hint}"
+    return message
+
+
+async def _run_instance_worker(
+    name: str,
+    command_type: str,
+    params: dict | None,
+    timeout: int,
+) -> dict:
+    """Run one ``_send_sync`` attempt on *name*'s dedicated single-worker executor.
+
+    If a previous caller for *name* was cancelled while its worker thread stayed
+    blocked in socket I/O, await that prior future asynchronously on the event
+    loop before submitting a new call so no extra threads are queued and the
+    caller still cancels promptly via ``asyncio.shield``.
+    """
+    loop = asyncio.get_running_loop()
+    inflight = _get_inflight_workers()
+
+    while (prior := inflight.get(name)) is not None and not prior.done():
+        with contextlib.suppress(Exception):
+            await asyncio.shield(prior)
+
+    executor = _get_instance_executor(name)
+    ctx = contextvars.copy_context()
+    worker_fut = loop.run_in_executor(
+        executor, ctx.run, _send_sync, command_type, params, timeout, name, 1
+    )
+    inflight[name] = worker_fut
+
+    def _cleanup_worker(fut: asyncio.Future[Any]) -> None:
+        if inflight.get(name) is fut:
+            inflight.pop(name, None)
+        if not fut.cancelled():
+            fut.exception()
+
+    worker_fut.add_done_callback(_cleanup_worker)
+    try:
+        return await asyncio.shield(worker_fut)
+    finally:
+        if worker_fut.done() and inflight.get(name) is worker_fut:
+            inflight.pop(name, None)
+
+
+def _get_active_reconnect(
+    loop: asyncio.AbstractEventLoop, instance: str
+) -> _ReconnectFlight | None:
+    """Return the active reconnect flight for *(loop, instance)*, if one is running."""
+    flights = _async_reconnects.get(loop)
+    if not flights:
+        return None
+    flight = flights.get(instance)
+    if flight is None or flight.task.done():
+        return None
+    return flight
+
+
+def _clear_reconnect_flight(
+    loop: asyncio.AbstractEventLoop, instance: str, flight: _ReconnectFlight
+) -> None:
+    """Remove *flight* from *_async_reconnects* if it is still the registered entry."""
+    flights = _async_reconnects.get(loop)
+    if flights is not None and flights.get(instance) is flight:
+        flights.pop(instance, None)
+
+
+def _reconnect_sync(instance: str | None = None) -> None:
+    """Establish or validate the persistent socket for *instance* under its socket lock."""
+    _ensure_http_transport_safe()
+    name = resolve_instance(instance)
+    with _get_instance_lock(name):
+        try:
+            get_qgis_connection(name)
+        except _CONNECTION_ERRORS:
+            _invalidate_connection(name)
+            raise
+
+
+async def _run_reconnect_leader(
+    *,
+    lock_key: str,
+    instance: str | None,
+    command_type: str,
+    start_attempt: int,
+    initial_delay: float,
+    max_retries: int,
+    delays: tuple[float, ...],
+) -> int:
+    """Run the remaining backoff schedule once for all coalesced callers of *lock_key*.
+
+    Releases ``_get_async_instance_lock(lock_key)`` across ``asyncio.sleep`` so
+    other callers (including ``retries=1`` probes) are not blocked during backoff.
+    Returns the attempt index on which reconnection succeeded.
+    """
+    delay = initial_delay
+    for attempt in range(start_attempt + 1, max_retries):
+        await asyncio.sleep(delay)
+        async with _get_async_instance_lock(lock_key):
+            try:
+                await asyncio.to_thread(_reconnect_sync, instance)
+                return attempt
+            except _CONNECTION_ERRORS as exc:
+                delay = _retry_delay_or_raise(
+                    exc, command_type, lock_key, attempt, max_retries, delays
+                )
+    raise ConnectionError(f"Connection to instance {lock_key!r} failed")  # pragma: no cover
+
+
+def _start_reconnect_flight(
+    loop: asyncio.AbstractEventLoop,
+    lock_key: str,
+    *,
+    instance: str | None,
+    command_type: str,
+    start_attempt: int,
+    initial_delay: float,
+    max_retries: int,
+    delays: tuple[float, ...],
+) -> _ReconnectFlight:
+    """Create and register a singleflight reconnect leader with the caller counted as waiter."""
+    task = loop.create_task(
+        _run_reconnect_leader(
+            lock_key=lock_key,
+            instance=instance,
+            command_type=command_type,
+            start_attempt=start_attempt,
+            initial_delay=initial_delay,
+            max_retries=max_retries,
+            delays=delays,
+        )
+    )
+    flight = _ReconnectFlight(task=task, waiters=1)
+    _async_reconnects.setdefault(loop, {})[lock_key] = flight
+
+    def _on_done(done_task: asyncio.Task[int]) -> None:
+        _clear_reconnect_flight(loop, lock_key, flight)
+        if not done_task.cancelled():
+            done_task.exception()
+
+    task.add_done_callback(_on_done)
+    return flight
+
+
+async def _await_reconnect_flight(
+    loop: asyncio.AbstractEventLoop,
+    lock_key: str,
+    flight: _ReconnectFlight,
+) -> int:
+    """Await *flight* (caller must hold a waiter ref); cancel leader only when last waiter leaves."""
+    try:
+        return await asyncio.shield(flight.task)
+    finally:
+        flight.waiters -= 1
+        if flight.waiters == 0:
+            _clear_reconnect_flight(loop, lock_key, flight)
+            if not flight.task.done():
+                flight.task.cancel()
+                with contextlib.suppress(BaseException):
+                    await flight.task
+
+
+async def _send_with_singleflight(
+    command_type: str,
+    params: dict | None,
+    timeout: int,
+    instance: str | None,
+    lock_key: str,
+    max_retries: int,
+    delays: tuple[float, ...],
+) -> dict:
+    """Send a command, coalescing concurrent reconnect retries behind one leader per instance."""
+    loop = asyncio.get_running_loop()
+    attempt = 0
+    while True:
+        flight = _get_active_reconnect(loop, lock_key)
+        if flight is not None:
+            flight.waiters += 1
+            completed_attempt = await _await_reconnect_flight(loop, lock_key, flight)
+            attempt = max(attempt + 1, completed_attempt)
+            continue
+
+        async with _get_async_instance_lock(lock_key):
+            flight = _get_active_reconnect(loop, lock_key)
+            if flight is not None:
+                flight.waiters += 1
+            else:
+                try:
+                    return await _run_instance_worker(lock_key, command_type, params, timeout)
+                except _CONNECTION_ERRORS as exc:
+                    delay = _retry_delay_or_raise(
+                        exc, command_type, lock_key, attempt, max_retries, delays
+                    )
+                    flight = _start_reconnect_flight(
+                        loop,
+                        lock_key,
+                        instance=instance,
+                        command_type=command_type,
+                        start_attempt=attempt,
+                        initial_delay=delay,
+                        max_retries=max_retries,
+                        delays=delays,
+                    )
+
+        completed_attempt = await _await_reconnect_flight(loop, lock_key, flight)
+        attempt = max(attempt + 1, completed_attempt)
+
+
 async def _send(
     command_type: str,
     params: dict | None = None,
@@ -535,35 +820,27 @@ async def _send(
     instance: str | None = None,
     retries: int | None = None,
 ) -> dict:
-    """Send a command via asyncio.to_thread, serialized per instance on the event loop."""
+    """Send a command on the target instance's dedicated executor, serialized on the event loop."""
     try:
         lock_key = _resolve_async_lock_key(instance)
-        async with _get_async_instance_lock(lock_key):
-            last_exc: Exception | None = None
-            max_retries, delays = _retry_schedule(retries)
-            for attempt in range(max_retries):
-                try:
-                    return await asyncio.to_thread(
-                        _send_sync, command_type, params, timeout, instance, 1
-                    )
-                except _CONNECTION_ERRORS as exc:
-                    last_exc = exc
-                    delay = _retry_delay_or_raise(
-                        exc, command_type, lock_key, attempt, max_retries, delays
-                    )
-                    await asyncio.sleep(delay)
-            raise last_exc  # type: ignore[misc]  # unreachable, but satisfies type checker
-    except ToolError:
+        max_retries, delays = _retry_schedule(retries)
+        if max_retries <= 1:
+            async with _get_async_instance_lock(lock_key):
+                return await _run_instance_worker(lock_key, command_type, params, timeout)
+        return await _send_with_singleflight(
+            command_type, params, timeout, instance, lock_key, max_retries, delays
+        )
+    except ToolError as exc:
+        message = str(exc) or type(exc).__name__
+        formatted = _format_error_with_hint(message)
+        if formatted != message:
+            raise ToolError(formatted) from exc
         raise
     except Exception as exc:
         # mcp >= 2.1 masks every non-ToolError to "Error executing tool <name>", so
         # a bad instance name or a dropped socket would reach the user as nothing.
         message = str(exc) or type(exc).__name__
-        hint = _get_error_hint(message)
-        if hint:
-            logger.warning(f"Error hint added for: {message}")
-            raise ToolError(f"{message}\n\nHINT: {hint}") from exc
-        raise ToolError(message) from exc
+        raise ToolError(_format_error_with_hint(message)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -650,7 +927,9 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     finally:
         for name in list(_qgis_connections):
             logger.info(f"Disconnecting from QGIS instance {name!r} on shutdown")
-            _invalidate_connection(name)
+            async with _get_async_instance_lock(name):
+                await asyncio.to_thread(_invalidate_connection_locked, name)
+        _shutdown_instance_executors()
         logger.info("QgisMCPServer shut down")
 
 
@@ -850,7 +1129,14 @@ async def handle_completion(ref, argument: CompletionArgument, context=None):
         try:
             now = time.monotonic()
             if now - _completion_cache_at >= _COMPLETION_TTL or not _completion_cache:
-                result = await _send("get_layers", {"limit": 200, "offset": 0})
+                try:
+                    result = await _send(
+                        "get_layers", {"limit": 200, "offset": 0, "ids_only": True}
+                    )
+                except ToolError as exc:
+                    if "ids_only" not in str(exc):
+                        raise
+                    result = await _send("get_layers", {"limit": 200, "offset": 0})
                 layers = result.get("layers", [])
                 _completion_cache = [
                     layer["id"]
@@ -1036,8 +1322,11 @@ def style_map_prompt(layer_id: str, field: str) -> list[UserMessage]:
 # ===========================================================================
 
 
+_SUPPORTED_TRANSPORTS = ("stdio", "streamable-http")
+
+
 def main():
-    transport = os.environ.get("QGIS_MCP_TRANSPORT", "stdio")
+    transport = os.environ.get("QGIS_MCP_TRANSPORT", "stdio").strip()
     if transport == "streamable-http":
         try:
             has_token = bool(get_auth_token())
@@ -1051,8 +1340,13 @@ def main():
                 "proxy in front and set QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP=1, or revoke the token."
             )
         mcp.run(transport="streamable-http")
-    else:
+    elif transport == "stdio":
         mcp.run()
+    else:
+        supported = ", ".join(_SUPPORTED_TRANSPORTS)
+        raise SystemExit(
+            f"Invalid QGIS_MCP_TRANSPORT={transport!r}; supported transports are: {supported}"
+        )
 
 
 if __name__ == "__main__":

@@ -275,6 +275,29 @@ def test_the_journal_leaves_out_exactly_the_read_only_commands():
     assert unrecorded - bookkeeping == _commands_of_read_only_tools()
 
 
+def test_retryable_read_only_commands_match_read_only_tools_and_wire():
+    """Post-send retry allowlist stays in sync with MCP readOnlyHint and wire.py."""
+    from qgis_mcp.protocol import RETRYABLE_READ_ONLY_COMMANDS
+
+    bookkeeping = {
+        "batch",
+        "cancel_processing_job",
+        "create_checkpoint",
+        "export_session",
+        "restore_checkpoint",
+        "start_processing_job",
+    }
+    tree = ast.parse(_read(os.path.join(PLUGIN_DIR, "wire.py")))
+    unrecorded = next(
+        ast.literal_eval(node.value.args[0])
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and node.targets[0].id == "UNRECORDED_COMMANDS"
+    )
+    read_only_tools = _commands_of_read_only_tools()
+    assert read_only_tools == RETRYABLE_READ_ONLY_COMMANDS
+    assert unrecorded - bookkeeping == RETRYABLE_READ_ONLY_COMMANDS
+
+
 def test_mcp_fastmcp_shim_is_centralized_in_tools_base():
     """Only tools/base.py should contain the mcp.server.fastmcp Context/FastMCP fallback."""
     from pathlib import Path

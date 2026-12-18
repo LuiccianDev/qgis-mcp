@@ -28,21 +28,24 @@ class LayerToolset(BaseToolset):
             title="Get Layers",
             annotations=ToolAnnotations(readOnlyHint=True),
             description="List layers in the current project with IDs, names, types, visibility, and type-specific info. "
-            "Use limit/offset for pagination. Response includes total_count.",
+            "Use limit/offset for pagination; set include_counts=False to skip vector feature counts. "
+            "Response includes total_count.",
             structured_output=True,
         )
         async def get_layers(
             ctx: Context,
             limit: int = 50,
             offset: int = 0,
+            include_counts: bool = True,
             instance: str | None = None,
         ) -> dict[str, Any]:
-            validated = self.validate(LayerPaginationParams, limit=limit, offset=offset)
-            return await _send(
-                "get_layers",
-                {"limit": validated.limit, "offset": validated.offset},
-                instance=instance,
+            v = self.validate(
+                LayerPaginationParams, limit=limit, offset=offset, include_counts=include_counts
             )
+            params: dict[str, Any] = {"limit": v.limit, "offset": v.offset}
+            if not v.include_counts:
+                params["include_counts"] = False
+            return await _send("get_layers", params, instance=instance)
 
         @mcp.tool(
             title="Add Vector Layer",

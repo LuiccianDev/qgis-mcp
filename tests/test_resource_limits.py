@@ -92,18 +92,18 @@ def test_cooperative_deadline_pumps_events_at_interval_and_times_out(plugin_hand
     # init=0.0, check1=0.01 (no pump), check2=0.06 (pump), check3=0.08 (no pump), check4=0.12 (pump), check5=1.0 (timeout)
     ticks = iter([0.0, 0.01, 0.06, 0.08, 0.12, 1.0])
     monkeypatch.setattr(base.time, "monotonic", lambda: next(ticks))
-    process_events = MagicMock()
-    monkeypatch.setattr(base.QCoreApplication, "processEvents", process_events)
+    fake_qcore = MagicMock()
+    monkeypatch.setattr(base, "QCoreApplication", fake_qcore)
 
     deadline = base.CooperativeDeadline("test_op", timeout=0.5, pump_interval=0.05)
     deadline.check()
-    assert process_events.call_count == 0
+    assert fake_qcore.processEvents.call_count == 0
     deadline.check()
-    assert process_events.call_count == 1
+    assert fake_qcore.processEvents.call_count == 1
     deadline.check()
-    assert process_events.call_count == 1
+    assert fake_qcore.processEvents.call_count == 1
     deadline.check()
-    assert process_events.call_count == 2
+    assert fake_qcore.processEvents.call_count == 2
     with pytest.raises(base.CommandError, match="test_op timed out"):
         deadline.check()
 

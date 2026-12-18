@@ -10,7 +10,6 @@ unavailable): no thread touches the PyQGIS API, which is not thread-safe.
 """
 
 import contextlib
-import copy
 import inspect
 import itertools
 import json
@@ -59,6 +58,7 @@ from .wire import (
     BATCH_BLOCKED_COMMANDS,
     HEADER_STRUCT,
     MAX_MESSAGE_SIZE,
+    MAX_RESPONSE_SIZE,
     RECV_CHUNK_SIZE,
     UNRECORDED_COMMANDS,
     OutboundBuffer,
@@ -121,6 +121,10 @@ class QgisMCPServer(
 
     MAX_CLIENTS: ClassVar[int] = 10
 
+    # Cap accepted/rejected sockets per tick so a flood at MAX_CLIENTS cannot
+    # starve the Qt event loop.
+    MAX_ACCEPTS_PER_TICK: ClassVar[int] = 16
+
     # A client that keeps announcing new version strings must not grow this set
     # without bound, nor produce a warning per string.
     MAX_TRACKED_VERSIONS: ClassVar[int] = 10
@@ -129,8 +133,9 @@ class QgisMCPServer(
     # dropped, so a guessing peer has to pay for a new connection each time.
     MAX_AUTH_FAILURES: ClassVar[int] = 5
 
-    # Commands kept for export_session; the oldest are dropped past this.
+    # Commands kept for export_session; the oldest are dropped past either limit.
     MAX_JOURNAL: ClassVar[int] = 1000
+    MAX_JOURNAL_BYTES: ClassVar[int] = 32 * 1024 * 1024  # 32 MiB
 
     def __init__(
         self,
@@ -187,7 +192,8 @@ class QgisMCPServer(
         self._jobs = {}
         self._job_ids = itertools.count(1)
         # Every command that changed something, for export_session (_record).
-        self._journal = deque(maxlen=self.MAX_JOURNAL)
+        self._journal = deque()
+        self._journal_bytes = 0
         self._journal_seq = itertools.count(1)
         self._journal_truncated = False
         # Project snapshots by id (SessionHandlers), written under one temp dir.
@@ -527,23 +533,25 @@ class QgisMCPServer(
         """Enable or disable a client's Write notifier."""
         notifier = self._write_notifiers.get(client_sock)
         if notifier is not None:
-            notifier.setEnabled(bool(enabled) and not self._in_dispatch)
+            notifier.setEnabled(bool(enabled))
 
     def _pause_notifiers(self):
-        """Disable all active notifiers while a handler is executing."""
+        """Disable inbound notifiers while a handler is executing.
+
+        Write notifiers stay active so queued outbound responses continue
+        draining while a long handler pumps the Qt event loop.
+        """
         if self._listen_notifier is not None:
             self._listen_notifier.setEnabled(False)
         for notifier in self._read_notifiers.values():
             notifier.setEnabled(False)
-        for notifier in self._write_notifiers.values():
-            notifier.setEnabled(False)
 
     def _resume_notifiers(self):
-        """Re-enable notifiers according to current capacity and outbound state."""
+        """Re-enable notifiers according to current outbound state."""
         if not self.running:
             return
         if self._listen_notifier is not None:
-            self._listen_notifier.setEnabled(len(self.clients) < self.MAX_CLIENTS)
+            self._listen_notifier.setEnabled(True)
         for notifier in self._read_notifiers.values():
             notifier.setEnabled(True)
         for client_sock, notifier in self._write_notifiers.items():
@@ -583,9 +591,6 @@ class QgisMCPServer(
         if not self.running:
             self._sync_outbound_timer()
             return
-        if self._in_dispatch:
-            self._deferred_io = True
-            return
         self._flush_outbound()
 
     def _disconnect_client(self, client_sock, message="Client disconnected", level=MSG_INFO):
@@ -597,12 +602,7 @@ class QgisMCPServer(
         self.outbound.pop(client_sock, None)
         self._auth_failures.pop(client_sock, None)
         self._sync_outbound_timer()
-        if (
-            self._listen_notifier is not None
-            and self.running
-            and not self._in_dispatch
-            and len(self.clients) < self.MAX_CLIENTS
-        ):
+        if self._listen_notifier is not None and self.running and not self._in_dispatch:
             self._listen_notifier.setEnabled(True)
         QgsMessageLog.logMessage(f"{message} ({len(self.clients)} active)", self.LOG_TAG, level)
         self._notify_clients_changed()
@@ -639,6 +639,22 @@ class QgisMCPServer(
                 }
             )
         resp_bytes = payload.encode("utf-8")
+        if len(resp_bytes) > MAX_RESPONSE_SIZE:
+            QgsMessageLog.logMessage(
+                f"Response too large: {len(resp_bytes)} bytes (max {MAX_RESPONSE_SIZE})",
+                self.LOG_TAG,
+                MSG_WARNING,
+            )
+            payload = json.dumps(
+                {
+                    "status": "error",
+                    "message": (
+                        f"Response too large: {len(resp_bytes)} bytes "
+                        f"(max {MAX_RESPONSE_SIZE} bytes)"
+                    ),
+                }
+            )
+            resp_bytes = payload.encode("utf-8")
         buf = self.outbound.setdefault(client_sock, OutboundBuffer())
         buf.append(frame(resp_bytes))
         if buf.flush(client_sock):
@@ -679,15 +695,15 @@ class QgisMCPServer(
         """
         buf = self.clients[client_sock]
         buf.extend(data)
-        if len(buf) > MAX_MESSAGE_SIZE:
+        if len(buf) > MAX_MESSAGE_SIZE + HEADER_STRUCT.size:
             raise ValueError("Buffer exceeded 10 MB limit")
         start = 0
         try:
-            while len(buf) - start >= 4:
+            while len(buf) - start >= HEADER_STRUCT.size:
                 msg_len = HEADER_STRUCT.unpack_from(buf, start)[0]
                 if msg_len > MAX_MESSAGE_SIZE:
                     raise ValueError(f"Message too large: {msg_len} bytes")
-                body = start + 4
+                body = start + HEADER_STRUCT.size
                 msg_end = body + msg_len
                 if len(buf) < msg_end:
                     break  # Incomplete message
@@ -738,11 +754,36 @@ class QgisMCPServer(
         self._send_response(client_sock, response)
         return True
 
+    def _reject_excess_client(self, client_sock, address):
+        """Send a best-effort capacity error frame and close an excess socket."""
+        payload = frame(
+            json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Server at maximum client capacity ({self.MAX_CLIENTS})",
+                }
+            ).encode("utf-8")
+        )
+        try:
+            with contextlib.suppress(OSError):
+                client_sock.setblocking(False)
+                with contextlib.suppress(OSError):
+                    client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client_sock.send(payload)
+        finally:
+            with contextlib.suppress(Exception):
+                client_sock.close()
+        QgsMessageLog.logMessage(
+            f"Rejected client {address}: max clients ({self.MAX_CLIENTS}) reached",
+            self.LOG_TAG,
+            MSG_WARNING,
+        )
+
     def _accept_clients(self):
-        """Accept pending client connections up to MAX_CLIENTS."""
+        """Accept pending client connections, rejecting excess clients at MAX_CLIENTS."""
         if not self.socket:
             return
-        while len(self.clients) < self.MAX_CLIENTS:
+        for _ in range(self.MAX_ACCEPTS_PER_TICK):
             try:
                 client_sock, address = self.socket.accept()
             except BlockingIOError:
@@ -752,6 +793,9 @@ class QgisMCPServer(
                     f"Error accepting connection: {e!s}", self.LOG_TAG, MSG_WARNING
                 )
                 break
+            if len(self.clients) >= self.MAX_CLIENTS:
+                self._reject_excess_client(client_sock, address)
+                continue
             client_sock.setblocking(False)
             with contextlib.suppress(OSError):
                 client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -764,8 +808,6 @@ class QgisMCPServer(
                 MSG_INFO,
             )
             self._notify_clients_changed()
-        if self._listen_notifier is not None and len(self.clients) >= self.MAX_CLIENTS:
-            self._listen_notifier.setEnabled(False)
 
     def _service_client_read(self, client_sock):
         """Drain inbound frames from *client_sock* and handle socket errors."""
@@ -802,9 +844,6 @@ class QgisMCPServer(
         """QSocketNotifier Write callback for a connected client socket."""
         if not self.running or client_sock not in self.clients:
             return
-        if self._in_dispatch:
-            self._deferred_io = True
-            return
         self._flush_client_outbound(client_sock)
 
     def process_server(self):
@@ -813,9 +852,10 @@ class QgisMCPServer(
             return
 
         # A handler is on the stack and is pumping the event loop to keep the
-        # GUI alive. Doing anything here would run a second command inside the
-        # first; the outer handler resumes this loop when it returns.
+        # GUI alive. Flush already-queued outbound responses, then defer inbound
+        # work so a second command never executes inside the first.
         if self._in_dispatch:
+            self._flush_outbound()
             self._deferred_io = True
             return
 
@@ -977,11 +1017,8 @@ class QgisMCPServer(
             if bad_params is not None:
                 return bad_params
 
-            # Copied before the call: handlers may rewrite what they are given
-            # (runAndLoadResults turns output paths into layer definitions).
             record = cmd_type not in UNRECORDED_COMMANDS
             if record:
-                recorded = copy.deepcopy(params)
                 layers_before = set(QgsProject.instance().mapLayers())
                 mark = self._journal[-1]["seq"] if self._journal else 0
 
@@ -999,7 +1036,7 @@ class QgisMCPServer(
                             if entry["seq"] <= mark:
                                 break
                             layers_before.update(lid for lid, _ in entry["creates"])
-                        self._record(cmd_type, recorded, self._layers_added_since(layers_before))
+                        self._record(cmd_type, params, self._layers_added_since(layers_before))
                     return {"status": "success", "result": result}
                 except CommandError as e:
                     # Expected failure the caller can act on - message only, no
@@ -1061,6 +1098,31 @@ class QgisMCPServer(
                 sanitized["value"] = "***"
         return sanitized
 
+    @staticmethod
+    def _estimate_journal_bytes(value):
+        """Approximate retained memory size in bytes for a journal payload."""
+        total = 0
+        stack = [value]
+        while stack:
+            item = stack.pop()
+            item_type = type(item)
+            if item_type is str:
+                total += 49 + len(item)
+            elif item_type is dict:
+                total += 232 + 24 * len(item)
+                stack.extend(item.keys())
+                stack.extend(item.values())
+            elif item_type is list or item_type is tuple:
+                total += 56 + 8 * len(item)
+                stack.extend(item)
+            elif item_type is int or item_type is float:
+                total += 28
+            elif item is None or item_type is bool:
+                total += 16
+            else:
+                total += sys.getsizeof(item)
+        return total
+
     def _record(self, cmd_type, params, creates=()):
         """Journal a command that succeeded, for export_session to replay.
 
@@ -1068,16 +1130,35 @@ class QgisMCPServer(
         generated anew on every run, so the replay maps them onto the ones it
         gets by name.
         """
-        if len(self._journal) == self._journal.maxlen:
+        sanitized = self._sanitize_journal_params(cmd_type, params)
+        creates_list = list(creates)
+        entry_bytes = self._estimate_journal_bytes((cmd_type, sanitized, creates_list))
+        seq = next(self._journal_seq)
+
+        if self.MAX_JOURNAL <= 0 or entry_bytes > self.MAX_JOURNAL_BYTES:
+            self._journal.clear()
+            self._journal_bytes = 0
             self._journal_truncated = True
+            return
+
+        while self._journal and (
+            len(self._journal) >= self.MAX_JOURNAL
+            or self._journal_bytes + entry_bytes > self.MAX_JOURNAL_BYTES
+        ):
+            evicted = self._journal.popleft()
+            self._journal_bytes = max(0, self._journal_bytes - evicted.get("bytes", 0))
+            self._journal_truncated = True
+
         self._journal.append(
             {
-                "seq": next(self._journal_seq),
+                "seq": seq,
                 "command": cmd_type,
-                "params": self._sanitize_journal_params(cmd_type, params),
-                "creates": list(creates),
+                "params": sanitized,
+                "creates": creates_list,
+                "bytes": entry_bytes,
             }
         )
+        self._journal_bytes += entry_bytes
 
     @staticmethod
     def _layers_added_since(before):
