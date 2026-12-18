@@ -1,6 +1,9 @@
 """Handlers for the project: load/save, CRS, variables, bookmarks, map themes."""
 
+import html
 import os
+import re
+from urllib.parse import unquote, urlsplit
 
 from qgis.core import (
     QgsExpressionContextUtils,
@@ -20,14 +23,35 @@ def _project_error(project):
     return f": {error}" if error else ""
 
 
-def _validate_new_project_path(path):
-    """Ensure *path* is a valid non-empty string with an existing writable parent directory."""
-    if (
-        not isinstance(path, str)
-        or not path.strip()
-        or any(c in path for c in ("\r", "\n", "\x00"))
-    ):
+def _validate_local_project_path(path):
+    """Require a local filesystem path for projects, rejecting empty, control-char, UNC, and URI values."""
+    if not isinstance(path, str) or not path.strip() or re.search(r"[\x00-\x1f]", path):
         raise CommandError("Project path must be a non-empty string")
+    current = path
+    for _ in range(6):
+        if re.search(r"[\x00-\x1f]", current):
+            raise CommandError("Project path must be a non-empty string")
+        stripped = current.strip()
+        normalized = stripped.replace("\\", "/")
+        if normalized.startswith("//"):
+            raise CommandError(
+                "Project path must be a local file path, not a UNC path or remote URI"
+            )
+        parsed = urlsplit(normalized)
+        # Single-letter schemes without netloc are Windows drive prefixes (e.g. C:\projects\map.qgz).
+        if len(parsed.scheme) > 1 or parsed.netloc:
+            raise CommandError(
+                "Project path must be a local file path, not a UNC path or remote URI"
+            )
+        decoded = html.unescape(unquote(current))
+        if decoded == current:
+            break
+        current = decoded
+
+
+def _validate_new_project_path(path):
+    """Ensure *path* is a valid local path with an existing writable parent directory."""
+    _validate_local_project_path(path)
     if os.path.isdir(path):
         raise CommandError(f"Project path is a directory: {path}")
     parent = os.path.dirname(os.path.abspath(path))
@@ -71,12 +95,15 @@ class ProjectHandlers:
 
     @command
     def save_project(self, path=None, **kwargs):
+        if path is not None:
+            _validate_local_project_path(path)
         project = QgsProject.instance()
 
-        if not path and not project.fileName():
+        if path is None and not project.fileName():
             raise CommandError("No project path specified and no current project path")
 
-        save_path = path or project.fileName()
+        save_path = path if path is not None else project.fileName()
+        _validate_local_project_path(save_path)
         if project.write(save_path):
             QgsMessageLog.logMessage(f"Project saved: {save_path}", self.LOG_TAG, MSG_INFO)
             return {"saved": save_path}
@@ -85,6 +112,7 @@ class ProjectHandlers:
 
     @command
     def load_project(self, path, **kwargs):
+        _validate_local_project_path(path)
         project = QgsProject.instance()
         ok, unavailable = self._read_project(path)
         if ok:

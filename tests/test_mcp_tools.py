@@ -2017,3 +2017,61 @@ async def test_batch_commands_enforces_limit_type_safety_and_param_models(mock_c
             await srv.batch_commands(make_ctx(), [bad])
 
     mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_save_project_marked_destructive_and_blocked_in_batch(mock_connection):
+    tools = {t.name: t for t in await srv.mcp.list_tools()}
+    assert destructive_hint(tools["save_project"]) is True
+    assert "save_project" in BATCH_BLOCKED_COMMANDS
+
+    with pytest.raises(ToolError, match="save_project"):
+        await srv.batch_commands(
+            make_ctx(), [{"type": "save_project", "params": {"path": r"\\127.0.0.1\share\a.qgz"}}]
+        )
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_project_tools_elicit_confirmation_and_cancel_on_decline(
+    mock_connection, monkeypatch
+):
+    monkeypatch.setenv("QGIS_MCP_AUTO_CONFIRM", "0")
+    ctx = make_ctx(elicitation="decline")
+
+    assert await srv.load_project(ctx, path="/tmp/existing.qgz") == {
+        "ok": False,
+        "message": "Cancelled by user",
+    }
+    assert await srv.create_new_project(ctx, path="/tmp/new.qgz") == {
+        "ok": False,
+        "message": "Cancelled by user",
+    }
+    assert await srv.save_project(ctx, path="/tmp/out.qgz") == {
+        "ok": False,
+        "message": "Cancelled by user",
+    }
+    assert await srv.save_project(ctx) == {
+        "ok": False,
+        "message": "Cancelled by user",
+    }
+    assert ctx.elicit.await_count == 4
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        r"\\127.0.0.1\share\canary.qgz",
+        "//127.0.0.1/share/canary.qgz",
+        "http://127.0.0.1/canary.qgz",
+        "/tmp/bad\x00.qgz",
+    ],
+)
+@pytest.mark.asyncio
+async def test_project_tools_reject_unc_and_remote_paths(mock_connection, bad_path):
+    ctx = make_ctx()
+    for fn in (srv.load_project, srv.create_new_project, srv.save_project):
+        with pytest.raises(ToolError):
+            await fn(ctx, path=bad_path)
+    mock_connection.send_command.assert_not_called()

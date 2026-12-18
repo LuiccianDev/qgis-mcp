@@ -91,6 +91,21 @@ def test_batch_rejects_malformed_shapes(server, server_module):
     assert "'batch'" in results[1]["message"]
 
 
+def test_batch_blocks_save_project(server, monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(
+        server,
+        "_dispatch",
+        lambda cmd: (dispatched.append(cmd), {"status": "success", "result": {"ok": True}})[1],
+    )
+
+    results = server.batch([{"type": "save_project", "params": {"path": "/tmp/out.qgz"}}])
+    assert len(results) == 1
+    assert results[0]["status"] == "error"
+    assert "save_project" in results[0]["message"]
+    assert dispatched == []
+
+
 def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, monkeypatch):
     dispatched = []
     monkeypatch.setattr(

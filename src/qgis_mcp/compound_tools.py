@@ -33,10 +33,13 @@ from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
     AddRasterLayerParams,
     AddVectorLayerParams,
+    CreateNewProjectParams,
     FeatureQueryParams,
     LayerPaginationParams,
+    LoadProjectParams,
     PostgreSQLConnectionParams,
     RenderMapParams,
+    SaveProjectParams,
     SettingKeyParams,
     validate_batch_commands,
     validate_params,
@@ -239,12 +242,37 @@ class CompoundToolset:
 
     def _register_project(self) -> None:
         async def project_load(ctx, kwargs):
-            path = kwargs["path"]
-            await ctx.info(f"Loading project: {path}")
-            return make_project_response(await self._send("load_project", {"path": path}))
+            validated = validate_params(LoadProjectParams, path=kwargs["path"])
+            if not await self._confirm_destructive(
+                ctx,
+                f"Load project '{validated.path}'? Unsaved changes to the open project will be lost.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
+            await ctx.info(f"Loading project: {validated.path}")
+            return make_project_response(await self._send("load_project", {"path": validated.path}))
+
+        async def project_create(ctx, kwargs):
+            validated = validate_params(CreateNewProjectParams, path=kwargs["path"])
+            if not await self._confirm_destructive(
+                ctx,
+                f"Create new project at '{validated.path}'? Unsaved changes to the open project "
+                "will be lost and any existing file at that path will be overwritten.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
+            return make_project_response(
+                await self._send("create_new_project", {"path": validated.path})
+            )
 
         async def project_save(ctx, kwargs):
-            payload = {"path": kwargs["path"]} if "path" in kwargs else {}
+            validated = validate_params(SaveProjectParams, path=kwargs.get("path"))
+            confirm_msg = (
+                f"Save project to '{validated.path}'? Existing files at this path will be overwritten."
+                if validated.path is not None
+                else "Save the current project? The existing project file will be overwritten."
+            )
+            if not await self._confirm_destructive(ctx, confirm_msg):
+                return {"ok": False, "message": "Cancelled by user"}
+            payload = {"path": validated.path} if validated.path is not None else {}
             return await self._send("save_project", payload)
 
         async def project_export_session(ctx, kwargs):
@@ -262,9 +290,7 @@ class CompoundToolset:
         project_actions: dict[str, _Action] = {
             "get_info": lambda ctx, kwargs: self._send("get_project_info"),
             "load": project_load,
-            "create": lambda ctx, kwargs: self._send(
-                "create_new_project", {"path": kwargs["path"]}
-            ),
+            "create": project_create,
             "save": project_save,
             "set_crs": lambda ctx, kwargs: self._send("set_project_crs", {"crs": kwargs["crs"]}),
             "create_checkpoint": lambda ctx, kwargs: self._send(
@@ -310,7 +336,7 @@ class CompoundToolset:
             ctx: Context, action: str, params: dict[str, Any] | None = None
         ) -> dict[str, Any] | list:
             result = await _dispatch("project", project_actions, ctx, action, params)
-            if action in ("create", "set_crs"):
+            if action == "set_crs":
                 return make_project_response(result)
             return result
 
