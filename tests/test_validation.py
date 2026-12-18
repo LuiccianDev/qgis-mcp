@@ -792,6 +792,26 @@ class TestValidateBatchCommands:
         batch = [{"type": "set_canvas_scale", "params": params}]
         assert validate_batch_commands(batch) == batch
 
+    def test_rejects_create_postgresql_connection_in_batch(self):
+        from qgis_mcp.validation import validate_batch_commands
+
+        with pytest.raises(ToolError, match="create_postgresql_connection"):
+            validate_batch_commands(
+                [
+                    {
+                        "type": "create_postgresql_connection",
+                        "params": {
+                            "name": "probe_loopback",
+                            "connection_mode": "endpoint_using_auth_manager",
+                            "host": "127.0.0.1",
+                            "port": 5432,
+                            "database": "probe_db",
+                            "auth_config_id": "test_cfg",
+                        },
+                    }
+                ]
+            )
+
 
 class TestLocalLayerPathValidation:
     """Tests for local layer path validation in AddVectorLayerParams, AddRasterLayerParams, and batch."""

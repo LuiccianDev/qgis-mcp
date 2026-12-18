@@ -50,6 +50,7 @@ BATCH_BLOCKED_COMMANDS = frozenset(
         "reload_plugin",
         "rollback_edits",
         "add_layer_from_connection",
+        "create_postgresql_connection",
         "execute_connection_sql",
         "import_layer_to_connection",
         "run_model",

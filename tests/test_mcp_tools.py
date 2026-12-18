@@ -1407,6 +1407,47 @@ async def test_create_postgresql_connection_uses_auth_config_and_long_timeout(mo
 
 
 @pytest.mark.asyncio
+async def test_create_postgresql_connection_requires_confirmation_and_has_destructive_hint(
+    mock_connection,
+):
+    tool = srv.mcp._tool_manager._tools["create_postgresql_connection"]
+    assert tool.annotations is not None
+    assert tool.annotations.destructiveHint is True
+
+    # Declining elicitation must cancel before sending to QGIS and show target details.
+    ctx = make_ctx(elicitation="decline")
+    out = await srv.create_postgresql_connection(
+        ctx,
+        name="probe_direct",
+        connection_mode="endpoint_using_auth_manager",
+        host="127.0.0.1",
+        port=5432,
+        database="probe_db",
+        auth_config_id="test_cfg",
+    )
+    assert out == {"ok": False, "message": "Cancelled by user"}
+    ctx.elicit.assert_awaited_once()
+    prompt = ctx.elicit.call_args.kwargs.get("message") or ctx.elicit.call_args.args[0]
+    assert "probe_direct" in prompt
+    assert "127.0.0.1:5432" in prompt
+    mock_connection.send_command.assert_not_called()
+
+    # Service mode must also confirm and show the service name.
+    svc_ctx = make_ctx(elicitation="decline")
+    svc_out = await srv.create_postgresql_connection(
+        svc_ctx,
+        name="prod",
+        connection_mode="service_only",
+        service="prod_gis",
+    )
+    assert svc_out == {"ok": False, "message": "Cancelled by user"}
+    svc_prompt = svc_ctx.elicit.call_args.kwargs.get("message") or svc_ctx.elicit.call_args.args[0]
+    assert "prod" in svc_prompt
+    assert "prod_gis" in svc_prompt
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_import_layer_to_connection_confirms_only_on_overwrite(mock_connection):
     mock_connection.returns({"ok": True})
     # No overwrite: nothing is destroyed, so no prompt is raised.
@@ -1427,6 +1468,7 @@ def test_confirmation_gated_commands_blocked_in_batch():
     """Batch must not be a way to skip elicitation or destructiveHint on destructive commands."""
     assert {
         "rollback_edits",
+        "create_postgresql_connection",
         "execute_connection_sql",
         "import_layer_to_connection",
         "add_layer_from_connection",

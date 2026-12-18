@@ -42,7 +42,13 @@ def qgis(handlers, server_class):
     )
 
 
-def test_endpoint_mode_passes_the_auth_config_id(handlers, qgis):
+def test_endpoint_mode_passes_the_auth_config_id(handlers, plugin_handlers, qgis, monkeypatch):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    monkeypatch.setattr(
+        plugin_handlers.base.socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", port))],
+    )
     result = qgis.server.create_postgresql_connection(
         name=" warehouse ",
         connection_mode="endpoint_using_auth_manager",
@@ -379,3 +385,174 @@ def test_probe_connection_adds_auth_hint_when_credentials_refused(handlers, qgis
             name="fresh", connection_mode="service_only", service="s"
         )
     assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "127.0.0.1",
+        "10.0.0.5",
+        "192.168.1.10",
+        "169.254.169.254",
+        "::1",
+        "[::1]",
+        "fe80::1",
+        "[fe80::1]",
+        "fe80::1%eth0",
+        "[fe80::1%eth0]",
+        "::ffff:169.254.169.254",
+        "[::ffff:169.254.169.254]",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+    ],
+)
+def test_create_postgresql_connection_blocks_disallowed_ip_literals_by_default(
+    qgis, monkeypatch, host
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    with pytest.raises(qgis.error, match="PostgreSQL host target address is not allowed"):
+        qgis.server.create_postgresql_connection(
+            name="probe",
+            connection_mode="endpoint_using_auth_manager",
+            host=host,
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+    qgis.metadata.createConnection.assert_not_called()
+    qgis.metadata.saveConnection.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "resolved_ip",
+    ["127.0.0.1", "10.0.0.5", "169.254.169.254", "::1", "::ffff:169.254.169.254"],
+)
+def test_create_postgresql_connection_blocks_hostnames_resolving_to_disallowed_ips(
+    plugin_handlers, qgis, monkeypatch, resolved_ip
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    monkeypatch.setattr(
+        plugin_handlers.base.socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", (resolved_ip, port))],
+    )
+    with pytest.raises(qgis.error, match="PostgreSQL host target address is not allowed"):
+        qgis.server.create_postgresql_connection(
+            name="probe",
+            connection_mode="endpoint_using_auth_manager",
+            host="internal.example.test",
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+    qgis.metadata.createConnection.assert_not_called()
+    qgis.metadata.saveConnection.assert_not_called()
+
+
+def test_create_postgresql_connection_allows_local_hosts_when_opted_in_but_blocks_metadata(
+    qgis, monkeypatch
+):
+    monkeypatch.setenv("QGIS_MCP_ALLOW_LOCAL_URLS", "1")
+    for allowed_host in ("127.0.0.1", "[::1]", "10.0.0.5"):
+        qgis.metadata.createConnection.reset_mock()
+        result = qgis.server.create_postgresql_connection(
+            name="local_pg",
+            connection_mode="endpoint_using_auth_manager",
+            host=allowed_host,
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+        assert result["ok"] is True
+        qgis.metadata.createConnection.assert_called_once()
+
+    for blocked_host in (
+        "169.254.169.254",
+        "[::ffff:169.254.169.254]",
+        "[fe80::1]",
+        "fe80::1%eth0",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "240.0.0.1",
+    ):
+        qgis.metadata.createConnection.reset_mock()
+        with pytest.raises(qgis.error, match="PostgreSQL host target address is not allowed"):
+            qgis.server.create_postgresql_connection(
+                name="meta_pg",
+                connection_mode="endpoint_using_auth_manager",
+                host=blocked_host,
+                port=80,
+                database="gis",
+                auth_config_id="authcfg1",
+            )
+        qgis.metadata.createConnection.assert_not_called()
+
+
+def test_create_postgresql_connection_blocks_dns_errors_and_timeouts_before_probe(
+    plugin_handlers, qgis, monkeypatch
+):
+    import socket
+    import threading
+
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    def fail_dns(host, port, **kw):
+        raise socket.gaierror("name or service not known")
+
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", fail_dns)
+    with pytest.raises(qgis.error, match="Could not resolve host in PostgreSQL host"):
+        qgis.server.create_postgresql_connection(
+            name="unresolvable",
+            connection_mode="endpoint_using_auth_manager",
+            host="nonexistent.example.test",
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+    qgis.metadata.createConnection.assert_not_called()
+
+    release = threading.Event()
+
+    def slow_dns(host, port, **kw):
+        release.wait(2.0)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", slow_dns)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 0.05)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TOTAL_BUDGET", 0.05)
+    try:
+        with pytest.raises(qgis.error, match="DNS lookup timed out"):
+            qgis.server.create_postgresql_connection(
+                name="slow",
+                connection_mode="endpoint_using_auth_manager",
+                host="slow.example.test",
+                port=5432,
+                database="gis",
+                auth_config_id="authcfg1",
+            )
+        qgis.metadata.createConnection.assert_not_called()
+    finally:
+        release.set()
+
+
+def test_create_postgresql_connection_blocks_multihost_with_disallowed_target(
+    plugin_handlers, qgis, monkeypatch
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    monkeypatch.setattr(
+        plugin_handlers.base.socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", port))],
+    )
+    with pytest.raises(qgis.error, match="PostgreSQL host target address is not allowed"):
+        qgis.server.create_postgresql_connection(
+            name="multi",
+            connection_mode="endpoint_using_auth_manager",
+            host="db.example.test,169.254.169.254",
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+    qgis.metadata.createConnection.assert_not_called()

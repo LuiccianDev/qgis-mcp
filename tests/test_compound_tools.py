@@ -740,3 +740,32 @@ async def test_compound_raster_exact_stats_forwarding():
     )
     assert send.call_args[0][0] == "set_raster_style"
     assert send.call_args[0][1]["exact_stats"] is True
+
+
+@pytest.mark.asyncio
+async def test_compound_connection_create_requires_confirmation():
+    """Compound connection:create must invoke _confirm_destructive with target details."""
+    send = AsyncMock(return_value={"ok": True})
+    confirm = AsyncMock(return_value=False)
+    mcp = FastMCP("compound-conn-create-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=confirm)
+
+    conn_fn = mcp._tool_manager.get_tool("connection").fn
+    result = await conn_fn(
+        ctx=make_ctx(),
+        action="create",
+        params={
+            "name": "probe_conn",
+            "connection_mode": "endpoint_using_auth_manager",
+            "host": "127.0.0.1",
+            "port": 5432,
+            "database": "gis",
+            "auth_config_id": "cfg1",
+        },
+    )
+    assert result == {"ok": False, "message": "Cancelled by user"}
+    confirm.assert_awaited_once()
+    prompt = confirm.call_args.args[1]
+    assert "probe_conn" in prompt
+    assert "127.0.0.1:5432" in prompt
+    send.assert_not_called()

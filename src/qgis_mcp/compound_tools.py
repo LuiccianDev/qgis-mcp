@@ -28,6 +28,7 @@ from qgis_mcp.helpers import (
     make_layer_response,
     make_project_response,
     make_render_response,
+    pg_connection_confirm_message,
 )
 from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
@@ -754,6 +755,11 @@ class CompoundToolset:
                 service=kwargs.get("service"),
                 auth_config_id=kwargs.get("auth_config_id"),
             )
+            if not await self._confirm_destructive(
+                ctx,
+                pg_connection_confirm_message(v.name, v.host, v.port, v.service),
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
             return await self._send(
                 "create_postgresql_connection",
                 {
