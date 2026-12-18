@@ -1838,6 +1838,17 @@ async def test_processing_tools_have_destructive_hint_annotations():
         ("sagang:rastercalculator", {}),
         ("otb:BandMath", {}),
         ("pdal:info", {}),
+        ("r:custom_script", {}),
+        ("wbt:Buffer", {}),
+        (
+            "native:savefeatures",
+            {
+                "INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson",
+                "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg",
+            },
+        ),
+        ("native:buffer", {"INPUT": "pg:host=127.0.0.1 dbname=gis authcfg=abc"}),
+        ("native:buffer", {"INPUT": "<VRTDataset></VRTDataset>"}),
     ],
 )
 async def test_high_risk_execute_processing_requires_confirmation_and_cancels_on_decline(
@@ -1970,6 +1981,38 @@ async def test_benign_processing_algorithms_skip_confirmation_and_run_in_batch(m
         {
             "type": "execute_processing",
             "params": {"algorithm": "pdal:info", "parameters": {}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "r:custom_script", "parameters": {}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "wbt:Buffer", "parameters": {}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {
+                "algorithm": "native:savefeatures",
+                "parameters": {
+                    "INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson",
+                    "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg",
+                },
+            },
+        },
+        {
+            "type": "start_processing_job",
+            "params": {
+                "algorithm": "native:buffer",
+                "parameters": {"INPUT": "http://127.0.0.1:9/a.geojson"},
+            },
+        },
+        {
+            "type": "execute_processing_batch",
+            "params": {
+                "algorithm": "native:buffer",
+                "parameters_list": [{"INPUT": "pg:dbname=gis authcfg=secret"}],
+            },
         },
         {"type": "run_model", "params": {"model": "model:flow"}},
         {"type": "create_processing_model", "params": {"name": "m", "steps": []}},
