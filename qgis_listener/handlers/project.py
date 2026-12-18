@@ -53,12 +53,15 @@ class ProjectHandlers:
         }
 
         layers = list(project.mapLayers().values())
-        for layer in layers[:10]:
+        preview = layers[:10]
+        tree_map = self._layer_tree_map(project) if preview else {}
+        for layer in preview:
             layer_info = {
                 "id": layer.id(),
                 "name": layer.name(),
                 "type": self._get_layer_type(layer),
-                "visible": layer.isValid() and self._is_visible(project, layer.id()),
+                "visible": layer.isValid()
+                and self._is_visible(project, layer.id(), tree_map=tree_map),
             }
             info["layers"].append(layer_info)
         # Only the first 10 are listed; layer_count has the real total.

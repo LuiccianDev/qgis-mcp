@@ -10,6 +10,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from typing import ClassVar
 from urllib.parse import unquote
 
@@ -27,11 +28,13 @@ from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtXml import QDomDocument
 
 from ..compat import (
+    DEFAULT_RASTER_STATS_SAMPLE_SIZE,
     LAYER_RASTER,
     LAYER_VECTOR,
     MSG_INFO,
     MSG_WARNING,
     RASTER_ALPHA_BAND,
+    RASTER_STATS_BASIC,
     RENDER_UNIT_POINTS,
     band_statistics,
 )
@@ -210,26 +213,31 @@ class LayerHandlers:
         )
 
     @command
-    def get_layers(self, limit=50, offset=0, **kwargs):
+    def get_layers(self, limit=50, offset=0, include_counts=True, ids_only=False, **kwargs):
         project = QgsProject.instance()
         all_layers = list(project.mapLayers().items())
         total_count = len(all_layers)
         page_end = offset + limit
         page = all_layers[offset:page_end]
 
+        if ids_only:
+            layers = [{"id": layer_id} for layer_id, _ in page]
+            return {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
+
+        tree_map = self._layer_tree_map(project) if page else {}
         layers = []
         for layer_id, layer in page:
             layer_info = {
                 "id": layer_id,
                 "name": layer.name(),
                 "type": self._get_layer_type(layer),
-                "visible": self._is_visible(project, layer_id),
+                "visible": self._is_visible(project, layer_id, tree_map=tree_map),
             }
 
             if layer.type() == LAYER_VECTOR:
-                layer_info.update(
-                    {"feature_count": layer.featureCount(), "geometry_type": layer.geometryType()}
-                )
+                layer_info["geometry_type"] = layer.geometryType()
+                if include_counts:
+                    layer_info["feature_count"] = layer.featureCount()
             elif layer.type() == LAYER_RASTER:
                 layer_info.update({"width": layer.width(), "height": layer.height()})
 
@@ -262,11 +270,13 @@ class LayerHandlers:
         return {"visible": visible}
 
     @command
-    def get_raster_info(self, layer_id, **kwargs):
+    def get_raster_info(self, layer_id, exact_stats=False, **kwargs):
         layer = self._get_raster_layer(layer_id)
 
         dp = layer.dataProvider()
         extent = layer.extent()
+        exact = bool(exact_stats)
+        sample_size = 0 if exact else DEFAULT_RASTER_STATS_SAMPLE_SIZE
 
         # Phase 1B: Stripped layer_id, name
         info = {
@@ -275,13 +285,14 @@ class LayerHandlers:
             "band_count": layer.bandCount(),
             "crs": layer.crs().authid(),
             "extent": self._extent_dict(extent),
+            "stats_approximate": not exact,
             "bands": [],
         }
 
         for band in range(1, layer.bandCount() + 1):
             band_info = {"band": band}
             try:
-                stats = band_statistics(dp, band)
+                stats = band_statistics(dp, band, stats=RASTER_STATS_BASIC, sample_size=sample_size)
                 band_info.update(
                     {
                         "min": stats.minimumValue,
@@ -429,9 +440,10 @@ class LayerHandlers:
         project = QgsProject.instance()
         root = project.layerTreeRoot()
         layer_ids = list(dict.fromkeys(layer_ids))  # a repeated id would insert its node twice
+        tree_map = self._layer_tree_map(project)
         nodes = []
         for lid in layer_ids:
-            node = root.findLayer(lid)
+            node = tree_map.get(lid)
             if node is None:
                 raise CommandError(f"Layer not found in layer tree: {lid}")
             nodes.append(node)
@@ -711,11 +723,25 @@ class LayerHandlers:
         if service == "wms" and re.search(r"(^|[&\s])type\s*=\s*xyz\b", url, re.IGNORECASE):
             raise CommandError("Use service='xyz' for XYZ tile layers")
         url_params = re.findall(r"(?:^|[&\s])url\s*=\s*('[^']*'|\"[^\"]*\"|[^\s&]+)", url, re.I)
-        if url_params:
-            for raw in url_params:
-                cls._validate_http_url(raw.strip("'\""))
-        else:
+        if not url_params:
             cls._validate_http_url(url)
+            return
+
+        targets = [raw.strip("'\"") for raw in url_params]
+        distinct_hosts = set()
+        for target in targets:
+            hostname, port, _ = cls._parse_http_url(target)
+            distinct_hosts.add((hostname.lower(), port))
+            if len(distinct_hosts) > cls._DNS_MAX_DISTINCT_HOSTS:
+                raise CommandError(
+                    f"Web layer URL contains too many distinct hosts "
+                    f"(maximum {cls._DNS_MAX_DISTINCT_HOSTS})"
+                )
+
+        deadline = time.monotonic() + cls._DNS_TOTAL_BUDGET
+        resolved_hosts = set()
+        for target in targets:
+            cls._validate_http_url(target, deadline=deadline, resolved_hosts=resolved_hosts)
 
     def _web_layer_uri(self, service, url, crs, prefix):
         """Build the provider uri, applying *crs* where the service accepts one."""

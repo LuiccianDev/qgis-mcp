@@ -20,6 +20,7 @@ MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB - inbound frame/buffer limit
 # Per client: MAX_CLIENTS (10) stalled peers would hold 640 MB in the worst
 # case, which is why the connection count is capped too.
 MAX_OUTBOUND_BYTES = 64 * 1024 * 1024  # 64 MB
+MAX_RESPONSE_SIZE = MAX_OUTBOUND_BYTES  # 64 MB - shared outbound/inbound response limit
 
 # Commands refused inside a `batch`. Mirrors qgis_mcp.protocol's frozenset of
 # the same name; tests assert the two stay identical. Enforced here (plugin
@@ -218,7 +219,7 @@ class OutboundBuffer:
     on later event-loop ticks.
     """
 
-    def __init__(self, max_bytes: int = MAX_OUTBOUND_BYTES) -> None:
+    def __init__(self, max_bytes: int = MAX_OUTBOUND_BYTES + HEADER_STRUCT.size) -> None:
         self._buf = bytearray()
         # How much of _buf has already been written. Dropping the written
         # prefix after every partial send would copy the whole remainder each

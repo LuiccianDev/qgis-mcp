@@ -1312,18 +1312,21 @@ def test_set_layer_order_inserts_a_repeated_id_once(layers_server):
     nodes = {}
     for name in "abc":
         node = MagicMock(name=name)
+        node.layerId.return_value = name
         node.parent.return_value = parent
         node.clone.return_value = f"clone-{name}"
         nodes[name] = node
     parent.children.return_value = [nodes["a"], nodes["b"], nodes["c"]]
     root = layers.QgsProject.instance.return_value.layerTreeRoot.return_value
-    root.findLayer.side_effect = nodes.get
+    root.findLayers.return_value = list(nodes.values())
 
     result = server.set_layer_order(["b", "b", "a"])
 
     inserted = parent.insertChildNodes.call_args[0][1]
     assert sorted(inserted) == ["clone-a", "clone-b", "clone-c"]
     assert result["order"] == ["b", "a"]
+    root.findLayers.assert_called_once_with()
+    root.findLayer.assert_not_called()
 
 
 def test_set_layer_property_reports_an_uncoercible_value_as_a_command_error(layers_server):
@@ -1832,3 +1835,200 @@ def test_refresh_layer_symbology_survives_none_iface(plugin_handlers):
     layer = MagicMock()
     Server()._refresh_layer_symbology(layer)
     layer.triggerRepaint.assert_called_once()
+
+
+def _make_mock_layer(
+    layer_id, name, layer_type, *, geometry_type=0, feature_count=5, width=100, height=200
+):
+    layer = MagicMock(name=f"layer-{layer_id}")
+    layer.id.return_value = layer_id
+    layer.name.return_value = name
+    layer.type.return_value = layer_type
+    layer.isValid.return_value = True
+    layer.geometryType.return_value = geometry_type
+    layer.featureCount.return_value = feature_count
+    layer.width.return_value = width
+    layer.height.return_value = height
+    return layer
+
+
+def _make_tree_node(layer_id, visible=True, parent=None):
+    node = MagicMock(name=f"node-{layer_id}")
+    node.layerId.return_value = layer_id
+    node.isVisible.return_value = visible
+    if parent is not None:
+        node.parent.return_value = parent
+    return node
+
+
+def test_get_layers_indexes_tree_once_and_preserves_default_schema(layers_server):
+    server, layers = layers_server
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    vec1 = _make_mock_layer("v1", "Roads", layers.LAYER_VECTOR, geometry_type=1, feature_count=42)
+    vec2 = _make_mock_layer(
+        "v2", "AttrTable", layers.LAYER_VECTOR, geometry_type=4, feature_count=7
+    )
+    ras1 = _make_mock_layer("r1", "DEM", layers.LAYER_RASTER, width=512, height=256)
+    project.mapLayers.return_value = {"v1": vec1, "v2": vec2, "r1": ras1}
+    # v2 is a non-spatial table absent from the layer tree
+    root.findLayers.return_value = [
+        _make_tree_node("v1", visible=True),
+        _make_tree_node("r1", visible=False),
+    ]
+
+    result = server.get_layers(limit=50, offset=0)
+
+    assert result == {
+        "layers": [
+            {
+                "id": "v1",
+                "name": "Roads",
+                "type": "vector_1",
+                "visible": True,
+                "geometry_type": 1,
+                "feature_count": 42,
+            },
+            {
+                "id": "v2",
+                "name": "AttrTable",
+                "type": "vector_4",
+                "visible": False,
+                "geometry_type": 4,
+                "feature_count": 7,
+            },
+            {
+                "id": "r1",
+                "name": "DEM",
+                "type": "raster",
+                "visible": False,
+                "width": 512,
+                "height": 256,
+            },
+        ],
+        "total_count": 3,
+        "offset": 0,
+        "limit": 50,
+    }
+    root.findLayers.assert_called_once_with()
+    root.findLayer.assert_not_called()
+    vec1.featureCount.assert_called_once_with()
+    vec2.featureCount.assert_called_once_with()
+
+
+def test_get_layers_ids_only_skips_tree_and_feature_counts(layers_server):
+    server, layers = layers_server
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    vec_layers = {
+        f"v{i}": _make_mock_layer(f"v{i}", f"Layer {i}", layers.LAYER_VECTOR, feature_count=i)
+        for i in range(15)
+    }
+    project.mapLayers.return_value = vec_layers
+
+    result = server.get_layers(limit=5, offset=2, ids_only=True)
+
+    assert result == {
+        "layers": [{"id": f"v{i}"} for i in range(2, 7)],
+        "total_count": 15,
+        "offset": 2,
+        "limit": 5,
+    }
+    root.findLayers.assert_not_called()
+    root.findLayer.assert_not_called()
+    for layer in vec_layers.values():
+        layer.featureCount.assert_not_called()
+
+
+def test_get_layers_include_counts_false_skips_vector_feature_counts(layers_server):
+    server, layers = layers_server
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    vec = _make_mock_layer("v1", "Parcels", layers.LAYER_VECTOR, geometry_type=2, feature_count=99)
+    ras = _make_mock_layer("r1", "Ortho", layers.LAYER_RASTER, width=1024, height=768)
+    project.mapLayers.return_value = {"v1": vec, "r1": ras}
+    root.findLayers.return_value = [
+        _make_tree_node("v1", visible=True),
+        _make_tree_node("r1", visible=True),
+    ]
+
+    result = server.get_layers(include_counts=False)
+
+    assert result["layers"] == [
+        {
+            "id": "v1",
+            "name": "Parcels",
+            "type": "vector_2",
+            "visible": True,
+            "geometry_type": 2,
+        },
+        {
+            "id": "r1",
+            "name": "Ortho",
+            "type": "raster",
+            "visible": True,
+            "width": 1024,
+            "height": 768,
+        },
+    ]
+    vec.featureCount.assert_not_called()
+    root.findLayers.assert_called_once_with()
+    root.findLayer.assert_not_called()
+
+
+def test_get_project_info_indexes_layer_tree_once(plugin_handlers, monkeypatch):
+    base, project_mod = plugin_handlers.base, plugin_handlers.project
+    monkeypatch.setattr(base, "QgsProject", MagicMock())
+    monkeypatch.setattr(project_mod, "QgsProject", MagicMock())
+
+    class Server(project_mod.ProjectHandlers, base.HandlerBase):
+        iface = MagicMock()
+
+    project = project_mod.QgsProject.instance.return_value
+    project.fileName.return_value = "/tmp/test.qgz"
+    project.title.return_value = "Big Project"
+    project.crs.return_value.authid.return_value = "EPSG:4326"
+    root = project.layerTreeRoot.return_value
+
+    map_layers = {
+        f"l{i}": _make_mock_layer(f"l{i}", f"Layer {i}", base.LAYER_VECTOR, geometry_type=0)
+        for i in range(12)
+    }
+    project.mapLayers.return_value = map_layers
+    root.findLayers.return_value = [
+        _make_tree_node(f"l{i}", visible=(i % 2 == 0)) for i in range(12)
+    ]
+
+    info = Server().get_project_info()
+
+    assert info["layer_count"] == 12
+    assert len(info["layers"]) == 10
+    assert info["layers_truncated"] is True
+    assert info["layers"][0]["visible"] is True
+    assert info["layers"][1]["visible"] is False
+    root.findLayers.assert_called_once_with()
+    root.findLayer.assert_not_called()
+
+
+def test_set_layer_order_reports_missing_and_cross_group_layers(layers_server):
+    from qgis_listener.errors import CommandError
+
+    server, layers = layers_server
+    root = layers.QgsProject.instance.return_value.layerTreeRoot.return_value
+    g1, g2 = MagicMock(name="g1"), MagicMock(name="g2")
+    n1 = _make_tree_node("a", parent=g1)
+    n2 = _make_tree_node("b", parent=g2)
+    root.findLayers.return_value = [n1, n2]
+
+    with pytest.raises(CommandError, match="Layer not found in layer tree: missing"):
+        server.set_layer_order(["a", "missing"])
+    root.findLayer.assert_not_called()
+
+    root.findLayers.reset_mock()
+    with pytest.raises(CommandError, match="same group"):
+        server.set_layer_order(["a", "b"])
+    root.findLayers.assert_called_once_with()
+    root.findLayer.assert_not_called()

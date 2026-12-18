@@ -37,6 +37,7 @@ PLUGIN_TESTS = (
     "test_plugin_zip.py",
     "test_processing_handler.py",
     "test_py39_compat.py",
+    "test_raster_stats.py",
     "test_rebrand.py",
     "test_session.py",
     "test_silent_success.py",
@@ -459,8 +460,6 @@ def cold_start():
 def clean_pool():
     """Run with an empty connection pool and leave it empty (and closed) afterwards."""
     srv._qgis_connections.clear()
-    srv._connection_validated_at.clear()
     yield srv
     for name in list(srv._qgis_connections):
         srv._invalidate_connection(name)
-    srv._connection_validated_at.clear()
