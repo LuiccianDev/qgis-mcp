@@ -411,6 +411,8 @@ _SENSITIVE_SETTING_SUBSTRINGS = (
     "private_key",
     "privatekey",
     "private-key",
+    "authorization",
+    "cookie",
 )
 
 _SENSITIVE_SETTING_SEGMENTS = frozenset(
@@ -427,6 +429,8 @@ _CONNECTION_CREDENTIAL_SEGMENTS = frozenset(
         "user",
         "password",
         "authcfg",
+        "http-header",
+        "http-headers",
     }
 )
 

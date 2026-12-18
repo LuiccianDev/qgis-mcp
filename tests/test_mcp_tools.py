@@ -1771,6 +1771,12 @@ async def test_pydantic_tool_validation_raises_tool_error(mock_connection):
         "auth/masterpassword",
         "proxy/proxyUser",
         "qgis/connections-wms/demo/username",
+        "qgis/connections-wms/corp/http-header/authorization",
+        "qgis/connections-xyz/tiles/http-header/cookie",
+        "qgis/connections-wfs/corp/http-header/proxy-authorization",
+        "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+        "qgis/connections-wms/corp/http-header/x-custom-auth",
+        "qgis/connections-wms/corp/HTTP-Header/Authorization",
     ],
 )
 async def test_settings_tools_reject_sensitive_keys_before_socket(mock_connection, blocked_key):
@@ -1788,14 +1794,20 @@ async def test_settings_tools_reject_sensitive_keys_before_socket(mock_connectio
 
 
 @pytest.mark.asyncio
-async def test_settings_tools_allow_benign_keys(mock_connection):
-    mock_connection.returns(
-        {"key": "qgis/sketching/sketching_enabled", "value": "true", "exists": True}
-    )
-    res = await srv.get_setting(make_ctx(), key="qgis/sketching/sketching_enabled")
+@pytest.mark.parametrize(
+    "benign_key",
+    [
+        "qgis/sketching/sketching_enabled",
+        "layout/author_name",
+        "qgis/connections-wms/corp/referer",
+    ],
+)
+async def test_settings_tools_allow_benign_keys(mock_connection, benign_key):
+    mock_connection.returns({"key": benign_key, "value": "true", "exists": True})
+    res = await srv.get_setting(make_ctx(), key=benign_key)
     assert res["value"] == "true"
     mock_connection.send_command.assert_called_once_with(
-        "get_setting", {"key": "qgis/sketching/sketching_enabled"}, timeout=30
+        "get_setting", {"key": benign_key}, timeout=30
     )
 
 
