@@ -137,6 +137,20 @@ async def test_compound_field_and_analysis_dispatch():
         assert cmd == "run_model"
         assert params == {"model": "model:x", "parameters": {}}
 
+        send.reset_mock()
+        for bad_model in (
+            r"\\127.0.0.1\share\canary.model3",
+            "//127.0.0.1/share/canary.model3",
+            "http://127.0.0.1:1/canary.model3",
+            "%5c%5c127.0.0.1%5cshare%5ccanary.model3",
+            "/tmp/bad\n.model3",
+        ):
+            res = await client.call_tool(
+                "processing", {"action": "run_model", "params": {"model": bad_model}}
+            )
+            assert res.isError is True
+        send.assert_not_called()
+
 
 def test_compound_mode_refuses_multiple_instances():
     """Compound tools cannot select an instance, so the combination must not start.

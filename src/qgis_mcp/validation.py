@@ -7,7 +7,7 @@ catching invalid inputs early with clear ToolError messages.
 import html
 import re
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -280,6 +280,63 @@ def _validate_local_layer_path(v: str | None) -> str | None:
             break
         current = decoded
     return v
+
+
+_VSI_PREFIX_RE = re.compile(r"^/vsi[a-z0-9_]*(?:/|$)", re.IGNORECASE)
+_URI_SCHEME_RE = re.compile(r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]{1,})://", re.IGNORECASE)
+
+
+def _validate_model_identifier_or_path(v: str) -> str:
+    """Validate a Processing model identifier or local .model3 file path."""
+    if re.search(r"[\x00-\x1f]", v):
+        raise ValueError("Model identifier or path must not contain control characters")
+    stripped = v.strip()
+    if not stripped:
+        raise ValueError("Model identifier or path must not be empty")
+    if not stripped.lower().endswith(".model3"):
+        return v
+    current = v
+    for _ in range(6):
+        if re.search(r"[\x00-\x1f]", current):
+            raise ValueError("Model path must not contain control characters")
+        normalized = current.strip().replace("\\", "/")
+        if normalized.startswith("//"):
+            raise ValueError("UNC or network share paths are not allowed for .model3 model files")
+        if _VSI_PREFIX_RE.match(normalized):
+            raise ValueError(
+                "Virtual filesystem (/vsi*) paths are not allowed for .model3 model files"
+            )
+        parsed = urlsplit(normalized)
+        # Single-letter schemes are Windows drive prefixes (e.g. C:\models\flow.model3).
+        if (
+            len(parsed.scheme) > 1
+            or (not parsed.scheme and parsed.netloc)
+            or _URI_SCHEME_RE.search(normalized)
+        ):
+            raise ValueError("Model path must be a local file path, not a remote URL or URI")
+        decoded = html.unescape(unquote(current))
+        if decoded == current:
+            break
+        current = decoded
+    return v
+
+
+class RunModelParams(BaseModel):
+    """Validation for run_model parameters."""
+
+    model: str = Field(
+        min_length=1,
+        description="Registered model id (e.g. 'model:myflow') or local .model3 file path",
+    )
+    parameters: dict[str, Any] | None = Field(default=None, description="Model input parameters")
+    ellipsoid: str | None = Field(
+        default=None, description="Ellipsoid for distance/area measurements"
+    )
+
+    @field_validator("model")
+    @classmethod
+    def model_valid(cls, v: str) -> str:
+        return _validate_model_identifier_or_path(v)
 
 
 class AddVectorLayerParams(BaseModel):
@@ -585,6 +642,7 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "redo_edits": UndoRedoParams,
     "remove_layout_item": RemoveLayoutItemParams,
     "render_map": RenderMapParams,
+    "run_model": RunModelParams,
     "set_canvas_extent": CanvasExtentParams,
     "set_canvas_scale": CanvasScaleParams,
     "set_layer_style": LayerStyleParams,

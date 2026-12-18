@@ -869,3 +869,66 @@ class TestLocalLayerPathValidation:
                 type="add_vector_layer",
                 params={"path": None},
             )
+
+
+class TestRunModelParams:
+    """Tests for RunModelParams and run_model registration in COMMAND_PARAM_MODELS."""
+
+    def test_registered_in_command_param_models(self):
+        from qgis_mcp.validation import COMMAND_PARAM_MODELS, RunModelParams
+
+        assert COMMAND_PARAM_MODELS["run_model"] is RunModelParams
+
+    @pytest.mark.parametrize(
+        "good_model",
+        [
+            "model:myflow",
+            "myflow",
+            "/tmp/models/flow.model3",
+            "models/flow.model3",
+            r"C:\Users\alice\models\flow.model3",
+            "D:/models/flow.MODEL3",
+        ],
+    )
+    def test_valid_model_ids_and_local_paths_accepted(self, good_model):
+        from qgis_mcp.validation import RunModelParams
+
+        params = RunModelParams(model=good_model, parameters={"INPUT": "lyr"})
+        assert params.model == good_model
+        assert validate_params(RunModelParams, model=good_model).model == good_model
+
+    @pytest.mark.parametrize(
+        "bad_model",
+        [
+            "",
+            "   ",
+            r"\\127.0.0.1\share\canary.model3",
+            "//127.0.0.1/share/canary.model3",
+            r"\/127.0.0.1/share/canary.model3",
+            r"/\127.0.0.1/share/canary.model3",
+            r"\\?\UNC\127.0.0.1\share\canary.model3",
+            "%5c%5c127.0.0.1%5cshare%5ccanary.model3",
+            "%255c%255c127.0.0.1%255cshare%255ccanary.model3",
+            "&#47;&#47;127.0.0.1/share/canary.model3",
+            "http://127.0.0.1:1/canary.model3",
+            "https://127.0.0.1/canary.model3",
+            "smb://127.0.0.1/share/canary.model3",
+            "file:///tmp/canary.model3",
+            "http%3A%2F%2F127.0.0.1%2Fcanary.model3",
+            "/vsicurl/http://127.0.0.1/canary.model3",
+            "/vsis3/bucket/canary.model3",
+            "%2Fvsicurl%2Fhttp://127.0.0.1/canary.model3",
+            "/tmp/bad\r.model3",
+            "/tmp/bad\n.model3",
+            "/tmp/bad\x00.model3",
+            "/tmp/bad%00.model3",
+            "model:bad\nname",
+        ],
+    )
+    def test_disallowed_model3_paths_and_control_chars_rejected(self, bad_model):
+        from qgis_mcp.validation import RunModelParams
+
+        with pytest.raises(ValidationError):
+            RunModelParams(model=bad_model)
+        with pytest.raises(ToolError):
+            validate_params(RunModelParams, model=bad_model)
