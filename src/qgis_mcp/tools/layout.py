@@ -7,6 +7,7 @@ from mcp.types import ToolAnnotations
 from qgis_mcp.helpers import checked_timeout
 from qgis_mcp.tools.base import BaseToolset, Context
 from qgis_mcp.validation import (
+    AtlasExportParams,
     LayoutExportParams,
     LayoutGridParams,
     RemoveLayoutItemParams,
@@ -341,12 +342,17 @@ class LayoutToolset(BaseToolset):
             timeout: int | None = None,
             instance: str | None = None,
         ) -> dict:
-            await ctx.info(f"Exporting atlas '{layout_name}' as {format} to {output_path}")
+            validated = self.validate(
+                AtlasExportParams, layout_name=layout_name, output_path=output_path, dpi=dpi
+            )
+            await ctx.info(
+                f"Exporting atlas '{validated.layout_name}' as {format} to {validated.output_path}"
+            )
             params: dict[str, Any] = {
-                "layout_name": layout_name,
-                "output_path": output_path,
+                "layout_name": validated.layout_name,
+                "output_path": validated.output_path,
                 "format": format,
-                "dpi": dpi,
+                "dpi": validated.dpi,
             }
             if timeout is None:
                 socket_timeout = timeout_long

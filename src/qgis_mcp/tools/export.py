@@ -3,6 +3,7 @@
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
+from qgis_mcp.validation import ExportLayerParams
 
 
 class ExportToolset(BaseToolset):
@@ -30,12 +31,13 @@ class ExportToolset(BaseToolset):
             filter_expression: str | None = None,
             instance: str | None = None,
         ) -> dict:
-            await ctx.info(f"Exporting layer to {output_path}")
+            validated = self.validate(ExportLayerParams, layer_id=layer_id, output_path=output_path)
+            await ctx.info(f"Exporting layer to {validated.output_path}")
             return await _send(
                 "export_layer",
                 {
-                    "layer_id": layer_id,
-                    "output_path": output_path,
+                    "layer_id": validated.layer_id,
+                    "output_path": validated.output_path,
                     "target_crs": target_crs,
                     "filter_expression": filter_expression,
                 },

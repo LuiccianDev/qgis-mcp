@@ -312,26 +312,27 @@ class HandlerBase:
             resolved_hosts.add(key)
 
     @staticmethod
-    def _validate_local_picture_path(path):
-        """Require a local filesystem path for layout pictures, rejecting URLs and UNC paths."""
+    def _validate_local_file_path(path, label="File path"):
+        """Require a local filesystem path, rejecting URLs, URIs, and UNC paths."""
         if (
             not isinstance(path, str)
             or not path.strip()
             or any(c in path for c in ("\r", "\n", "\x00"))
         ):
-            raise CommandError("Invalid picture path")
+            raise CommandError(f"Invalid {label.lower()}")
         stripped = path.strip()
         normalized = stripped.replace("\\", "/")
         if normalized.startswith("//"):
-            raise CommandError(
-                "Layout picture path must be a local file path, not a remote URL or URI"
-            )
+            raise CommandError(f"{label} must be a local file path, not a remote URL or URI")
         parsed = urlsplit(normalized)
         # Single-letter schemes are Windows drive prefixes (e.g. C:\logo.svg).
         if len(parsed.scheme) > 1 or (not parsed.scheme and parsed.netloc):
-            raise CommandError(
-                "Layout picture path must be a local file path, not a remote URL or URI"
-            )
+            raise CommandError(f"{label} must be a local file path, not a remote URL or URI")
+
+    @classmethod
+    def _validate_local_picture_path(cls, path):
+        """Require a local filesystem path for layout pictures, rejecting URLs and UNC paths."""
+        cls._validate_local_file_path(path, label="Layout picture path")
 
     @classmethod
     def _read_project(cls, path):

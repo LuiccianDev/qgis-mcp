@@ -7,7 +7,7 @@ catching invalid inputs early with clear ToolError messages.
 import html
 import re
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -347,12 +347,86 @@ class LayerStyleParams(BaseModel):
         return stripped
 
 
+def _validate_local_file_path(v: str, label: str = "File path") -> str:
+    """Validate a local filesystem path, rejecting blank, control-char, UNC, and URI values."""
+    if re.search(r"[\x00-\x1f]", v):
+        raise ValueError(f"{label} must not contain control characters")
+    stripped = v.strip()
+    if not stripped:
+        raise ValueError(f"{label} must not be empty")
+    normalized = stripped.replace("\\", "/")
+    if normalized.startswith("//"):
+        raise ValueError(f"{label} must be a local file path, not a remote URL or URI")
+    parsed = urlsplit(normalized)
+    # Single-letter schemes are Windows drive prefixes (e.g. C:\style.qml).
+    if len(parsed.scheme) > 1 or (not parsed.scheme and parsed.netloc):
+        raise ValueError(f"{label} must be a local file path, not a remote URL or URI")
+    return v
+
+
+class ApplyStyleQmlParams(BaseModel):
+    """Validation for apply_style_qml parameters."""
+
+    layer_id: str = Field(min_length=1, description="Target layer ID")
+    path: str | None = Field(default=None, description="Local QML style file path")
+    qml: str | None = Field(default=None, description="Inline QML style XML")
+
+    @field_validator("path")
+    @classmethod
+    def path_is_local(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_local_file_path(v, "Style path")
+
+
+class SaveStyleQmlParams(BaseModel):
+    """Validation for save_style_qml parameters."""
+
+    layer_id: str = Field(min_length=1, description="Target layer ID")
+    path: str = Field(min_length=1, description="Destination QML style file path")
+
+    @field_validator("path")
+    @classmethod
+    def path_is_local(cls, v: str) -> str:
+        return _validate_local_file_path(v, "Style path")
+
+
+class ExportLayerParams(BaseModel):
+    """Validation for export_layer parameters."""
+
+    layer_id: str = Field(min_length=1, description="Target layer ID")
+    output_path: str = Field(min_length=1, description="Destination file path")
+
+    @field_validator("output_path")
+    @classmethod
+    def output_path_is_local(cls, v: str) -> str:
+        return _validate_local_file_path(v, "Export output path")
+
+
 class LayoutExportParams(BaseModel):
     """Validation for export_layout parameters."""
 
     layout_name: str = Field(min_length=1, description="Print layout name")
     path: str = Field(min_length=1, description="Destination file path")
     dpi: int = Field(default=300, ge=10, le=3000, description="Export resolution in DPI")
+
+    @field_validator("path")
+    @classmethod
+    def path_is_local(cls, v: str) -> str:
+        return _validate_local_file_path(v, "Export path")
+
+
+class AtlasExportParams(BaseModel):
+    """Validation for export_atlas parameters."""
+
+    layout_name: str = Field(min_length=1, description="Print layout name")
+    output_path: str = Field(min_length=1, description="Destination file or directory path")
+    dpi: int = Field(default=300, ge=10, le=3000, description="Export resolution in DPI")
+
+    @field_validator("output_path")
+    @classmethod
+    def output_path_is_local(cls, v: str) -> str:
+        return _validate_local_file_path(v, "Atlas output path")
 
 
 class Screenshot3DParams(BaseModel):
@@ -571,10 +645,13 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "add_layout_grid": LayoutGridParams,
     "add_raster_layer": AddRasterLayerParams,
     "add_vector_layer": AddVectorLayerParams,
+    "apply_style_qml": ApplyStyleQmlParams,
     "create_memory_layer": MemoryLayerParams,
     "create_postgresql_connection": PostgreSQLConnectionParams,
     "execute_processing": ProcessingParams,
     "execute_processing_batch": ProcessingParams,
+    "export_atlas": AtlasExportParams,
+    "export_layer": ExportLayerParams,
     "export_layout": LayoutExportParams,
     "field_calculator": FieldCalculatorParams,
     "get_3d_screenshot": Screenshot3DParams,
@@ -585,6 +662,7 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "redo_edits": UndoRedoParams,
     "remove_layout_item": RemoveLayoutItemParams,
     "render_map": RenderMapParams,
+    "save_style_qml": SaveStyleQmlParams,
     "set_canvas_extent": CanvasExtentParams,
     "set_canvas_scale": CanvasScaleParams,
     "set_layer_style": LayerStyleParams,
