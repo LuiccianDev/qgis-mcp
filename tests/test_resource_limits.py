@@ -633,3 +633,481 @@ def test_style_categorized_passes_cap_and_rejects_too_many_values(plugin_handler
         Server._style_categorized(layer, "cat", 5, "Spectral")
 
     layer.uniqueValues.assert_called_once_with(0, MAX_CATEGORIZED_SYMBOLS + 1)
+
+
+def test_limits_validate_non_negative_finite_and_new_constants(plugin_handlers):
+    from qgis_listener.errors import CommandError
+    from qgis_listener.limits import (
+        MAX_FEATURE_BATCH,
+        MAX_IDENTIFY_LIMIT,
+        MAX_SELECTION_FIDS,
+        MAX_STYLE_CLASSES,
+        MIN_STYLE_CLASSES,
+        validate_non_negative_finite,
+    )
+
+    assert MAX_FEATURE_BATCH > 0
+    assert MAX_SELECTION_FIDS > 0
+    assert MAX_IDENTIFY_LIMIT > 0
+    assert MIN_STYLE_CLASSES == 1
+    assert MAX_STYLE_CLASSES >= MIN_STYLE_CLASSES
+
+    assert validate_non_negative_finite(0, "tolerance") == 0.0
+    assert validate_non_negative_finite(0.0, "tolerance") == 0.0
+    assert validate_non_negative_finite(12.5, "tolerance") == 12.5
+    assert validate_non_negative_finite("3.25", "tolerance") == 3.25
+    for bad in [-0.001, -5, math.nan, math.inf, -math.inf, True, False, "bad", None]:
+        with pytest.raises(CommandError, match="tolerance"):
+            validate_non_negative_finite(bad, "tolerance")
+
+
+# ---------------------------------------------------------------------------
+# Features: get_field_statistics caps & deadlines
+# ---------------------------------------------------------------------------
+
+
+def test_get_field_statistics_deadlines_numeric_and_categorical(plugin_handlers, monkeypatch):
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+
+    layer = MagicMock()
+    layer.type.return_value = base_mod.LAYER_VECTOR
+    layer.fields.return_value.indexOf.return_value = 0
+    monkeypatch.setattr(
+        base_mod.QgsProject.instance.return_value, "mapLayer", lambda _id: layer, raising=False
+    )
+
+    class _Row:
+        def __init__(self, v):
+            self._v = v
+
+        def attribute(self, _idx):
+            return self._v
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+
+    # Numeric timeout
+    layer.fields.return_value.at.return_value.isNumeric.return_value = True
+    layer.getFeatures.return_value = [_Row(1), _Row(2)]
+    ticks = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(base_mod.CommandError, match="get_field_statistics timed out"):
+        srv.get_field_statistics("lid", "num")
+
+    # Categorical timeout
+    layer.fields.return_value.at.return_value.isNumeric.return_value = False
+    layer.getFeatures.return_value = [_Row("a"), _Row("b")]
+    ticks = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(base_mod.CommandError, match="get_field_statistics timed out"):
+        srv.get_field_statistics("lid", "cat")
+
+
+def test_categorical_field_stats_caps_unique_values_and_sets_truncated(
+    plugin_handlers, monkeypatch
+):
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+    monkeypatch.setattr(feat_mod, "MAX_UNIQUE_VALUES", 5)
+
+    class _Row:
+        def __init__(self, v):
+            self._v = v
+
+        def attribute(self, _idx):
+            return self._v
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+
+    # Exactly at cap: not truncated, no extra key
+    at_cap = srv._categorical_field_stats([_Row(f"v{i}") for i in range(5)], 0)
+    assert at_cap["count"] == 5
+    assert at_cap["distinct_count"] == 5
+    assert "distinct_truncated" not in at_cap
+
+    # Above cap: seen stops growing at MAX_UNIQUE_VALUES and sets distinct_truncated
+    rows = [_Row(f"v{i}") for i in range(8)] + [_Row("v0"), _Row(None)]
+    over_cap = srv._categorical_field_stats(rows, 0)
+    assert over_cap["count"] == 9
+    assert over_cap["distinct_count"] == 5
+    assert len(over_cap["distinct_values"]) == 5
+    assert over_cap["distinct_truncated"] is True
+
+
+# ---------------------------------------------------------------------------
+# Features: identify_features validation & shared deadline
+# ---------------------------------------------------------------------------
+
+
+def test_identify_features_validates_tolerance_and_limit(plugin_handlers):
+    from qgis_listener.limits import MAX_IDENTIFY_LIMIT
+
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+    for bad_tol in [-1.0, -0.01, math.nan, math.inf, -math.inf, True, "bad"]:
+        with pytest.raises(base_mod.CommandError, match="tolerance"):
+            srv.identify_features([0.0, 0.0], tolerance=bad_tol)
+
+    for bad_limit in [0, -1, MAX_IDENTIFY_LIMIT + 1, True, 1.5, "bad"]:
+        with pytest.raises(base_mod.CommandError, match="limit"):
+            srv.identify_features([0.0, 0.0], limit=bad_limit)
+
+
+def test_identify_features_shares_single_deadline_across_layers(plugin_handlers, monkeypatch):
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+
+    crs = MagicMock()
+    crs.authid.return_value = "EPSG:3857"
+    project = base_mod.QgsProject.instance.return_value
+    project.crs.return_value = crs
+    monkeypatch.setattr(feat_mod, "QgsProject", base_mod.QgsProject)
+    monkeypatch.setattr(feat_mod, "QgsGeometry", MagicMock())
+    monkeypatch.setattr(feat_mod, "QgsFeatureRequest", MagicMock())
+
+    def _make_layer(lid, n_feats):
+        lyr = MagicMock()
+        lyr.id.return_value = lid
+        lyr.name.return_value = lid
+        lyr.type.return_value = base_mod.LAYER_VECTOR
+        lyr.crs.return_value = crs
+        lyr.fields.return_value = []
+        feats = []
+        for i in range(n_feats):
+            f = MagicMock()
+            f.id.return_value = i
+            f.geometry.return_value.isEmpty.return_value = False
+            f.geometry.return_value.intersects.return_value = False
+            feats.append(f)
+        lyr.getFeatures.return_value = feats
+        return lyr
+
+    layers = {"l1": _make_layer("l1", 1), "l2": _make_layer("l2", 2)}
+    monkeypatch.setattr(project, "mapLayer", lambda lid: layers.get(lid), raising=False)
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    # init=0.0, l1 outer=0.0, l1 feat0=1.0, l2 outer=2.0, l2 feat0=100.0 (timeout)
+    ticks = iter([0.0, 0.0, 1.0, 2.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+
+    with pytest.raises(base_mod.CommandError, match="identify_features timed out"):
+        Server().identify_features([1.0, 2.0], layer_ids=["l1", "l2"])
+
+
+# ---------------------------------------------------------------------------
+# Features: add_features, update_features, update_feature_geometry caps & deadlines
+# ---------------------------------------------------------------------------
+
+
+def test_feature_mutation_batch_caps(plugin_handlers):
+    from qgis_listener.limits import MAX_FEATURE_BATCH
+
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+    too_many = [{}] * (MAX_FEATURE_BATCH + 1)
+
+    with pytest.raises(base_mod.CommandError, match="exceeding maximum"):
+        srv.add_features("lid", too_many)
+
+    with pytest.raises(base_mod.CommandError, match="exceeding maximum"):
+        srv.update_features("lid", too_many)
+
+    with pytest.raises(base_mod.CommandError, match="exceeding maximum"):
+        srv.update_feature_geometry("lid", too_many)
+
+
+def test_add_features_deadline_timeout(plugin_handlers, monkeypatch):
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+
+    layer = MagicMock()
+    layer.type.return_value = base_mod.LAYER_VECTOR
+    layer.fields.return_value = []
+    monkeypatch.setattr(
+        base_mod.QgsProject.instance.return_value, "mapLayer", lambda _id: layer, raising=False
+    )
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    ticks = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(base_mod.CommandError, match="add_features timed out"):
+        Server().add_features("lid", [{"attributes": {}}, {"attributes": {}}])
+
+
+def test_update_features_deadline_in_fetch_and_edit_buffer(plugin_handlers, monkeypatch):
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+
+    layer = MagicMock()
+    layer.type.return_value = base_mod.LAYER_VECTOR
+    layer.isEditable.return_value = True
+    layer.fields.return_value.indexOf.return_value = 0
+    layer.changeAttributeValue.return_value = True
+    f1, f2 = MagicMock(**{"id.return_value": 1}), MagicMock(**{"id.return_value": 2})
+    layer.getFeatures.return_value = [f1, f2]
+    monkeypatch.setattr(
+        base_mod.QgsProject.instance.return_value, "mapLayer", lambda _id: layer, raising=False
+    )
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+    updates = [{"fid": 1, "attributes": {"a": 10}}, {"fid": 2, "attributes": {"a": 20}}]
+
+    # Timeout inside _fetch_existing_fids: init, key0, key1, fetch0, fetch1(timeout)
+    ticks = iter([0.0, 0.0, 0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(base_mod.CommandError, match="update_features timed out"):
+        srv.update_features("lid", updates)
+    layer.changeAttributeValue.assert_not_called()
+
+    # Timeout inside edit-buffer loop:
+    # init, key0, key1, fetch0, fetch1, map0, map1, edit_outer0, edit_inner0, edit_outer1(timeout)
+    ticks = iter([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(base_mod.CommandError, match="update_features timed out"):
+        srv.update_features("lid", updates)
+    assert layer.changeAttributeValue.call_count == 1
+
+
+def test_update_feature_geometry_deadline_in_fetch_and_edit_buffer(plugin_handlers, monkeypatch):
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+
+    layer = MagicMock()
+    layer.type.return_value = base_mod.LAYER_VECTOR
+    layer.isEditable.return_value = True
+    layer.geometryType.return_value = feat_mod.GEOM_UNKNOWN
+    layer.changeGeometry.return_value = True
+    f1, f2 = MagicMock(**{"id.return_value": 1}), MagicMock(**{"id.return_value": 2})
+    layer.getFeatures.return_value = [f1, f2]
+    monkeypatch.setattr(
+        base_mod.QgsProject.instance.return_value, "mapLayer", lambda _id: layer, raising=False
+    )
+    geom = MagicMock()
+    geom.isNull.return_value = False
+    geom.isGeosValid.return_value = True
+    monkeypatch.setattr(feat_mod, "QgsGeometry", MagicMock(**{"fromWkt.return_value": geom}))
+    monkeypatch.setattr(feat_mod, "QgsWkbTypes", MagicMock(**{"hasZ.return_value": False}))
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+    updates = [
+        {"fid": 1, "geometry_wkt": "POINT(0 0)"},
+        {"fid": 2, "geometry_wkt": "POINT(1 1)"},
+    ]
+
+    # Timeout inside _fetch_existing_fids
+    ticks = iter([0.0, 0.0, 0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(base_mod.CommandError, match="update_feature_geometry timed out"):
+        srv.update_feature_geometry("lid", updates)
+    layer.changeGeometry.assert_not_called()
+
+    # Timeout inside edit-buffer loop:
+    # init, key0, key1, fetch0, fetch1, geom0, geom1, edit0, edit1(timeout)
+    ticks = iter([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(base_mod.CommandError, match="update_feature_geometry timed out"):
+        srv.update_feature_geometry("lid", updates)
+    assert layer.changeGeometry.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Features: delete_features caps, NO_GEOMETRY, and deadline
+# ---------------------------------------------------------------------------
+
+
+def test_delete_features_caps_no_geometry_and_deadline(plugin_handlers, monkeypatch):
+    from qgis_listener.limits import MAX_FEATURE_BATCH
+
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+
+    layer = MagicMock()
+    layer.type.return_value = base_mod.LAYER_VECTOR
+    layer.isEditable.return_value = False
+    layer.featureCount.side_effect = [5, 3]
+    layer.dataProvider.return_value.deleteFeatures.return_value = True
+    monkeypatch.setattr(
+        base_mod.QgsProject.instance.return_value, "mapLayer", lambda _id: layer, raising=False
+    )
+    req_mock = MagicMock()
+    req_mock.setFilterExpression.return_value = req_mock
+    monkeypatch.setattr(feat_mod, "QgsFeatureRequest", lambda: req_mock)
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+
+    # 1. Oversized fids rejected
+    with pytest.raises(base_mod.CommandError, match="exceeding maximum"):
+        srv.delete_features("lid", fids=list(range(MAX_FEATURE_BATCH + 1)))
+
+    # 2. Attribute-only expression sets FEATURE_REQ_NO_GEOMETRY
+    attr_expr = MagicMock(**{"needsGeometry.return_value": False})
+    monkeypatch.setattr(srv, "_check_filter_expression", lambda _l, _e: attr_expr)
+    layer.getFeatures.return_value = [
+        MagicMock(**{"id.return_value": 1}),
+        MagicMock(**{"id.return_value": 2}),
+    ]
+    res = srv.delete_features("lid", expression="status = 'old'")
+    assert res["requested"] == 2
+    req_mock.setFlags.assert_called_once_with(feat_mod.FEATURE_REQ_NO_GEOMETRY)
+
+    # 3. Geometry expression does not set FEATURE_REQ_NO_GEOMETRY
+    req_mock.reset_mock()
+    geom_expr = MagicMock(**{"needsGeometry.return_value": True})
+    monkeypatch.setattr(srv, "_check_filter_expression", lambda _l, _e: geom_expr)
+    layer.featureCount.side_effect = [5, 4]
+    layer.getFeatures.return_value = [MagicMock(**{"id.return_value": 1})]
+    srv.delete_features("lid", expression="$area > 10")
+    req_mock.setFlags.assert_not_called()
+
+    # 4. Expression matching more than MAX_FEATURE_BATCH raises CommandError before delete
+    monkeypatch.setattr(feat_mod, "MAX_FEATURE_BATCH", 2)
+    layer.dataProvider.return_value.deleteFeatures.reset_mock()
+    layer.getFeatures.return_value = [MagicMock(**{"id.return_value": i}) for i in range(3)]
+    with pytest.raises(base_mod.CommandError, match="matched more than 2"):
+        srv.delete_features("lid", expression="1 = 1")
+    layer.dataProvider.return_value.deleteFeatures.assert_not_called()
+
+    # 5. Slow iterator triggers CooperativeDeadline
+    ticks = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    layer.getFeatures.return_value = [MagicMock(**{"id.return_value": i}) for i in range(2)]
+    with pytest.raises(base_mod.CommandError, match="delete_features timed out"):
+        srv.delete_features("lid", expression="1 = 1")
+
+
+# ---------------------------------------------------------------------------
+# Features: get_selection cap & truncation
+# ---------------------------------------------------------------------------
+
+
+def test_get_selection_caps_fids_and_reports_total_and_truncation(plugin_handlers, monkeypatch):
+    from qgis_listener.limits import MAX_SELECTION_FIDS
+
+    feat_mod = plugin_handlers.features
+    base_mod = plugin_handlers.base
+
+    layer = MagicMock()
+    layer.type.return_value = base_mod.LAYER_VECTOR
+    monkeypatch.setattr(
+        base_mod.QgsProject.instance.return_value, "mapLayer", lambda _id: layer, raising=False
+    )
+
+    class Server(feat_mod.FeatureHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+
+    # Reject invalid limit values
+    for bad_limit in [-1, MAX_SELECTION_FIDS + 1, True, "bad"]:
+        with pytest.raises(base_mod.CommandError, match="limit"):
+            srv.get_selection("lid", limit=bad_limit)
+
+    # More than MAX_SELECTION_FIDS selected: capped with accurate total count & truncated=True
+    total = MAX_SELECTION_FIDS + 5
+    layer.selectedFeatureCount.return_value = total
+    layer.selectedFeatureIds.return_value = range(total)
+    capped = srv.get_selection("lid")
+    assert len(capped["fids"]) == MAX_SELECTION_FIDS
+    assert capped["count"] == total
+    assert capped["truncated"] is True
+
+    # Custom bounded limit
+    layer.selectedFeatureCount.return_value = 5
+    layer.selectedFeatureIds.return_value = [10, 20, 30, 40, 50]
+    partial = srv.get_selection("lid", limit=3)
+    assert partial == {"fids": [10, 20, 30], "count": 5, "truncated": True}
+
+    full = srv.get_selection("lid", limit=5)
+    assert full == {"fids": [10, 20, 30, 40, 50], "count": 5, "truncated": False}
+
+
+# ---------------------------------------------------------------------------
+# Style: _style_graduated and _raster_pseudocolor classes cap
+# ---------------------------------------------------------------------------
+
+
+def test_set_layer_style_graduated_rejects_out_of_range_classes(plugin_handlers, monkeypatch):
+    from qgis_listener.limits import MAX_STYLE_CLASSES
+
+    style_mod = plugin_handlers.style
+    base_mod = plugin_handlers.base
+
+    layer = MagicMock()
+    layer.type.return_value = base_mod.LAYER_VECTOR
+    layer.fields.return_value.indexOf.return_value = 0
+    monkeypatch.setattr(
+        base_mod.QgsProject.instance.return_value, "mapLayer", lambda _id: layer, raising=False
+    )
+    renderer_cls = MagicMock()
+    monkeypatch.setattr(style_mod, "QgsGraduatedSymbolRenderer", renderer_cls)
+
+    class Server(style_mod.StyleHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+    for bad_classes in [0, -3, MAX_STYLE_CLASSES + 1, True, 2.5, "abc"]:
+        with pytest.raises(base_mod.CommandError, match="classes"):
+            srv.set_layer_style("lid", "graduated", field="val", classes=bad_classes)
+
+    renderer_cls.assert_not_called()
+
+
+def test_set_raster_style_pseudocolor_rejects_out_of_range_classes(plugin_handlers, monkeypatch):
+    from qgis_listener.limits import MAX_STYLE_CLASSES
+
+    style_mod = plugin_handlers.style
+    base_mod = plugin_handlers.base
+
+    layer = MagicMock()
+    layer.type.return_value = base_mod.LAYER_RASTER
+    layer.dataProvider.return_value.bandCount.return_value = 1
+    monkeypatch.setattr(
+        base_mod.QgsProject.instance.return_value, "mapLayer", lambda _id: layer, raising=False
+    )
+    shader_cls = MagicMock()
+    monkeypatch.setattr(style_mod, "QgsColorRampShader", shader_cls)
+
+    class Server(style_mod.StyleHandlers, base_mod.HandlerBase):
+        pass
+
+    srv = Server()
+    for bad_classes in [0, -1, MAX_STYLE_CLASSES + 1, False, 3.5, "many"]:
+        with pytest.raises(base_mod.CommandError, match="classes"):
+            srv.set_raster_style(
+                "lid",
+                "singleband_pseudocolor",
+                classes=bad_classes,
+                min_value=0.0,
+                max_value=10.0,
+            )
+
+    shader_cls.assert_not_called()

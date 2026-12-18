@@ -44,12 +44,17 @@ from ..compat import (
 from ..errors import CommandError
 from ..limits import (
     LONG_LOOP_TIMEOUT,
+    MAX_FEATURE_BATCH,
     MAX_FEATURE_LIMIT,
     MAX_FEATURE_OFFSET,
+    MAX_IDENTIFY_LIMIT,
+    MAX_SELECTION_FIDS,
     MAX_SQL_ROWS,
     MAX_UNIQUE_VALUES,
     resolve_row_limit,
     validate_int_range,
+    validate_list_length,
+    validate_non_negative_finite,
 )
 from ..registry import command
 
@@ -211,8 +216,10 @@ class FeatureHandlers:
             "crs": layer.crs().authid(),
         }
 
-    def _numeric_field_stats(self, features, field_idx):
+    def _numeric_field_stats(self, features, field_idx, deadline=None):
         """Compute count, sum, mean, min, max, and population stdev in one pass."""
+        if deadline is None:
+            deadline = self._make_deadline("get_field_statistics")
         count = 0
         total = 0
         mean = 0.0
@@ -221,6 +228,7 @@ class FeatureHandlers:
         max_val = None
 
         for feature in features:
+            deadline.check()
             val = self._convert_attribute(feature.attribute(field_idx))
             if (
                 val is None
@@ -251,24 +259,36 @@ class FeatureHandlers:
             "stdev": math.sqrt(max(0.0, m2) / count),
         }
 
-    def _categorical_field_stats(self, features, field_idx):
+    def _categorical_field_stats(self, features, field_idx, deadline=None):
         """Count non-null values and collect up to 50 sorted distinct values in one pass."""
+        if deadline is None:
+            deadline = self._make_deadline("get_field_statistics")
         count = 0
         seen = set()
+        distinct_truncated = False
         for feature in features:
+            deadline.check()
             val = self._convert_attribute(feature.attribute(field_idx))
             if val is None:
                 continue
             count += 1
-            seen.add(str(val))
+            text = str(val)
+            if text not in seen:
+                if len(seen) < MAX_UNIQUE_VALUES:
+                    seen.add(text)
+                else:
+                    distinct_truncated = True
         # Sorted before the slice: a set has no order, so the same call
         # returned a different 50 values each time.
         unique = sorted(seen)
-        return {
+        result = {
             "count": count,
             "distinct_count": len(unique),
             "distinct_values": unique[:50],
         }
+        if distinct_truncated:
+            result["distinct_truncated"] = True
+        return result
 
     @command
     def get_field_statistics(self, layer_id, field_name, **kwargs):
@@ -286,11 +306,12 @@ class FeatureHandlers:
 
         # Phase 1B: Stripped layer_id, field_name
         stats = {"is_numeric": is_numeric}
+        deadline = self._make_deadline("get_field_statistics")
         features = layer.getFeatures(request)
         if is_numeric:
-            stats.update(self._numeric_field_stats(features, field_idx))
+            stats.update(self._numeric_field_stats(features, field_idx, deadline=deadline))
         else:
-            stats.update(self._categorical_field_stats(features, field_idx))
+            stats.update(self._categorical_field_stats(features, field_idx, deadline=deadline))
 
         return stats
 
@@ -299,15 +320,18 @@ class FeatureHandlers:
         """Add features; geometry_wkt is in *crs* when given, else the layer CRS."""
         if not isinstance(features, list):
             raise CommandError("features must be a list")
+        validate_list_length(features, MAX_FEATURE_BATCH, "features")
         layer = self._get_vector_layer(layer_id)
         to_layer = None
         if crs:
             src = self._parse_crs(crs)
             if src != layer.crs():
                 to_layer = QgsCoordinateTransform(src, layer.crs(), QgsProject.instance())
+        deadline = self._make_deadline("add_features")
         warnings = []
         qgs_features = []
         for i, feat_data in enumerate(features):
+            deadline.check()
             self._check_item_keys(feat_data, ("attributes", "geometry_wkt"), label=f"Feature {i}")
             f = QgsFeature(layer.fields())
             attrs = self._attributes_dict(feat_data, f"Feature {i}")
@@ -385,7 +409,7 @@ class FeatureHandlers:
         return warnings
 
     @staticmethod
-    def _fetch_existing_fids(layer, fids):
+    def _fetch_existing_fids(layer, fids, deadline=None):
         """Return the subset of *fids* present in *layer* using one batched query."""
         unique_fids = list(dict.fromkeys(fids))
         if not unique_fids:
@@ -395,7 +419,12 @@ class FeatureHandlers:
         request.setNoAttributes()
         if REQ_NO_GEOMETRY is not None:
             request.setFlags(REQ_NO_GEOMETRY)
-        return {feat.id() for feat in layer.getFeatures(request)}
+        existing = set()
+        for feat in layer.getFeatures(request):
+            if deadline is not None:
+                deadline.check()
+            existing.add(feat.id())
+        return existing
 
     @staticmethod
     def _resolve_field_index(fields, cache, field_name, label):
@@ -413,16 +442,22 @@ class FeatureHandlers:
     def update_features(self, layer_id, updates, **kwargs):
         if not isinstance(updates, list):
             raise CommandError("updates must be a list")
+        validate_list_length(updates, MAX_FEATURE_BATCH, "updates")
         layer = self._get_vector_layer(layer_id)
+        deadline = self._make_deadline("update_features")
         for i, upd in enumerate(updates):
+            deadline.check()
             self._check_item_keys(
                 upd, ("fid", "attributes"), required=("fid",), label=f"Update {i}"
             )
-        existing_fids = self._fetch_existing_fids(layer, [upd["fid"] for upd in updates])
+        existing_fids = self._fetch_existing_fids(
+            layer, [upd["fid"] for upd in updates], deadline=deadline
+        )
         fields = layer.fields()
         field_indices = {}
         attr_map = {}
         for i, upd in enumerate(updates):
+            deadline.check()
             fid = upd["fid"]
             if fid not in existing_fids:
                 raise CommandError(f"Update {i}: no feature with fid {fid} in layer")
@@ -437,7 +472,9 @@ class FeatureHandlers:
         if attr_map:
             if layer.isEditable():
                 for applied, (fid, field_map) in enumerate(attr_map.items()):
+                    deadline.check()
                     for idx, value in field_map.items():
+                        deadline.check()
                         if not layer.changeAttributeValue(fid, idx, value):
                             raise CommandError(
                                 f"Failed to update fid {fid} in the edit buffer; "
@@ -461,12 +498,26 @@ class FeatureHandlers:
             # fids used to win silently, deleting a set the caller did not filter.
             raise CommandError("Pass fids or expression, not both")
         if fids is not None:
-            target_fids = fids
+            if not isinstance(fids, (list, tuple)):
+                raise CommandError("fids must be a list")
+            validate_list_length(fids, MAX_FEATURE_BATCH, "fids")
+            target_fids = list(fids)
         elif expression:
-            self._check_filter_expression(layer, expression)
+            expr = self._check_filter_expression(layer, expression)
             request = QgsFeatureRequest().setFilterExpression(expression)
             request.setNoAttributes()
-            target_fids = [f.id() for f in layer.getFeatures(request)]
+            if not expr.needsGeometry() and FEATURE_REQ_NO_GEOMETRY is not None:
+                request.setFlags(FEATURE_REQ_NO_GEOMETRY)
+            deadline = self._make_deadline("delete_features")
+            target_fids = []
+            for feat in layer.getFeatures(request):
+                deadline.check()
+                if len(target_fids) >= MAX_FEATURE_BATCH:
+                    raise CommandError(
+                        f"delete_features expression matched more than {MAX_FEATURE_BATCH:,} "
+                        "features; narrow the expression or delete in batches"
+                    )
+                target_fids.append(feat.id())
         else:
             raise CommandError("Either fids or expression must be provided")
 
@@ -581,18 +632,24 @@ class FeatureHandlers:
     def update_feature_geometry(self, layer_id, updates, **kwargs):
         if not isinstance(updates, list):
             raise CommandError("updates must be a list")
+        validate_list_length(updates, MAX_FEATURE_BATCH, "updates")
         layer = self._get_vector_layer(layer_id)
+        deadline = self._make_deadline("update_feature_geometry")
         for i, upd in enumerate(updates):
+            deadline.check()
             self._check_item_keys(
                 upd,
                 ("fid", "geometry_wkt"),
                 required=("fid", "geometry_wkt"),
                 label=f"Update {i}",
             )
-        existing_fids = self._fetch_existing_fids(layer, [upd["fid"] for upd in updates])
+        existing_fids = self._fetch_existing_fids(
+            layer, [upd["fid"] for upd in updates], deadline=deadline
+        )
         geom_map = {}
         warnings = []
         for i, upd in enumerate(updates):
+            deadline.check()
             fid = upd["fid"]
             if fid not in existing_fids:
                 raise CommandError(f"Update {i}: no feature with fid {fid} in layer")
@@ -608,6 +665,7 @@ class FeatureHandlers:
         if geom_map:
             if layer.isEditable():
                 for applied, (fid, geom) in enumerate(geom_map.items()):
+                    deadline.check()
                     if not layer.changeGeometry(fid, geom):
                         raise CommandError(
                             f"Failed to update geometry for fid {fid}; "
@@ -641,11 +699,23 @@ class FeatureHandlers:
         return {"selected": layer.selectedFeatureCount()}
 
     @command
-    def get_selection(self, layer_id, **kwargs):
+    def get_selection(self, layer_id, limit=MAX_SELECTION_FIDS, **kwargs):
+        limit = validate_int_range(limit, "limit", 0, MAX_SELECTION_FIDS)
         layer = self._get_vector_layer(layer_id)
+        count = layer.selectedFeatureCount()
+        deadline = self._make_deadline("get_selection")
+        fids = []
+        truncated = False
+        for fid in layer.selectedFeatureIds():
+            deadline.check()
+            if len(fids) >= limit:
+                truncated = True
+                break
+            fids.append(fid)
         return {
-            "fids": list(layer.selectedFeatureIds()),
-            "count": layer.selectedFeatureCount(),
+            "fids": fids,
+            "count": count,
+            "truncated": truncated,
         }
 
     @command
@@ -1011,8 +1081,10 @@ class FeatureHandlers:
             rows.append({fn: self._convert_attribute(feat[fn]) for fn in fields})
         return {"fields": fields, "rows": rows, "count": len(rows), "truncated": truncated}
 
-    def _identify_in_layer(self, layer, rect, to_ref, pt_geom, tolerance, limit):
+    def _identify_in_layer(self, layer, rect, to_ref, pt_geom, tolerance, limit, deadline=None):
         """(hits, truncated) for *layer* in *rect*, compared in *pt_geom*'s CRS."""
+        if deadline is None:
+            deadline = self._make_deadline("identify_features")
         request = QgsFeatureRequest()
         request.setFilterRect(rect)
         if tolerance == 0 and REQ_EXACT_INTERSECT is not None:
@@ -1020,6 +1092,7 @@ class FeatureHandlers:
         field_names = [f.name() for f in layer.fields()]
         feats = []
         for feat in layer.getFeatures(request):
+            deadline.check()
             geom = feat.geometry()
             if geom.isEmpty():
                 continue
@@ -1052,6 +1125,8 @@ class FeatureHandlers:
 
         The point and tolerance are in *crs* when given, else the project CRS.
         """
+        tolerance = validate_non_negative_finite(tolerance, "tolerance")
+        limit = validate_int_range(limit, "limit", 1, MAX_IDENTIFY_LIMIT)
         project = QgsProject.instance()
         ref_crs = self._parse_crs(crs) if crs else project.crs()
         x, y = self._parse_xy(point, "point")
@@ -1062,9 +1137,11 @@ class FeatureHandlers:
         else:
             targets = [n.layer() for n in project.layerTreeRoot().findLayers() if n.isVisible()]
         prefilter = QgsRectangle(x - tolerance, y - tolerance, x + tolerance, y + tolerance)
+        deadline = self._make_deadline("identify_features")
         results = []
         skipped = []
         for layer in targets:
+            deadline.check()
             if layer is None or layer.type() != LAYER_VECTOR:
                 continue
             # The point and tolerance are in ref_crs; the features are in the
@@ -1090,7 +1167,7 @@ class FeatureHandlers:
                             layer_rect = to_layer.transformBoundingBox(prefilter)
                             to_ref = to_project
                 feats, truncated = self._identify_in_layer(
-                    layer, layer_rect, to_ref, layer_pt, tolerance, limit
+                    layer, layer_rect, to_ref, layer_pt, tolerance, limit, deadline=deadline
                 )
             except QgsCsException:
                 # The point lies outside what the layer's CRS can express; one

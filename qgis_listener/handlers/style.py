@@ -43,7 +43,12 @@ from ..compat import (
     band_statistics,
 )
 from ..errors import CommandError
-from ..limits import MAX_CATEGORIZED_SYMBOLS
+from ..limits import (
+    MAX_CATEGORIZED_SYMBOLS,
+    MAX_STYLE_CLASSES,
+    MIN_STYLE_CLASSES,
+    validate_int_range,
+)
 from ..registry import command
 from ..wire import zip_strict
 
@@ -144,6 +149,7 @@ class StyleHandlers:
 
     @classmethod
     def _style_graduated(cls, layer, field, classes, color_ramp):
+        classes = validate_int_range(classes, "classes", MIN_STYLE_CLASSES, MAX_STYLE_CLASSES)
         cls._field_index(layer, field, "graduated")
         renderer = QgsGraduatedSymbolRenderer(field)
         renderer.setSourceSymbol(cls._default_symbol(layer).clone())
@@ -236,11 +242,13 @@ class StyleHandlers:
         return enhancement
 
     def _raster_pseudocolor(self, provider, check_band, opts):
+        classes = validate_int_range(
+            opts["classes"], "classes", MIN_STYLE_CLASSES, MAX_STYLE_CLASSES
+        )
         band = check_band(opts["band"], "band")
         lo, hi = self._band_range(
             provider, band, opts["min_value"], opts["max_value"], exact_stats=opts["exact_stats"]
         )
-        classes = int(opts["classes"])
         shader_fn = QgsColorRampShader(
             lo,
             hi,
