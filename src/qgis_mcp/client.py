@@ -76,10 +76,14 @@ class QgisMCPClient:
             return False
 
     def disconnect(self):
-        if self.socket:
-            self.socket.close()
-            self.socket = None
-            self._current_timeout = None
+        sock = self.socket
+        self.socket = None
+        self._current_timeout = None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
 
     def is_alive(self) -> bool:
         """Return True if the pooled socket is open and idle (no EOF, error, or residual data).
@@ -119,11 +123,14 @@ class QgisMCPClient:
                 f"Response too large: {n} bytes (max {self._MAX_RESPONSE_SIZE} bytes)",
                 reset_connection=True,
             )
+        sock = self.socket
+        if sock is None:
+            raise ConnectionError("Not connected to server")
         buf = bytearray(n)
         view = memoryview(buf)
         pos = 0
         while pos < n:
-            nbytes = self.socket.recv_into(view[pos:], min(n - pos, RECV_CHUNK_SIZE))
+            nbytes = sock.recv_into(view[pos:], min(n - pos, RECV_CHUNK_SIZE))
             if nbytes == 0:
                 raise ConnectionError("Connection closed")
             pos += nbytes

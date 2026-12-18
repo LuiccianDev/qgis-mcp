@@ -1114,6 +1114,182 @@ async def test_server_lifespan_shutdown_clears_executors_without_hanging_on_stal
 
 
 @pytest.mark.asyncio
+async def test_server_lifespan_force_closes_stalled_tcp_socket_and_disconnects_healthy_instance(
+    clean_pool, monkeypatch
+):
+    """Stalled cached TCP socket is force-closed on shutdown without blocking healthy instances."""
+    stop = threading.Event()
+    request_received = threading.Event()
+    healthy_port, healthy_received = _stub_plugin_server("healthy", stop)
+
+    silent_listener = socket.socket()
+    silent_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    silent_listener.bind(("127.0.0.1", 0))
+    silent_listener.listen(5)
+    silent_listener.settimeout(0.2)
+    stalled_port = silent_listener.getsockname()[1]
+
+    def serve_silent():
+        conns: list[socket.socket] = []
+        try:
+            while not stop.is_set():
+                try:
+                    conn, _ = silent_listener.accept()
+                except TimeoutError:
+                    continue
+                conns.append(conn)
+                conn.settimeout(1.0)
+                with contextlib.suppress(OSError):
+                    header = conn.recv(HEADER_STRUCT.size)
+                    if len(header) == HEADER_STRUCT.size:
+                        size = HEADER_STRUCT.unpack(header)[0]
+                        remaining = size
+                        while remaining > 0:
+                            chunk = conn.recv(remaining)
+                            if not chunk:
+                                break
+                            remaining -= len(chunk)
+                        request_received.set()
+                stop.wait(timeout=15.0)
+        finally:
+            silent_listener.close()
+            for conn in conns:
+                with contextlib.suppress(OSError):
+                    conn.close()
+
+    silent_thread = threading.Thread(target=serve_silent, daemon=True)
+    silent_thread.start()
+    monkeypatch.setattr(srv, "_SHUTDOWN_DISCONNECT_TIMEOUT", 0.15)
+
+    try:
+        with patch.dict(
+            os.environ,
+            {
+                "QGIS_MCP_INSTANCES": (
+                    f"stalled=127.0.0.1:{stalled_port},healthy=127.0.0.1:{healthy_port}"
+                )
+            },
+            clear=True,
+        ):
+            t_exit_start = 0.0
+            async with srv.server_lifespan(srv.mcp):
+                # Start stalled call first so "stalled" sits ahead of "healthy" in _qgis_connections.
+                stalled_task = asyncio.create_task(
+                    srv._send("ping", instance="stalled", timeout=10, retries=1)
+                )
+                assert await asyncio.to_thread(request_received.wait, 5.0)
+
+                healthy_res = await srv._send("ping", instance="healthy", timeout=5, retries=1)
+                assert healthy_res["served_by"] == "healthy"
+                assert healthy_received
+
+                stalled_conn = srv._qgis_connections["stalled"]
+                healthy_conn = srv._qgis_connections["healthy"]
+                worker_fut = srv._get_inflight_workers()["stalled"]
+                assert not worker_fut.done()
+
+                stalled_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await stalled_task
+
+                t_exit_start = time.perf_counter()
+
+            shutdown_elapsed = time.perf_counter() - t_exit_start
+            assert shutdown_elapsed < 1.0, (
+                f"lifespan shutdown stalled for {shutdown_elapsed:.2f}s on stalled TCP socket"
+            )
+            assert srv._qgis_connections == {}
+            assert srv._instance_executors == {}
+            assert healthy_conn.socket is None
+            assert stalled_conn.socket is None
+
+            # Force-closing the stalled socket must unblock the worker thread promptly.
+            with pytest.raises(ConnectionError):
+                await asyncio.wait_for(asyncio.shield(worker_fut), timeout=1.0)
+            stalled_lock = srv._get_instance_lock("stalled")
+            assert stalled_lock.acquire(blocking=False)
+            stalled_lock.release()
+    finally:
+        stop.set()
+        silent_thread.join(timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_server_lifespan_parallel_disconnect_and_async_lock_timeout_fallback(
+    clean_pool, monkeypatch
+):
+    """Healthy instances disconnect in parallel while a held async lock falls back to force-close."""
+    monkeypatch.setattr(srv, "_SHUTDOWN_DISCONNECT_TIMEOUT", 0.2)
+
+    disconnect_times: dict[str, float] = {}
+    t_exit_start = 0.0
+
+    def make_client(name: str) -> MagicMock:
+        client = MagicMock(spec=QgisMCPClient)
+        client.socket = MagicMock()
+        client.disconnect.side_effect = lambda: disconnect_times.__setitem__(
+            name, time.perf_counter() - t_exit_start
+        )
+        return client
+
+    stalled_client = make_client("stalled")
+    healthy_client = make_client("healthy")
+    monkeypatch.setitem(srv._qgis_connections, "stalled", stalled_client)
+    monkeypatch.setitem(srv._qgis_connections, "healthy", healthy_client)
+
+    async_lock = srv._get_async_instance_lock("stalled")
+    await async_lock.acquire()
+    try:
+        async with srv.server_lifespan(srv.mcp):
+            t_exit_start = time.perf_counter()
+
+        total_elapsed = time.perf_counter() - t_exit_start
+        assert total_elapsed < 1.0
+        assert srv._qgis_connections == {}
+        assert srv._instance_executors == {}
+        assert "healthy" in disconnect_times
+        assert "stalled" in disconnect_times
+        # Healthy instance disconnects immediately rather than waiting for stalled's timeout.
+        assert disconnect_times["healthy"] < 0.1
+        assert disconnect_times["stalled"] >= 0.15
+    finally:
+        async_lock.release()
+
+
+def test_client_disconnect_is_idempotent_and_shuts_down_before_close():
+    """QgisMCPClient.disconnect shuts down before closing, suppresses OSError, and is idempotent."""
+    client = QgisMCPClient()
+    events: list[str] = []
+
+    sock = MagicMock()
+    sock.shutdown.side_effect = lambda how: events.append(f"shutdown:{how}")
+    sock.close.side_effect = lambda: events.append("close")
+    client.socket = sock
+    client._current_timeout = 30
+
+    client.disconnect()
+    assert client.socket is None
+    assert client._current_timeout is None
+    assert events == [f"shutdown:{socket.SHUT_RDWR}", "close"]
+
+    # Second call is a no-op.
+    client.disconnect()
+    assert events == [f"shutdown:{socket.SHUT_RDWR}", "close"]
+
+    # OSError from shutdown (e.g. ENOTCONN) does not prevent close().
+    sock2 = MagicMock()
+    sock2.shutdown.side_effect = OSError("not connected")
+    client.socket = sock2
+    client.disconnect()
+    sock2.close.assert_called_once()
+    assert client.socket is None
+
+    # _recv_exact raises ConnectionError when socket is None.
+    with pytest.raises(ConnectionError, match="Not connected"):
+        client._recv_exact(4)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("concurrency", [4, 8])
 async def test_concurrent_cold_start_coalesces_reconnect_attempts(
     cold_start, clean_pool, concurrency
