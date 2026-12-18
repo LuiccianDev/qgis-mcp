@@ -17,10 +17,10 @@ Connect [QGIS](https://qgis.org/) to any AI agent that speaks the [Model Context
 ## Architecture
 
 ```text
-AI Agent  ←→  MCP Server (FastMCP)  ←→  TCP Socket  ←→  QGIS Plugin (QTimer)  ←→  PyQGIS API
+AI Agent  ←→  MCP Server (FastMCP)  ←→  TCP Socket  ←→  QGIS Plugin (QSocketNotifier)  ←→  PyQGIS API
 ```
 
-1. **QGIS Plugin** (`qgis_listener/`, **GPL-2.0-or-later**) — Runs inside QGIS as a non-blocking TCP socket server (`QTimer` loop) processing JSON commands on the main thread.
+1. **QGIS Plugin** (`qgis_listener/`, **GPL-2.0-or-later**) — Runs inside QGIS as a non-blocking TCP socket server (`QSocketNotifier` readiness I/O with 25 ms `QTimer` fallback) processing JSON commands on the main thread.
 2. **MCP Server** (`src/qgis_mcp/`, **Apache-2.0**) — Standalone Python process exposing QGIS operations via [FastMCP](https://gofastmcp.com/) (installable via [`luiccian-qgis-mcp`](https://pypi.org/project/luiccian-qgis-mcp/) on PyPI or from source).
 
 ---
@@ -39,7 +39,7 @@ You can install **only the QGIS plugin** without cloning the repository or alter
 - **Build locally from source:**
   ```bash
   uv run --no-sync python scripts/build_plugin_zip.py
-  # Creates: dist/qgis_listener_v0-1-1.zip
+  # Creates: dist/qgis_listener_v0-2-0.zip
   ```
 
 #### B. Install the plugin in QGIS
@@ -54,7 +54,7 @@ You can install **only the QGIS plugin** without cloning the repository or alter
   python install.py --plugin-only --from-zip
 
   # Or install a specific ZIP archive into a specific QGIS profile
-  python install.py --plugin-only --from-zip dist/qgis_listener_v0-1-1.zip --profile default
+  python install.py --plugin-only --from-zip dist/qgis_listener_v0-2-0.zip --profile default
   ```
 
 ### 2. Connect your AI agent (Antigravity / Claude / Manual)
@@ -209,7 +209,7 @@ You can also open `Plugins` > `Luiccian QGIS Listener` > **MCP Setup Configurato
 
 </details>
 
-For a full setup guide, troubleshooting steps, and compound-tool mode configuration see [`docs/agent-integration.md`](docs/agent-integration.md).
+For a full setup guide, troubleshooting steps, and compound-tool mode configuration see [`docs/agent-integration.md`](https://github.com/LuiccianDev/qgis-mcp/blob/master/docs/agent-integration.md).
 
 ---
 
@@ -356,6 +356,7 @@ Groups: `system`, `project`, `layer`, `features`, `selection`, `style`, `canvas`
 | `QGIS_MCP_LOG_LEVEL` | `INFO` | File log level |
 | `QGIS_MCP_TOOL_MODE` | `granular` | `granular` (128 tools) or `compound` (27 grouped) |
 | `QGIS_MCP_AUTO_CONFIRM` | on | Confirmation elicitation on destructive tools (`execute_code`, `remove_layer`, `delete_features`, ...) is skipped by default. Set to `0`/`false`/`no`/`off` to elicit anyway. |
+| `QGIS_MCP_ALLOW_LOCAL_URLS` | off | Set to `1`/`true`/`yes`/`on` to allow `add_web_layer` to target loopback or RFC 1918 private hosts (e.g. local GeoServer/tile server). Link-local metadata and reserved IP ranges stay blocked. |
 
 ### Token and authentication
 
@@ -448,7 +449,7 @@ uv run --no-sync pytest tests/test_qgis_live.py -v
 
 Luiccian QGIS MCP is developed and maintained by **LuiccianDev** under a **dual-license** structure matching its two-process architecture:
 
-- **MCP server** (`src/qgis_mcp/`) — [Apache License 2.0](LICENSE) (`Apache-2.0`). Runs as a standalone Python process and communicates with QGIS strictly over TCP/JSON.
-- **QGIS plugin** (`qgis_listener/`) — [GNU GPL v2 or later](qgis_listener/LICENSE) (`GPL-2.0-or-later`), required for in-process integration with QGIS and PyQGIS.
+- **MCP server** (`src/qgis_mcp/`) — [Apache License 2.0](https://github.com/LuiccianDev/qgis-mcp/blob/master/LICENSE) (`Apache-2.0`). Runs as a standalone Python process and communicates with QGIS strictly over TCP/JSON.
+- **QGIS plugin** (`qgis_listener/`) — [GNU GPL v2 or later](https://github.com/LuiccianDev/qgis-mcp/blob/master/qgis_listener/LICENSE) (`GPL-2.0-or-later`), required for in-process integration with QGIS and PyQGIS.
 
-See [`NOTICE`](NOTICE) for copyright and trademark details.
+See [`NOTICE`](https://github.com/LuiccianDev/qgis-mcp/blob/master/NOTICE) for copyright and trademark details.

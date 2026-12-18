@@ -9,8 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Planned
 - Expand live integration tests coverage
-- Add input validation improvements for MCP tools
 - Consider publishing to QGIS Plugin Repository
+
+## [0.2.0] - 2026-12-17
+
+### Added
+- Shared `ResponsiveFeedback` and configurable `timeout` parameter on `raster_calculator` and `export_atlas` (granular and compound tools).
+- `QGIS_MCP_ALLOW_LOCAL_URLS` environment variable to opt in to loopback/private hosts in `add_web_layer` while keeping link-local metadata and reserved IP ranges blocked.
+- Authoritative resource caps (`qgis_listener/limits.py`), cooperative main-thread `CooperativeDeadline` budgets, and bounded `batch` execution (`MAX_BATCH_COMMANDS = 100`, `BATCH_TIME_BUDGET`, and fair round-robin tick draining with `MAX_FRAMES_PER_TICK = 16`).
+- Shared `validate_batch_commands` enforcement across granular and compound `batch` commands (including `set_canvas_scale` rotation checks).
+
+### Performance
+- Replaced fixed 25 ms `QTimer` polling in `qgis_listener` with event-driven `QSocketNotifier` readiness I/O (retaining automatic `QTimer` fallback).
+- Added fast-path finite JSON response encoding (`allow_nan=False`), deferred JSON serialization for cached MCP resources, and byte-bounded session journaling without per-dispatch deep copies.
+- Optimized vector, raster, and instance discovery paths: single-scan field statistics, `no_geometry` feature filtering, bounded off-thread DNS checks, exact-stats forwarding, and expression-filtered raster calculator entries.
+
+### Security
+- Blocked internal/metadata URLs in `add_web_layer` and `add_layout_picture` (SSRF hardening), allowlisted local layer providers while rejecting encoded `authcfg` parameters, blocked sensitive credential keys in `get_setting`/`set_setting`, and redacted URIs/secrets in the session journal.
+- Gated high-risk Processing algorithms (SQL execution, DB import/export, file downloader) behind explicit confirmation and `BATCH_BLOCKED_COMMANDS`.
+- Hardened `token_store` writes with exclusive temporary files and strict permissions, and filtered `client_root` paths in `QgisMCPServer._fix_command`.
+
+### Fixed
+- Eliminated thread-pool/lock stalls and shutdown hangs via per-instance `asyncio.Lock` serialization, singleflight reconnect coalescing, per-instance executors, bounded parallel `server_lifespan` teardown with `SHUT_RDWR` force-close fallback, and pre-send socket liveness probing (`is_alive`).
+- Aligned 10 MB inbound / 64 MB outbound wire caps, typed non-retryable `ProtocolError`/`SerializationError` handling, and enforced strict JSON finite-float validation across client, Pydantic schemas, wire parser, and plugin handlers.
+- Added reference-counted background credential suppression (`acquire_credential_lease`) and complete cleanup of temporary layers, leases, and untouched output file timestamps in background Processing jobs and server shutdown.
+- Hardened validate-before-mutate ordering and input validation across `qgis_listener/handlers/` (`QgsCsException` handling, geometryless layer guards, atomic rollback in `field_calculator`, layout/style/layer bounds, and `execute_code` exit handling).
+- Updated GitHub Actions workflows to pin all third-party actions by full 40-character commit SHA with strict SemVer input validation.
 
 ## [0.1.1] - 2026-11-15
 

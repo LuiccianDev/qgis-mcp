@@ -13,7 +13,7 @@ qgis_listener/               # the QGIS plugin (installed from a ZIP; the server
                              # features, style, canvas, processing, layout, connections, base
   configurator.py            # MCP-client setup dialog + the token's Security group
   token_store.py             # shared token file (byte-identical copy under src/)
-  wire.py errors.py registry.py constants.py compat.py
+  wire.py errors.py registry.py constants.py compat.py limits.py credentials.py
 src/qgis_mcp/       # the published package: MCP server, ServerContext, OOP toolsets, Pydantic schemas, socket client
   tools/                     # BaseToolset + ServerContext (base.py) and domain Toolset classes
   validation.py              # Pydantic BaseModel schemas & validate_params helper
