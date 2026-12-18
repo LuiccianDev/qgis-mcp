@@ -2017,3 +2017,25 @@ async def test_batch_commands_enforces_limit_type_safety_and_param_models(mock_c
             await srv.batch_commands(make_ctx(), [bad])
 
     mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_expression_tools_fail_fast_on_blocked_functions(mock_connection):
+    ctx = make_ctx()
+    expr = "env('QGIS_MCP_TEST_MARKER')"
+
+    with pytest.raises(ToolError, match="not allowed"):
+        await srv.evaluate_expression(ctx, expression=expr)
+
+    with pytest.raises(ToolError, match="not allowed"):
+        await srv.get_layer_features(ctx, layer_id="L1", expression=expr)
+
+    with pytest.raises(ToolError, match="not allowed"):
+        await srv.field_calculator(ctx, layer_id="L1", field_name="x", expression=expr)
+
+    with pytest.raises(ToolError, match="evaluate_expression"):
+        await srv.batch_commands(
+            ctx, [{"type": "evaluate_expression", "params": {"expression": expr}}]
+        )
+
+    mock_connection.send_command.assert_not_called()

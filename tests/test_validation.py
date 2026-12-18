@@ -869,3 +869,78 @@ class TestLocalLayerPathValidation:
                 type="add_vector_layer",
                 params={"path": None},
             )
+
+
+class TestExpressionSafetyValidation:
+    """Tests for lightweight Pydantic expression function denylist."""
+
+    @pytest.mark.parametrize(
+        "blocked_expr",
+        [
+            "env('QGIS_MCP_TEST_MARKER')",
+            "ENV('QGIS_MCP_TEST_MARKER')",
+            "env ('QGIS_MCP_TEST_MARKER')",
+            "eval(\"env('QGIS_MCP_TEST_MARKER')\")",
+            "eval_template(\"[% env('QGIS_MCP_TEST_MARKER') %]\")",
+            "file_exists('/etc/passwd')",
+            "file_size('/etc/passwd')",
+            "is_file('/etc/passwd')",
+            "is_directory('/etc')",
+            "file_is_readable('/etc/passwd')",
+            "file_is_writable('/tmp')",
+            "concat('x', env('VAR'))",
+            "CASE WHEN pop > 0 THEN env('VAR') ELSE 'ok' END",
+        ],
+    )
+    def test_blocked_expressions_rejected_across_models_and_batch(self, blocked_expr):
+        from qgis_mcp.validation import (
+            COMMAND_PARAM_MODELS,
+            EvaluateExpressionParams,
+            validate_batch_commands,
+        )
+
+        assert COMMAND_PARAM_MODELS["evaluate_expression"] is EvaluateExpressionParams
+
+        with pytest.raises(ValidationError, match="not allowed"):
+            EvaluateExpressionParams(expression=blocked_expr)
+        with pytest.raises(ValidationError, match="not allowed"):
+            FieldCalculatorParams(layer_id="L1", expression=blocked_expr)
+        with pytest.raises(ValidationError, match="not allowed"):
+            FeatureQueryParams(expression=blocked_expr)
+        with pytest.raises(ToolError, match="evaluate_expression"):
+            validate_batch_commands(
+                [{"type": "evaluate_expression", "params": {"expression": blocked_expr}}]
+            )
+        with pytest.raises(ToolError, match="get_layer_features"):
+            validate_batch_commands(
+                [
+                    {
+                        "type": "get_layer_features",
+                        "params": {"layer_id": "L1", "expression": blocked_expr},
+                    }
+                ]
+            )
+
+    @pytest.mark.parametrize(
+        "safe_expr",
+        [
+            "1 + 41",
+            "$area",
+            "now()",
+            "aggregate('cities', 'sum', 'population')",
+            'length("name")',
+            "file_name('/tmp/data.gpkg')",
+            "file_base_name('/tmp/data.gpkg')",
+            "file_suffix('/tmp/data.gpkg')",
+            "file_path('/tmp/data.gpkg')",
+            "\"note\" = 'call env(1)'",
+        ],
+    )
+    def test_benign_expressions_allowed(self, safe_expr):
+        from qgis_mcp.validation import EvaluateExpressionParams, validate_batch_commands
+
+        assert EvaluateExpressionParams(expression=safe_expr).expression == safe_expr
+        assert FieldCalculatorParams(layer_id="L1", expression=safe_expr).expression == safe_expr
+        assert FeatureQueryParams(expression=safe_expr).expression == safe_expr
+        batch = [{"type": "evaluate_expression", "params": {"expression": safe_expr}}]
+        assert validate_batch_commands(batch) == batch

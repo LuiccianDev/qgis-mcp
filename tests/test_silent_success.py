@@ -163,6 +163,7 @@ def test_validate_expression_is_invalid_when_the_column_check_fails(
     expr.hasParserError.return_value = False
     expr.hasEvalError.return_value = True
     expr.evalErrorString.return_value = "Field 'nmae' not found"
+    expr.rootNode.return_value = object()
     monkeypatch.setattr(plugin_handlers.features, "QgsExpression", lambda text: expr)
 
     result = server.validate_expression('"nmae" = 1', layer_id="lid")

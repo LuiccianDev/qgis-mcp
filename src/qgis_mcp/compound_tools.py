@@ -33,6 +33,7 @@ from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
     AddRasterLayerParams,
     AddVectorLayerParams,
+    EvaluateExpressionParams,
     FeatureQueryParams,
     LayerPaginationParams,
     PostgreSQLConnectionParams,
@@ -531,7 +532,12 @@ class CompoundToolset:
                 and (refusal := feature_limit_error(limit))
             ):
                 raise ToolError(refusal)
-            v = validate_params(FeatureQueryParams, limit=limit, offset=kwargs.get("offset", 0))
+            v = validate_params(
+                FeatureQueryParams,
+                limit=limit,
+                offset=kwargs.get("offset", 0),
+                expression=kwargs.get("expression"),
+            )
             payload = {
                 "layer_id": kwargs["layer_id"],
                 "limit": v.limit,
@@ -1419,13 +1425,23 @@ class CompoundToolset:
             return await _dispatch("settings", settings_actions, ctx, action, params)
 
     def _register_query_tools(self) -> None:
+        async def expression_evaluate(ctx, kwargs):
+            picked = _picked(kwargs, ("expression",), ("layer_id",))
+            validated = validate_params(
+                EvaluateExpressionParams,
+                expression=picked["expression"],
+                layer_id=picked.get("layer_id"),
+            )
+            payload: dict[str, Any] = {"expression": validated.expression}
+            if validated.layer_id is not None:
+                payload["layer_id"] = validated.layer_id
+            return await self._send("evaluate_expression", payload)
+
         expression_actions: dict[str, _Action] = {
             "validate": lambda ctx, kwargs: self._send(
                 "validate_expression", _picked(kwargs, ("expression",), ("layer_id",))
             ),
-            "evaluate": lambda ctx, kwargs: self._send(
-                "evaluate_expression", _picked(kwargs, ("expression",), ("layer_id",))
-            ),
+            "evaluate": expression_evaluate,
         }
 
         @self.mcp.tool(

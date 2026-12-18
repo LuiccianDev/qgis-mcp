@@ -34,11 +34,71 @@ def validate_params[T: BaseModel](model_cls: type[T], **data: Any) -> T:
         raise ToolError(str(exc)) from exc
 
 
+BLOCKED_EXPRESSION_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "env",
+        "eval",
+        "eval_template",
+        "file_exists",
+        "file_size",
+        "is_file",
+        "is_directory",
+        "file_is_readable",
+        "file_is_writable",
+    }
+)
+
+_SINGLE_QUOTED_STRING_RE = re.compile(r"'(?:''|[^'])*'")
+_BLOCKED_EXPRESSION_FN_RE = re.compile(
+    r"(?<![\w])("
+    + "|".join(sorted(BLOCKED_EXPRESSION_FUNCTIONS, key=len, reverse=True))
+    + r")\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _validate_expression_safety(expression: str) -> str:
+    """Reject expressions invoking blocked environment/filesystem/eval functions.
+
+    Lightweight fail-fast check before the socket call; the plugin's AST walk
+    in ``HandlerBase._check_safe_expression`` remains authoritative.
+    """
+    scrubbed = _SINGLE_QUOTED_STRING_RE.sub("''", expression)
+    match = _BLOCKED_EXPRESSION_FN_RE.search(scrubbed)
+    if match:
+        fn_name = match.group(1)
+        raise ValueError(f"Function '{fn_name}' is not allowed in expressions")
+    return expression
+
+
+class EvaluateExpressionParams(BaseModel):
+    """Validation for evaluate_expression parameters."""
+
+    expression: str = Field(min_length=1, description="QGIS expression")
+    layer_id: str | None = Field(default=None, description="Optional layer ID for layer scope")
+
+    @field_validator("expression")
+    @classmethod
+    def expression_safe(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("expression must not be empty")
+        return _validate_expression_safety(stripped)
+
+
 class FeatureQueryParams(BaseModel):
     """Validation for get_layer_features parameters."""
 
     limit: int = Field(default=10, ge=1, le=50, description="Max features to return (1-50)")
     offset: int = Field(default=0, ge=0, description="Number of features to skip")
+    expression: str | None = Field(default=None, description="Optional QGIS filter expression")
+
+    @field_validator("expression")
+    @classmethod
+    def expression_safe(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_expression_safety(v)
 
 
 class ProcessingParams(BaseModel):
@@ -228,7 +288,7 @@ class FieldCalculatorParams(BaseModel):
         stripped = v.strip()
         if not stripped:
             raise ValueError("expression must not be empty")
-        return stripped
+        return _validate_expression_safety(stripped)
 
 
 class LayerPaginationParams(BaseModel):
@@ -573,6 +633,7 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "add_vector_layer": AddVectorLayerParams,
     "create_memory_layer": MemoryLayerParams,
     "create_postgresql_connection": PostgreSQLConnectionParams,
+    "evaluate_expression": EvaluateExpressionParams,
     "execute_processing": ProcessingParams,
     "execute_processing_batch": ProcessingParams,
     "export_layout": LayoutExportParams,

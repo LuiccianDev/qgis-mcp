@@ -182,3 +182,49 @@ def test_layout_handlers_reject_non_string_format_and_orientation(
 
     with pytest.raises(CommandError, match="format must be a string"):
         server.export_atlas("Map1", "/tmp/atlas.pdf", format=bad_value)
+
+
+@pytest.mark.parametrize(
+    "expr_kwarg",
+    ["page_name_expression", "filter_expression", "sort_expression"],
+)
+def test_configure_atlas_rejects_blocked_expression_functions(
+    atlas_env, plugin_handlers, monkeypatch, expr_kwarg
+):
+    server, atlas, _ = atlas_env
+    layer = MagicMock()
+    monkeypatch.setattr(server, "_get_vector_layer", lambda lid: layer)
+
+    fn_node_cls = plugin_handlers.base.QgsExpressionNodeFunction
+
+    class _EnvNode(fn_node_cls):
+        def fnIndex(self):
+            return 0
+
+    class _EnvFn:
+        def name(self):
+            return "env"
+
+    class _EnvExpr:
+        def __init__(self, _text):
+            pass
+
+        @classmethod
+        def Functions(cls):
+            return [_EnvFn()]
+
+        def hasParserError(self):
+            return False
+
+        def rootNode(self):
+            return _EnvNode()
+
+    monkeypatch.setattr(plugin_handlers.base, "QgsExpression", _EnvExpr)
+
+    with pytest.raises(plugin_handlers.layout.CommandError, match="env"):
+        server.configure_atlas("Map1", "cov_layer", **{expr_kwarg: "env('QGIS_MCP_TEST_MARKER')"})
+
+    atlas.setEnabled.assert_not_called()
+    atlas.setPageNameExpression.assert_not_called()
+    atlas.setFilterExpression.assert_not_called()
+    atlas.setSortExpression.assert_not_called()
