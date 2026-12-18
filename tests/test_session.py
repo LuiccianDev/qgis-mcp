@@ -1021,14 +1021,92 @@ def test_add_web_layer_blocks_internal_metadata_and_credential_urls(
         ("wms", "layers=foo&url=http://169.254.169.254/latest/meta-data/marker"),
         ("wms", "layers=foo&url='http://127.0.0.1:8080/geoserver/wms'"),
         ("wfs", "typename='ns:layer' url='http://[::ffff:169.254.169.254]/wfs'"),
+        ("wms", "%75rl=http://127.0.0.1:9/marker"),
+        ("wms", "url=https://93.184.216.34/wms&%75rl=http://127.0.0.1:9/marker"),
+        ("wms", "url=https://93.184.216.34/wms&%2575rl=http://127.0.0.1:9/marker"),
+        ("wms", "url=https://93.184.216.34/wms&url%3Dhttp://127.0.0.1:9/marker"),
+        ("wms", "url=https://93.184.216.34/wms&url%253Dhttp://127.0.0.1:9/marker"),
+        ("wms", "%74ype=xyz&url=https://93.184.216.34/tiles"),
+        ("wms", "type=%78yz&url=https://93.184.216.34/tiles"),
+        ("wms", "type%3Dxyz&url=https://93.184.216.34/tiles"),
+        ("wms", "%2574ype=xyz&url=https://93.184.216.34/tiles"),
+        (
+            "wms",
+            "url=https://93.184.216.34/wms&%75rl=http://169.254.169.254/latest/meta-data/",
+        ),
+        (
+            "wms",
+            "url=https://93.184.216.34/wms&%75rl=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+        ),
+        (
+            "wms",
+            "layers=foo&url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+        ),
+        ("wfs", "typename='ns:layer' %75rl='http://127.0.0.1:9/wfs'"),
+        ("wfs", "url='https://93.184.216.34/wfs' %2575rl='http://169.254.169.254/wfs'"),
+        ("wfs", "typename='ns:layer' url%3D'http://169.254.169.254/wfs'"),
     ],
 )
 def test_add_web_layer_blocks_embedded_internal_url_params(
     server, plugin_handlers, monkeypatch, service, bad_uri
 ):
     monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    raster_ctor = MagicMock()
+    vector_ctor = MagicMock()
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", vector_ctor)
+    _, provider, default_name, prefix = server._WEB_SERVICES[service]
+    ctor = raster_ctor if service == "wms" else vector_ctor
+    monkeypatch.setitem(server._WEB_SERVICES, service, (ctor, provider, default_name, prefix))
+
     with pytest.raises(plugin_handlers.layers.CommandError):
         server.add_web_layer(url=bad_uri, service=service)
+
+    raster_ctor.assert_not_called()
+    vector_ctor.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("service", "valid_uri"),
+    [
+        (
+            "wms",
+            "layers=roads&format=image/png&url=https://93.184.216.34/wms?version=1.3.0%26service=WMS%3Fextra=1",
+        ),
+        (
+            "wfs",
+            "typename='ns:roads' url='https://93.184.216.34/wfs?service=WFS'",
+        ),
+    ],
+)
+def test_add_web_layer_allows_valid_encoded_query_params_and_quoted_wfs_urls(
+    server, plugin_handlers, monkeypatch, service, valid_uri
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    fake_layer = MagicMock()
+    fake_layer.isValid.return_value = True
+    fake_layer.id.return_value = f"{service}_1"
+    fake_layer.name.return_value = "Public Layer"
+    fake_layer.type.return_value = (
+        plugin_handlers.layers.LAYER_RASTER
+        if service == "wms"
+        else plugin_handlers.layers.LAYER_VECTOR
+    )
+    fake_layer.crs.return_value.authid.return_value = "EPSG:4326"
+    _, provider, default_name, prefix = server._WEB_SERVICES[service]
+    monkeypatch.setitem(
+        server._WEB_SERVICES,
+        service,
+        (lambda *a, **kw: fake_layer, provider, default_name, prefix),
+    )
+    monkeypatch.setattr(
+        plugin_handlers.layers,
+        "QgsProject",
+        MagicMock(**{"instance.return_value": MagicMock()}),
+    )
+
+    result = server.add_web_layer(url=valid_uri, service=service)
+    assert result["id"] == f"{service}_1"
 
 
 @pytest.mark.parametrize(

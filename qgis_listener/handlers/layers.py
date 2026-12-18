@@ -12,7 +12,7 @@ import re
 import tempfile
 import time
 from typing import ClassVar
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
 from qgis.core import (
     QgsLayerTreeGroup,
@@ -744,6 +744,47 @@ class LayerHandlers:
         "wfs": "srsname='{crs}' ",
     }
     _WEB_FIXED_CRS = "EPSG:3857"
+    _WEB_TYPE_XYZ_RE: ClassVar[re.Pattern] = re.compile(
+        r"(?:^|[&\s])type\s*=\s*['\"]?xyz\b", re.IGNORECASE
+    )
+    _WEB_URL_PARAM_RE: ClassVar[re.Pattern] = re.compile(
+        r"(?:^|[&\s])url\s*=\s*('[^']*'|\"[^\"]*\"|[^\s&]+)", re.IGNORECASE
+    )
+
+    @classmethod
+    def _add_url_target(cls, targets, seen, raw_value):
+        cleaned = raw_value.strip().strip("'\"")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            targets.append(cleaned)
+        for decoded in cls._iter_unquoted(cleaned):
+            if decoded not in seen and cls._URI_SCHEME_RE.search(decoded):
+                seen.add(decoded)
+                targets.append(decoded)
+
+    @classmethod
+    def _inspect_wms_pairs(cls, candidate, targets, seen):
+        for raw_key, raw_val in parse_qsl(candidate, keep_blank_values=True):
+            decoded_keys = {k.strip().lower() for k in cls._iter_unquoted(raw_key)}
+            if "type" in decoded_keys and any(
+                v.strip().strip("'\"").lower() == "xyz" for v in cls._iter_unquoted(raw_val)
+            ):
+                raise CommandError("Use service='xyz' for XYZ tile layers")
+            if "url" in decoded_keys:
+                cls._add_url_target(targets, seen, raw_val)
+
+    @classmethod
+    def _extract_web_url_targets(cls, service, url):
+        targets = []
+        seen = set()
+        for candidate in cls._iter_unquoted(url):
+            if service == "wms":
+                if cls._WEB_TYPE_XYZ_RE.search(candidate):
+                    raise CommandError("Use service='xyz' for XYZ tile layers")
+                cls._inspect_wms_pairs(candidate, targets, seen)
+            for match in cls._WEB_URL_PARAM_RE.findall(candidate):
+                cls._add_url_target(targets, seen, match)
+        return targets
 
     @classmethod
     def _validate_web_source(cls, service, url):
@@ -761,14 +802,12 @@ class LayerHandlers:
                     "XYZ tile URL must not contain raw '&' (URL-encode query parameters as %26)"
                 )
             return
-        if service == "wms" and re.search(r"(^|[&\s])type\s*=\s*xyz\b", url, re.IGNORECASE):
-            raise CommandError("Use service='xyz' for XYZ tile layers")
-        url_params = re.findall(r"(?:^|[&\s])url\s*=\s*('[^']*'|\"[^\"]*\"|[^\s&]+)", url, re.I)
-        if not url_params:
+
+        targets = cls._extract_web_url_targets(service, url)
+        if not targets:
             cls._validate_http_url(url)
             return
 
-        targets = [raw.strip("'\"") for raw in url_params]
         distinct_hosts = set()
         for target in targets:
             hostname, port, _ = cls._parse_http_url(target)
