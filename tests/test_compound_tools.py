@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from conftest import COMPOUND_TOOL_COUNT, make_ctx
-from mcp_compat import connect, schema
+from mcp_compat import connect, is_error, schema
 from qgis_mcp.compound_tools import FastMCP, register_compound_tools
 from qgis_mcp.server import ToolError
 
@@ -136,6 +136,20 @@ async def test_compound_field_and_analysis_dispatch():
         cmd, params = send.call_args[0][:2]
         assert cmd == "run_model"
         assert params == {"model": "model:x", "parameters": {}}
+
+        send.reset_mock()
+        for bad_model in (
+            r"\\127.0.0.1\share\canary.model3",
+            "//127.0.0.1/share/canary.model3",
+            "http://127.0.0.1:1/canary.model3",
+            "%5c%5c127.0.0.1%5cshare%5ccanary.model3",
+            "/tmp/bad\n.model3",
+        ):
+            res = await client.call_tool(
+                "processing", {"action": "run_model", "params": {"model": bad_model}}
+            )
+            assert is_error(res) is True
+        send.assert_not_called()
 
 
 def test_compound_mode_refuses_multiple_instances():

@@ -37,6 +37,7 @@ from qgis_mcp.validation import (
     LayerPaginationParams,
     PostgreSQLConnectionParams,
     RenderMapParams,
+    RunModelParams,
     SettingKeyParams,
     validate_batch_commands,
     validate_params,
@@ -1107,6 +1108,12 @@ class CompoundToolset:
 
     async def _processing_run_model(self, ctx: Context, kwargs: dict[str, Any]) -> dict[str, Any]:
         model = kwargs["model"]
+        validate_params(
+            RunModelParams,
+            model=model,
+            parameters=kwargs.get("parameters"),
+            ellipsoid=kwargs.get("ellipsoid"),
+        )
         if not await self._confirm_destructive(
             ctx,
             f"Run processing model '{model}'? Models can execute multiple processing steps.",

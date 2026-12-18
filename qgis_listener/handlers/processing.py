@@ -1,11 +1,13 @@
 """Handlers for the QGIS Processing framework: algorithms, models, analysis."""
 
 import contextlib
+import html
 import math
 import os
 import re
 import time
 from typing import ClassVar
+from urllib.parse import unquote, urlsplit
 
 from qgis.core import (
     QgsApplication,
@@ -1220,16 +1222,81 @@ class ProcessingHandlers:
                 models.append({"id": alg.id(), "name": alg.displayName(), "group": alg.group()})
         return {"models": models, "count": len(models)}
 
+    _MAX_UNQUOTE_PASSES: ClassVar[int] = 5
+    _CONTROL_CHARS_RE: ClassVar[re.Pattern] = re.compile(r"[\x00-\x1f]")
+    _VSI_PREFIX_RE: ClassVar[re.Pattern] = re.compile(r"^/vsi[a-z0-9_]*(?:/|$)", re.IGNORECASE)
+    _URI_SCHEME_RE: ClassVar[re.Pattern] = re.compile(
+        r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]{1,})://", re.IGNORECASE
+    )
+
+    @classmethod
+    def _iter_unquoted(cls, value):
+        """Yield *value* and up to ``_MAX_UNQUOTE_PASSES`` percent/entity-decoded forms."""
+        current = value
+        yield current
+        for _ in range(cls._MAX_UNQUOTE_PASSES):
+            decoded = html.unescape(unquote(current))
+            if decoded == current:
+                break
+            current = decoded
+            yield current
+
+    @classmethod
+    def _validate_model_path_syntax(cls, path):
+        """Reject empty, control-char, UNC, remote URI, and /vsi* .model3 paths."""
+        if not isinstance(path, str) or not path.strip():
+            raise CommandError("Invalid model path")
+        if cls._CONTROL_CHARS_RE.search(path):
+            raise CommandError("Model path must not contain control characters")
+        for candidate in cls._iter_unquoted(path):
+            if cls._CONTROL_CHARS_RE.search(candidate):
+                raise CommandError("Model path must not contain control characters")
+            normalized = candidate.strip().replace("\\", "/")
+            if normalized.startswith("//"):
+                raise CommandError(
+                    "UNC or network share paths are not allowed for .model3 model files"
+                )
+            if cls._VSI_PREFIX_RE.match(normalized):
+                raise CommandError(
+                    "Virtual filesystem (/vsi*) paths are not allowed for .model3 model files"
+                )
+            parsed = urlsplit(normalized)
+            # Single-letter schemes are Windows drive prefixes (e.g. C:\models\flow.model3).
+            if (
+                len(parsed.scheme) > 1
+                or (not parsed.scheme and parsed.netloc)
+                or cls._URI_SCHEME_RE.search(normalized)
+            ):
+                raise CommandError("Model path must be a local file path, not a remote URL or URI")
+        return path.strip()
+
+    @classmethod
+    def _validate_local_model_path(cls, path):
+        """Validate *path* syntax and verify it resolves to a regular local .model3 file."""
+        stripped = cls._validate_model_path_syntax(path)
+        canonical = os.path.realpath(stripped)
+        if not canonical.lower().endswith(".model3"):
+            raise CommandError("Model path must resolve to a local .model3 file")
+        if not os.path.isfile(canonical):
+            raise CommandError(f"Model file not found or not a regular file: {path}")
+        return canonical
+
     @command
     def run_model(self, model, parameters=None, ellipsoid=None, **kwargs):
         """Run a Processing model by registered id or by .model3 file path."""
         from qgis.core import QgsProcessingDestinationParameter
 
+        if not isinstance(model, str) or not model.strip():
+            raise CommandError("Model identifier or path must be a non-empty string")
+        if self._CONTROL_CHARS_RE.search(model):
+            raise CommandError("Model identifier or path must not contain control characters")
+
         parameters = dict(parameters or {})
         registry = QgsApplication.processingRegistry()
-        if isinstance(model, str) and model.lower().endswith(".model3"):
+        if model.strip().lower().endswith(".model3"):
+            canonical_path = self._validate_local_model_path(model)
             alg = QgsProcessingModelAlgorithm()
-            if not alg.fromFile(model):
+            if not alg.fromFile(canonical_path):
                 raise CommandError(f"Failed to load model file: {model}")
             alg.initAlgorithm()
             target = alg

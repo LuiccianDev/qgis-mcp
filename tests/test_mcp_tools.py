@@ -895,6 +895,24 @@ async def test_run_model_defaults_empty_parameters(mock_connection):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_model",
+    [
+        r"\\127.0.0.1\share\canary.model3",
+        "//127.0.0.1/share/canary.model3",
+        "http://127.0.0.1:1/canary.model3",
+        "%5c%5c127.0.0.1%5cshare%5ccanary.model3",
+        "/vsicurl/http://127.0.0.1/canary.model3",
+        "/tmp/bad\x00.model3",
+    ],
+)
+async def test_run_model_rejects_disallowed_model3_paths_before_sending(mock_connection, bad_model):
+    with pytest.raises(ToolError):
+        await srv.run_model(make_ctx(), model=bad_model)
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_list_processing_models(mock_connection):
     mock_connection.returns({"models": [{"id": "model:a"}], "count": 1})
 
