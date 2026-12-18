@@ -45,6 +45,7 @@ BATCH_BLOCKED_COMMANDS = frozenset(
         "restore_checkpoint",
         "load_project",
         "create_new_project",
+        "export_layer",
         "export_session",
         "set_setting",
         "reload_plugin",

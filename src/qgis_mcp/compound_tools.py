@@ -33,6 +33,7 @@ from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
     AddRasterLayerParams,
     AddVectorLayerParams,
+    ExportLayerParams,
     FeatureQueryParams,
     LayerPaginationParams,
     PostgreSQLConnectionParams,
@@ -367,14 +368,27 @@ class CompoundToolset:
             return make_layer_response(await self._send("add_web_layer", payload))
 
         async def layer_export(ctx, kwargs):
-            await ctx.info(f"Exporting layer to {kwargs['output_path']}")
+            validated = validate_params(
+                ExportLayerParams,
+                layer_id=kwargs["layer_id"],
+                output_path=kwargs["output_path"],
+                target_crs=kwargs.get("target_crs"),
+                filter_expression=kwargs.get("filter_expression"),
+            )
+            if not await self._confirm_destructive(
+                ctx,
+                f"Export layer {validated.layer_id} to {validated.output_path}? "
+                "Existing files at this path may be overwritten.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
+            await ctx.info(f"Exporting layer to {validated.output_path}")
             return await self._send(
                 "export_layer",
                 {
-                    "layer_id": kwargs["layer_id"],
-                    "output_path": kwargs["output_path"],
-                    "target_crs": kwargs.get("target_crs"),
-                    "filter_expression": kwargs.get("filter_expression"),
+                    "layer_id": validated.layer_id,
+                    "output_path": validated.output_path,
+                    "target_crs": validated.target_crs,
+                    "filter_expression": validated.filter_expression,
                 },
                 timeout=TIMEOUT_LONG,
             )

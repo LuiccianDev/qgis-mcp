@@ -91,6 +91,39 @@ def test_batch_rejects_malformed_shapes(server, server_module):
     assert "'batch'" in results[1]["message"]
 
 
+def test_batch_blocks_export_layer_with_unc_and_vsi_paths(server, monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(
+        server,
+        "_dispatch",
+        lambda cmd: (dispatched.append(cmd), {"status": "success", "result": {"ok": True}})[1],
+    )
+
+    results = server.batch(
+        [
+            {
+                "type": "export_layer",
+                "params": {
+                    "layer_id": "raster_1",
+                    "output_path": r"\\marker.invalid\share\out.tif",
+                },
+            },
+            {
+                "type": "export_layer",
+                "params": {
+                    "layer_id": "raster_1",
+                    "output_path": "/vsis3/marker-bucket/out.tif",
+                    "target_crs": "EPSG:3857",
+                },
+            },
+        ]
+    )
+
+    assert [r["status"] for r in results] == ["error", "error"]
+    assert all("'export_layer'" in r["message"] for r in results)
+    assert dispatched == []
+
+
 def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, monkeypatch):
     dispatched = []
     monkeypatch.setattr(

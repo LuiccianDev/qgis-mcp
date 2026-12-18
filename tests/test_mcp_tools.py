@@ -967,6 +967,53 @@ async def test_export_layer_with_reproject(mock_connection):
 
 
 @pytest.mark.asyncio
+async def test_export_layer_is_destructive_and_requires_confirmation(mock_connection, monkeypatch):
+    tool = srv.mcp._tool_manager.get_tool("export_layer")
+    ann = tool.annotations.model_dump(by_alias=True)
+    assert ann.get("destructiveHint") is True
+
+    monkeypatch.setenv("QGIS_MCP_AUTO_CONFIRM", "0")
+    ctx = make_ctx(elicitation="decline")
+    result = await srv.export_layer(ctx, layer_id="raster_1", output_path="/tmp/out.tif")
+
+    assert result == {"ok": False, "message": "Cancelled by user"}
+    ctx.elicit.assert_awaited_once()
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        r"\\marker.invalid\share\out.tif",
+        "//marker.invalid/share/out.tif",
+        "/vsis3/marker-bucket/out.tif",
+        "%252fvsis3%252fmarker-bucket%252fout.tif",
+        "file:///tmp/out.tif",
+        "https://marker.invalid/out.tif",
+        "/tmp/out.tif%20authcfg%3Dabc1234",
+        "/tmp/out.tif\x00.png",
+    ],
+)
+async def test_export_layer_rejects_unsafe_output_paths(mock_connection, bad_path):
+    with pytest.raises(ToolError):
+        await srv.export_layer(make_ctx(), layer_id="raster_1", output_path=bad_path)
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_export_layer_allows_windows_drive_path(mock_connection):
+    mock_connection.returns({"ok": True, "output": r"C:\exports\out.tif"})
+
+    result = await srv.export_layer(
+        make_ctx(), layer_id="raster_1", output_path=r"C:\exports\out.tif"
+    )
+
+    assert result == {"ok": True, "output": r"C:\exports\out.tif"}
+    mock_connection.send_command.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_field_calculator(mock_connection):
     mock_connection.returns({"ok": True, "updated": 5, "created": True})
 
@@ -1436,6 +1483,7 @@ def test_confirmation_gated_commands_blocked_in_batch():
         "restore_checkpoint",
         "load_project",
         "create_new_project",
+        "export_layer",
         "export_session",
     } <= BATCH_BLOCKED_COMMANDS
 
@@ -1445,6 +1493,19 @@ async def test_blocked_command_in_batch_is_refused(mock_connection):
     """The guard must fire, and as ToolError: mcp >= 2.1 shows no other message."""
     with pytest.raises(ToolError, match="rollback_edits"):
         await srv.batch_commands(make_ctx(), [{"type": "rollback_edits"}])
+    with pytest.raises(ToolError, match="export_layer"):
+        await srv.batch_commands(
+            make_ctx(),
+            [
+                {
+                    "type": "export_layer",
+                    "params": {
+                        "layer_id": "raster_1",
+                        "output_path": r"\\marker.invalid\share\out.tif",
+                    },
+                }
+            ],
+        )
     mock_connection.send_command.assert_not_called()
 
 
