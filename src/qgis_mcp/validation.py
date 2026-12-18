@@ -633,9 +633,7 @@ def validate_batch_commands(
                 "in batch, call it individually so confirmation can be requested"
             )
         param_model = COMMAND_PARAM_MODELS.get(item.type)
-        if param_model is not None and not (
-            item.type == "set_canvas_scale" and item.params.get("scale") is None
-        ):
+        if param_model is not None:
             try:
                 param_model.model_validate(item.params)
             except ValidationError as exc:

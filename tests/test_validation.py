@@ -755,6 +755,43 @@ class TestValidateBatchCommands:
         ]
         assert validate_batch_commands(valid) == valid
 
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"rotation": float("nan")},
+            {"rotation": float("inf")},
+            {"rotation": float("-inf")},
+            {"rotation": "nan"},
+            {"rotation": "inf"},
+            {"rotation": "not-a-float"},
+            {"scale": None, "rotation": float("nan")},
+            {"scale": None, "rotation": float("inf")},
+            {"scale": None, "rotation": "not-a-float"},
+        ],
+    )
+    def test_set_canvas_scale_batch_rejects_invalid_rotation_without_scale(self, params):
+        from qgis_mcp.validation import validate_batch_commands
+
+        with pytest.raises(ToolError, match="set_canvas_scale"):
+            validate_batch_commands([{"type": "set_canvas_scale", "params": params}])
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"rotation": 45.0},
+            {"scale": None, "rotation": 45.0},
+            {"scale": None},
+            {},
+        ],
+    )
+    def test_set_canvas_scale_batch_accepts_valid_rotation_null_scale_and_empty_params(
+        self, params
+    ):
+        from qgis_mcp.validation import validate_batch_commands
+
+        batch = [{"type": "set_canvas_scale", "params": params}]
+        assert validate_batch_commands(batch) == batch
+
 
 class TestLocalLayerPathValidation:
     """Tests for local layer path validation in AddVectorLayerParams, AddRasterLayerParams, and batch."""
