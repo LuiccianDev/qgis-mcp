@@ -7,6 +7,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from qgis_mcp.helpers import ToolError
 from qgis_mcp.tools.base import BaseToolset, Context
 
 _IDENTITY_TIMEOUT = 5  # seconds; listing must stay quick even if one QGIS is busy
@@ -79,7 +80,10 @@ class ConnectivityToolset(BaseToolset):
             structured_output=True,
         )
         async def list_qgis_instances(ctx: Context) -> dict[str, Any]:
-            instances = get_instances()
+            try:
+                instances = get_instances()
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
             server_mod = sys.modules.get("qgis_mcp.server")
             identity_fn = getattr(server_mod, "_instance_identity", identity_method)
 

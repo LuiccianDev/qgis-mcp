@@ -205,6 +205,10 @@ class LayerPaginationParams(BaseModel):
 
     limit: int = Field(default=50, ge=1, le=500, description="Max layers to return (1-500)")
     offset: int = Field(default=0, ge=0, description="Number of layers to skip")
+    include_counts: bool = Field(
+        default=True,
+        description="Include feature_count for vector layers (set False to skip slow provider counts)",
+    )
 
 
 LOCAL_VECTOR_PROVIDERS: frozenset[str] = frozenset(

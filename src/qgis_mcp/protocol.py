@@ -20,7 +20,8 @@ DEFAULT_PORT = 9878
 TIMEOUT_DEFAULT = 30  # seconds - most tool commands
 TIMEOUT_LONG = 60  # seconds - execute_processing, render_map, execute_code, batch
 RECV_CHUNK_SIZE = 65536  # bytes per recv/recv_into call
-MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB - plugin-side buffer/message limit
+MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB - plugin-side inbound request limit
+MAX_RESPONSE_SIZE = 64 * 1024 * 1024  # 64 MB - shared outbound/inbound response limit
 HEADER_STRUCT = struct.Struct(">I")  # 4-byte big-endian uint32 length prefix
 
 BATCH_BLOCKED_COMMANDS = frozenset(
@@ -112,6 +113,58 @@ def is_high_risk_processing_command(cmd_type, params):
     return is_high_risk_algorithm(algorithm, params.get("parameters"))
 
 
+# Commands safe to retry after a post-send disconnect. Pinned by tests to the
+# MCP tools' ``readOnlyHint=True`` annotations and to the read-only subset of
+# ``qgis_listener/wire.py``'s ``UNRECORDED_COMMANDS``.
+RETRYABLE_READ_ONLY_COMMANDS = frozenset(
+    {
+        "diagnose",
+        "evaluate_expression",
+        "find_layer",
+        "get_3d_screenshot",
+        "get_active_layer",
+        "get_algorithm_help",
+        "get_bookmarks",
+        "get_canvas_extent",
+        "get_canvas_scale",
+        "get_canvas_screenshot",
+        "get_edit_status",
+        "get_field_statistics",
+        "get_layer_crs",
+        "get_layer_extent",
+        "get_layer_features",
+        "get_layer_labeling",
+        "get_layer_tree",
+        "get_layers",
+        "get_layout_info",
+        "get_map_themes",
+        "get_message_log",
+        "get_plugin_info",
+        "get_processing_job",
+        "get_processing_providers",
+        "get_project_info",
+        "get_project_variables",
+        "get_qgis_info",
+        "get_raster_info",
+        "get_selection",
+        "get_setting",
+        "get_unique_values",
+        "identify_features",
+        "list_checkpoints",
+        "list_connection_tables",
+        "list_connections",
+        "list_layouts",
+        "list_plugins",
+        "list_processing_algorithms",
+        "list_processing_models",
+        "ping",
+        "sample_raster_values",
+        "transform_coordinates",
+        "validate_expression",
+    }
+)
+
+
 class CommandTimeout(ConnectionError):
     """The command reached QGIS but the client gave up waiting for its response.
 
@@ -119,6 +172,51 @@ class CommandTimeout(ConnectionError):
     own type because the two halves mean different things to a caller: failing
     to reach QGIS leaves nothing behind, while abandoning a response leaves the
     command running in QGIS. Retrying the second kind runs it twice.
+    """
+
+
+class ProtocolError(Exception):
+    """Base class for non-retryable wire/protocol errors in the socket client.
+
+    Deliberately does not inherit from ``ConnectionError`` or ``OSError`` so
+    transport retry loops never re-execute commands on serialization bugs,
+    oversized payloads, or corrupt framing.
+
+    ``reset_connection`` is ``True`` when the error occurred after bytes were
+    exchanged on the stream and unread/corrupt data may remain, signaling that
+    the socket must be closed and invalidated.
+    """
+
+    def __init__(self, message, *, reset_connection=False):
+        super().__init__(message)
+        self.reset_connection = reset_connection
+
+
+class SerializationError(ProtocolError):
+    """Local JSON serialization failed before any bytes were written to the socket."""
+
+    def __init__(self, message):
+        super().__init__(message, reset_connection=False)
+
+
+class PayloadTooLargeError(ProtocolError):
+    """A request exceeded ``MAX_MESSAGE_SIZE`` or a response exceeded ``MAX_RESPONSE_SIZE``."""
+
+
+class FramingError(ProtocolError):
+    """Inbound response bytes could not be decoded as a valid framed JSON message."""
+
+    def __init__(self, message):
+        super().__init__(message, reset_connection=True)
+
+
+class PostSendConnectionError(ConnectionError):
+    """The socket disconnected or failed framing after request bytes were sent.
+
+    A ``ConnectionError`` so existing reconnect/invalidation paths still fire,
+    but distinct from pre-send connect/write failures because QGIS may have
+    already received and executed the command. Callers may only retry this for
+    allowlisted read-only commands.
     """
 
 

@@ -9,6 +9,7 @@ import math
 import os
 import re
 import socket
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -129,9 +130,16 @@ class HandlerBase:
                     "(set QGIS_MCP_ALLOW_LOCAL_URLS=1 to allow local/private hosts)"
                 )
 
-    @classmethod
-    def _validate_http_url(cls, value, label="Web layer URL"):
-        """Validate an http/https URL and reject embedded credentials and disallowed IP targets."""
+    _DNS_TIMEOUT = 3.0
+    _DNS_TOTAL_BUDGET = 5.0
+    _DNS_PUMP_INTERVAL = 0.05
+    _DNS_MAX_WORKERS = 4
+    _DNS_MAX_DISTINCT_HOSTS = 4
+    _dns_slots = threading.BoundedSemaphore(_DNS_MAX_WORKERS)
+
+    @staticmethod
+    def _parse_http_url(value, label="Web layer URL"):
+        """Validate http/https URL syntax and return ``(hostname, port, ip_or_none)``."""
         if (
             not isinstance(value, str)
             or not value.strip()
@@ -152,25 +160,105 @@ class HandlerBase:
         except ValueError as exc:
             raise CommandError(f"Invalid port in {label}") from exc
 
-        allow_local = allow_local_urls()
         bare_host = hostname.split("%", 1)[0]
         try:
             ip = ipaddress.ip_address(bare_host)
         except ValueError:
             ip = None
+        return hostname, port, ip
+
+    @classmethod
+    def _resolve_host_bounded(cls, hostname, port, label="Web layer URL", timeout=None):
+        """Resolve *hostname* on a bounded daemon thread while pumping Qt events.
+
+        OS ``getaddrinfo(3)`` ignores ``socket.setdefaulttimeout()`` and cannot be
+        cancelled from Python. Running it on a capped pool of daemon threads and
+        pumping ``QCoreApplication.processEvents()`` keeps the QGIS GUI responsive
+        and bounds lingering threads on hung lookups; ``QgisMCPServer._in_dispatch``
+        and paused socket notifiers prevent nested MCP commands during pumping.
+        """
+        effective_timeout = cls._DNS_TIMEOUT if timeout is None else timeout
+        if effective_timeout <= 0:
+            raise CommandError(f"DNS lookup timed out for host in {label}: {hostname}")
+
+        slots = cls._dns_slots
+        if not slots.acquire(blocking=False):
+            raise CommandError(
+                f"Too many pending DNS lookups while validating {label}; try again later"
+            )
+
+        done = threading.Event()
+        result = {}
+
+        def _worker():
+            try:
+                result["infos"] = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+            except Exception as exc:
+                result["error"] = exc
+            finally:
+                done.set()
+                slots.release()
+
+        thread = threading.Thread(target=_worker, name="qgis-mcp-dns", daemon=True)
+        try:
+            thread.start()
+        except BaseException:
+            slots.release()
+            raise
+
+        deadline = time.monotonic() + effective_timeout
+        while not done.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CommandError(f"DNS lookup timed out for host in {label}: {hostname}")
+            wait_slice = min(cls._DNS_PUMP_INTERVAL, remaining)
+            if done.wait(wait_slice):
+                break
+            QCoreApplication.processEvents()
+
+        err = result.get("error")
+        if err is not None:
+            if isinstance(err, OSError):
+                raise CommandError(f"Could not resolve host in {label}: {hostname}") from err
+            raise CommandError(f"DNS lookup failed for host in {label}: {hostname}") from err
+        infos = result.get("infos")
+        if not infos:
+            raise CommandError(f"Could not resolve host in {label}: {hostname}")
+        return infos
+
+    @classmethod
+    def _validate_http_url(
+        cls,
+        value,
+        label="Web layer URL",
+        *,
+        deadline=None,
+        resolved_hosts=None,
+    ):
+        """Validate an http/https URL and reject embedded credentials and disallowed IP targets."""
+        hostname, port, ip = cls._parse_http_url(value, label)
+        allow_local = allow_local_urls()
         if ip is not None:
             cls._check_ip_address(ip, allow_local, label)
             return
 
-        try:
-            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise CommandError(f"Could not resolve host in {label}: {hostname}") from exc
-        if not infos:
-            raise CommandError(f"Could not resolve host in {label}: {hostname}")
+        key = (hostname.lower(), port)
+        if resolved_hosts is not None and key in resolved_hosts:
+            return
+
+        timeout = cls._DNS_TIMEOUT
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CommandError(f"DNS validation budget exceeded for {label}")
+            timeout = min(timeout, remaining)
+
+        infos = cls._resolve_host_bounded(hostname, port, label=label, timeout=timeout)
         for info in infos:
             resolved_host = info[4][0].split("%", 1)[0]
             cls._check_ip_address(ipaddress.ip_address(resolved_host), allow_local, label)
+        if resolved_hosts is not None:
+            resolved_hosts.add(key)
 
     @staticmethod
     def _validate_local_picture_path(path):
@@ -383,14 +471,25 @@ class HandlerBase:
         except KeyError:
             raise CommandError(f"Unknown {label}: {key!r}. Use one of {sorted(mapping)}") from None
 
-    def _is_visible(self, project, layer_id):
+    @staticmethod
+    def _layer_tree_map(project):
+        """Index layer tree nodes by layer ID in a single O(T) traversal."""
+        tree_map = {}
+        for node in project.layerTreeRoot().findLayers():
+            tree_map.setdefault(node.layerId(), node)
+        return tree_map
+
+    def _is_visible(self, project, layer_id, tree_map=None):
         """Visibility of a layer in the layer tree.
 
         Non-spatial tables (attribute-only tables, e.g. GeoPackage tables used by QGIS relations)
         live in the project but have no node in the layer tree, so findLayer() returns None.
         Treat them as not visible instead of raising AttributeError.
         """
-        node = project.layerTreeRoot().findLayer(layer_id)
+        if tree_map is not None:
+            node = tree_map.get(layer_id)
+        else:
+            node = project.layerTreeRoot().findLayer(layer_id)
         return node.isVisible() if node is not None else False
 
     def _get_layer_type(self, layer):

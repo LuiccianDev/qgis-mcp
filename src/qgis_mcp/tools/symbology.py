@@ -61,7 +61,8 @@ class SymbologyToolset(BaseToolset):
             title="Set Raster Style",
             description="Set raster symbology. style_type: 'singleband_pseudocolor' (color ramp over one "
             "band), 'singleband_gray', 'multiband_color' (RGB), 'hillshade'. "
-            "min_value/max_value default to the band statistics. "
+            "min_value/max_value default to bounded sampled band statistics (set exact_stats=True "
+            "for a full-resolution scan). "
             "color_ramp: QGIS ramp name (e.g. 'Viridis', 'Spectral', 'RdYlGn'). "
             "classification: continuous|equal_interval|quantile. "
             "interpolation: interpolated|discrete|exact. "
@@ -88,6 +89,7 @@ class SymbologyToolset(BaseToolset):
             azimuth: float = 315.0,
             altitude: float = 45.0,
             z_factor: float = 1.0,
+            exact_stats: bool = False,
             instance: str | None = None,
         ) -> dict:
             return await _send(
@@ -110,6 +112,7 @@ class SymbologyToolset(BaseToolset):
                     "azimuth": azimuth,
                     "altitude": altitude,
                     "z_factor": z_factor,
+                    "exact_stats": exact_stats,
                 },
                 instance=instance,
             )
