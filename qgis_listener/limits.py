@@ -16,13 +16,33 @@ MAX_RENDER_WIDTH = 8192
 MAX_RENDER_HEIGHT = 8192
 MAX_RENDER_PIXELS = 16_777_216  # 4096 x 4096
 
-# Print layout / atlas / grid bounds (export_layout, export_atlas, add_layout_grid)
+# Print layout / atlas / grid bounds (export_layout, export_atlas, add_layout_grid, add_layout_*)
 MIN_LAYOUT_DPI = 10
 MAX_LAYOUT_DPI = 3000
 MAX_ATLAS_PAGES = 200
+MIN_LAYOUT_COORD = -100_000.0
+MAX_LAYOUT_COORD = 100_000.0
+MIN_LAYOUT_SIZE = 0.1
+MAX_LAYOUT_SIZE = 100_000.0
+MIN_LAYOUT_TABLE_ROWS = 1
+MAX_LAYOUT_TABLE_ROWS = 1000
+MAX_FONT_SIZE = 500.0
+
+# 3D screenshot DPI bounds (get_3d_screenshot)
+MIN_3D_DPI = 10
+MAX_3D_DPI = 600
 
 # Raster calculator output grid cap (raster_calculator)
 MAX_RASTER_CALC_PIXELS = 100_000_000  # 10,000 x 10,000
+
+# Layer pagination, message log, and undo stack caps
+MIN_LAYER_LIMIT = 1
+MAX_LAYER_LIMIT = 500
+MAX_LAYER_OFFSET = 100_000
+MIN_MESSAGE_LOG_LIMIT = 1
+MAX_MESSAGE_LOG_LIMIT = 1000
+MIN_UNDO_STEPS = 1
+MAX_UNDO_STEPS = 1000
 
 # Feature query, SQL, and unique value caps
 MAX_FEATURE_LIMIT = 1000
@@ -30,8 +50,10 @@ MAX_FEATURE_OFFSET = 100_000
 MAX_SQL_ROWS = 10_000
 MAX_UNIQUE_VALUES = 10_000
 
-# Categorized symbology cap (_style_categorized)
+# Symbology caps (_style_categorized, _raster_pseudocolor)
 MAX_CATEGORIZED_SYMBOLS = 500
+MIN_RASTER_CLASSES = 1
+MAX_RASTER_CLASSES = 100
 
 # Point list batch cap (sample_raster_values, transform_coordinates)
 MAX_POINTS_BATCH = 10_000
@@ -39,7 +61,38 @@ MAX_POINTS_BATCH = 10_000
 # Cooperative main-thread loop budgets (seconds)
 DEFAULT_LOOP_TIMEOUT = 25.0  # below the 30s default client socket timeout
 LONG_LOOP_TIMEOUT = 55.0  # below the 60s TIMEOUT_LONG client socket timeout
+MAX_TIMEOUT = 600.0  # upper cap for execution deadlines
 EVENT_PUMP_INTERVAL = 0.05  # seconds between QCoreApplication.processEvents() calls
+
+
+def validate_finite_float(
+    value,
+    label="value",
+    min_value=None,
+    max_value=None,
+    strict_min=False,
+    strict_max=False,
+):
+    """Parse *value* as a finite float within optional bounds, or raise CommandError."""
+    if isinstance(value, bool):
+        raise CommandError(f"{label} must be a finite number, got {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise CommandError(f"{label} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise CommandError(f"{label} must be finite, got {value!r}")
+    if min_value is not None:
+        if strict_min and parsed <= min_value:
+            raise CommandError(f"{label} must be greater than {min_value}, got {value!r}")
+        if not strict_min and parsed < min_value:
+            raise CommandError(f"{label} must be at least {min_value}, got {value!r}")
+    if max_value is not None:
+        if strict_max and parsed >= max_value:
+            raise CommandError(f"{label} must be less than {max_value}, got {value!r}")
+        if not strict_max and parsed > max_value:
+            raise CommandError(f"{label} must be at most {max_value}, got {value!r}")
+    return parsed
 
 
 def _coerce_int(value, name):

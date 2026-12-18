@@ -28,6 +28,7 @@ PLUGIN_TESTS = (
     "test_connections_handler.py",
     "test_crs_handling.py",
     "test_feature_handlers.py",
+    "test_handler_validation.py",
     "test_install.py",
     "test_instances.py",
     "test_layout_handler.py",

@@ -43,7 +43,13 @@ from ..compat import (
     band_statistics,
 )
 from ..errors import CommandError
-from ..limits import MAX_CATEGORIZED_SYMBOLS
+from ..limits import (
+    MAX_CATEGORIZED_SYMBOLS,
+    MAX_RASTER_CLASSES,
+    MIN_RASTER_CLASSES,
+    _coerce_int,
+    validate_int_range,
+)
 from ..registry import command
 from ..wire import zip_strict
 
@@ -240,7 +246,9 @@ class StyleHandlers:
         lo, hi = self._band_range(
             provider, band, opts["min_value"], opts["max_value"], exact_stats=opts["exact_stats"]
         )
-        classes = int(opts["classes"])
+        classes = validate_int_range(
+            opts["classes"], "classes", MIN_RASTER_CLASSES, MAX_RASTER_CLASSES
+        )
         shader_fn = QgsColorRampShader(
             lo,
             hi,
@@ -350,7 +358,7 @@ class StyleHandlers:
         band_count = provider.bandCount()
 
         def check_band(b, name):
-            b = int(b)
+            b = _coerce_int(b, name)
             if not 1 <= b <= band_count:
                 raise CommandError(f"{name}={b} out of range (layer has {band_count} band(s))")
             return b

@@ -19,7 +19,19 @@ from qgis.PyQt.QtGui import QColor
 from ..compat import LAYOUT_SUCCESS, RENDER_UNIT_POINTS
 from ..errors import CommandError
 from ..handlers.base import ResponsiveFeedback
-from ..limits import MAX_ATLAS_PAGES, validate_dpi
+from ..limits import (
+    MAX_ATLAS_PAGES,
+    MAX_FONT_SIZE,
+    MAX_LAYOUT_COORD,
+    MAX_LAYOUT_SIZE,
+    MAX_LAYOUT_TABLE_ROWS,
+    MIN_LAYOUT_COORD,
+    MIN_LAYOUT_SIZE,
+    MIN_LAYOUT_TABLE_ROWS,
+    validate_dpi,
+    validate_finite_float,
+    validate_int_range,
+)
 from ..registry import command
 
 
@@ -100,13 +112,24 @@ class LayoutHandlers:
             raise
         return {"ok": True, "name": name}
 
+    @classmethod
+    def _parse_layout_geometry(cls, x, y, width, height):
+        """Validate layout item coordinates and dimensions against finite bounds."""
+        return (
+            cls._parse_finite_float(x, "x", min_value=MIN_LAYOUT_COORD, max_value=MAX_LAYOUT_COORD),
+            cls._parse_finite_float(y, "y", min_value=MIN_LAYOUT_COORD, max_value=MAX_LAYOUT_COORD),
+            cls._parse_finite_float(
+                width, "width", min_value=MIN_LAYOUT_SIZE, max_value=MAX_LAYOUT_SIZE
+            ),
+            cls._parse_finite_float(
+                height, "height", min_value=MIN_LAYOUT_SIZE, max_value=MAX_LAYOUT_SIZE
+            ),
+        )
+
     @command
     def add_layout_map(self, layout_name, x, y, width, height, extent=None, scale=None, **kwargs):
         """Add a map item to a print layout."""
-        x = self._parse_finite_float(x, "x", min_value=-100000.0, max_value=100000.0)
-        y = self._parse_finite_float(y, "y", min_value=-100000.0, max_value=100000.0)
-        width = self._parse_finite_float(width, "width", min_value=0.1, max_value=100000.0)
-        height = self._parse_finite_float(height, "height", min_value=0.1, max_value=100000.0)
+        x, y, width, height = self._parse_layout_geometry(x, y, width, height)
         if extent is not None:
             if not isinstance(extent, (list, tuple)) or len(extent) != 4:
                 raise CommandError("extent must be [xmin, ymin, xmax, ymax]")
@@ -204,17 +227,20 @@ class LayoutHandlers:
         fallback rather than assuming: a missing method here would take out
         every layout label.
         """
+        font_size = validate_finite_float(
+            font_size, "font_size", min_value=0.0, max_value=MAX_FONT_SIZE, strict_min=True
+        )
         text_format = getattr(label, "textFormat", None)
         if text_format is not None and hasattr(label, "setTextFormat"):
             fmt = text_format()
             fmt.setColor(QColor(color))
-            fmt.setSize(float(font_size))
+            fmt.setSize(font_size)
             fmt.setSizeUnit(RENDER_UNIT_POINTS)
             label.setTextFormat(fmt)
             return
         label.setFontColor(QColor(color))
         font = label.font()
-        font.setPointSize(int(font_size))
+        font.setPointSize(max(1, round(font_size)))
         label.setFont(font)
 
     @command
@@ -231,6 +257,10 @@ class LayoutHandlers:
         **kwargs,
     ):
         """Add a text label to a print layout. Supports [% expression %] in text."""
+        x, y, width, height = self._parse_layout_geometry(x, y, width, height)
+        font_size = validate_finite_float(
+            font_size, "font_size", min_value=0.0, max_value=MAX_FONT_SIZE, strict_min=True
+        )
         from qgis.core import QgsLayoutItemLabel
 
         layout = self._get_layout(layout_name)
@@ -256,6 +286,7 @@ class LayoutHandlers:
         **kwargs,
     ):
         """Add a legend to a print layout, linked to a map item."""
+        x, y, width, height = self._parse_layout_geometry(x, y, width, height)
         layers = [self._layer(lid) for lid in layer_ids] if layer_ids is not None else None
         layout = self._get_layout(layout_name)
         legend = QgsLayoutItemLegend(layout)
@@ -287,6 +318,7 @@ class LayoutHandlers:
         **kwargs,
     ):
         """Add a scale bar to a print layout, linked to a map item."""
+        x, y, width, height = self._parse_layout_geometry(x, y, width, height)
         from qgis.core import QgsLayoutItemScaleBar
 
         layout = self._get_layout(layout_name)
@@ -304,9 +336,10 @@ class LayoutHandlers:
     @command
     def add_layout_picture(self, layout_name, path, x=10, y=10, width=30, height=30, **kwargs):
         """Add a picture/SVG (logo, north arrow) to a print layout."""
+        x, y, width, height = self._parse_layout_geometry(x, y, width, height)
+        self._validate_local_picture_path(path)
         from qgis.core import QgsLayoutItemPicture
 
-        self._validate_local_picture_path(path)
         layout = self._get_layout(layout_name)
         pic = QgsLayoutItemPicture(layout)
         pic.setPicturePath(path)
@@ -328,13 +361,17 @@ class LayoutHandlers:
         **kwargs,
     ):
         """Add an attribute table for a vector layer to a print layout."""
+        x, y, width, height = self._parse_layout_geometry(x, y, width, height)
+        max_rows = validate_int_range(
+            max_rows, "max_rows", MIN_LAYOUT_TABLE_ROWS, MAX_LAYOUT_TABLE_ROWS
+        )
         from qgis.core import QgsLayoutFrame, QgsLayoutItemAttributeTable
 
         layer = self._get_vector_layer(layer_id)
         layout = self._get_layout(layout_name)
         table = QgsLayoutItemAttributeTable.create(layout)
         table.setVectorLayer(layer)
-        table.setMaximumNumberOfFeatures(int(max_rows))
+        table.setMaximumNumberOfFeatures(max_rows)
         layout.addMultiFrame(table)
         frame = QgsLayoutFrame(layout, table)
         frame.attemptMove(QgsLayoutPoint(x, y))
@@ -382,6 +419,7 @@ class LayoutHandlers:
     def export_atlas(self, layout_name, output_path, format="pdf", dpi=300, timeout=None, **kwargs):
         """Export an atlas: single multi-page PDF, or one image file per feature."""
         dpi = validate_dpi(dpi)
+        budget = self._parse_timeout(timeout, self._ATLAS_TIMEOUT)
         layout = self._get_layout(layout_name)
         atlas = layout.atlas()
         if not atlas.enabled():
@@ -393,7 +431,6 @@ class LayoutHandlers:
                 f"Atlas has {page_count} pages, exceeding maximum allowed ({MAX_ATLAS_PAGES}). "
                 "Filter the atlas coverage layer before exporting."
             )
-        budget = self._ATLAS_TIMEOUT if timeout is None else float(timeout)
         feedback = ResponsiveFeedback(budget)
         fmt = format.lower()
         if fmt == "pdf":
@@ -487,13 +524,21 @@ class LayoutHandlers:
     ):
         """Update position, size, text, or visibility of an existing layout item."""
         if x is not None:
-            x = self._parse_finite_float(x, "x", min_value=-100000.0, max_value=100000.0)
+            x = self._parse_finite_float(
+                x, "x", min_value=MIN_LAYOUT_COORD, max_value=MAX_LAYOUT_COORD
+            )
         if y is not None:
-            y = self._parse_finite_float(y, "y", min_value=-100000.0, max_value=100000.0)
+            y = self._parse_finite_float(
+                y, "y", min_value=MIN_LAYOUT_COORD, max_value=MAX_LAYOUT_COORD
+            )
         if width is not None:
-            width = self._parse_finite_float(width, "width", min_value=0.1, max_value=100000.0)
+            width = self._parse_finite_float(
+                width, "width", min_value=MIN_LAYOUT_SIZE, max_value=MAX_LAYOUT_SIZE
+            )
         if height is not None:
-            height = self._parse_finite_float(height, "height", min_value=0.1, max_value=100000.0)
+            height = self._parse_finite_float(
+                height, "height", min_value=MIN_LAYOUT_SIZE, max_value=MAX_LAYOUT_SIZE
+            )
         layout = self._get_layout(layout_name)
         item = self._find_layout_item(layout, item_id)
         if x is not None or y is not None:

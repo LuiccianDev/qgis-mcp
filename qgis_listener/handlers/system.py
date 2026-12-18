@@ -33,6 +33,7 @@ from qgis.utils import active_plugins, available_plugins, pluginMetadata, reload
 from ..compat import MSG_INFO
 from ..constants import plugin_version
 from ..errors import CommandError
+from ..limits import MAX_MESSAGE_LOG_LIMIT, MIN_MESSAGE_LOG_LIMIT, validate_int_range
 from ..registry import command
 
 
@@ -317,6 +318,7 @@ class SystemHandlers:
 
     @command
     def get_message_log(self, level=None, tag=None, limit=100, **kwargs):
+        limit = validate_int_range(limit, "limit", MIN_MESSAGE_LOG_LIMIT, MAX_MESSAGE_LOG_LIMIT)
         entries = list(self._message_log)
         entries.reverse()  # newest first
         if level:
