@@ -365,11 +365,10 @@ def test_raster_calculator_rejects_oversized_grid_and_passes_feedback_timeout(
         def lastError(self):
             return "cancelled"
 
-    monkeypatch.setattr(
-        sys.modules["qgis.analysis"], "QgsRasterCalculator", TimedOutCalc, raising=False
-    )
-    monkeypatch.setattr(
-        sys.modules["qgis.analysis"], "QgsRasterCalculatorEntry", MagicMock, raising=False
+    monkeypatch.setitem(
+        sys.modules,
+        "qgis.analysis",
+        MagicMock(QgsRasterCalculator=TimedOutCalc, QgsRasterCalculatorEntry=MagicMock),
     )
 
     # 1. Oversized pixel count rejected upfront (before constructing calculator)

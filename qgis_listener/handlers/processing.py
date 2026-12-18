@@ -52,7 +52,12 @@ from ..compat import (
 from ..credentials import acquire_credential_lease
 from ..errors import CommandError
 from ..handlers.base import ResponsiveFeedback, _ResponsiveMixin
-from ..limits import MAX_POINTS_BATCH, validate_list_length, validate_raster_pixels
+from ..limits import (
+    MAX_POINTS_BATCH,
+    _coerce_int,
+    validate_list_length,
+    validate_raster_pixels,
+)
 from ..registry import command
 from ..wire import is_high_risk_algorithm
 
@@ -1392,13 +1397,13 @@ class ProcessingHandlers:
         self, expression, output_path, reference_layer=None, timeout=None, **kwargs
     ):
         """Band math via QgsRasterCalculator. Reference loaded rasters as 'name@band'."""
+        budget = self._parse_timeout(timeout, self._PROCESSING_TIMEOUT)
         from qgis.analysis import QgsRasterCalculator
 
         project = QgsProject.instance()
         rasters, entries = self._raster_calc_entries(project, expression)
         ref = self._raster_calc_reference(rasters, reference_layer)
         width, height = validate_raster_pixels(ref.width(), ref.height())
-        budget = self._PROCESSING_TIMEOUT if timeout is None else float(timeout)
         feedback = ResponsiveFeedback(budget)
 
         # The output CRS must be passed explicitly: the overload without it takes
@@ -1517,7 +1522,7 @@ class ProcessingHandlers:
         # and a band that does not exist, so the last two are told apart here:
         # a wrong band is refused, and each point says whether it was outside.
         band_count = layer.bandCount()
-        band_num = int(band) if band is not None else None
+        band_num = _coerce_int(band, "band") if band is not None else None
         if band_num is not None and not 1 <= band_num <= band_count:
             raise CommandError(f"Band {band} out of range: the raster has {band_count}")
         extent = layer.extent()

@@ -1326,8 +1326,8 @@ def test_bad_parameters_are_not_reported_as_plugin_defects(client):
 
     wrong_type = client.send_command("get_layers", {"limit": "not-an-int"})
     assert wrong_type["status"] == "error"
-    # This one really does fail inside the handler, so it stays a flagged defect.
-    assert wrong_type.get("internal") is True, wrong_type
+    assert not wrong_type.get("internal"), wrong_type
+    assert "limit" in wrong_type["message"], wrong_type["message"]
 
 
 @pytest.fixture(scope="module")

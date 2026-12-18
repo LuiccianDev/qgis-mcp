@@ -50,7 +50,9 @@ from ..limits import (
     MAX_IDENTIFY_LIMIT,
     MAX_SELECTION_FIDS,
     MAX_SQL_ROWS,
+    MAX_UNDO_STEPS,
     MAX_UNIQUE_VALUES,
+    MIN_UNDO_STEPS,
     resolve_row_limit,
     validate_int_range,
     validate_list_length,
@@ -613,9 +615,9 @@ class FeatureHandlers:
         return status
 
     def _step_undo_stack(self, layer_id, steps, redo):
+        steps = validate_int_range(steps, "steps", MIN_UNDO_STEPS, MAX_UNDO_STEPS)
         layer = self._get_vector_layer(layer_id)
         stack = layer.undoStack()
-        steps = max(1, int(steps))
         done = 0
         for _ in range(steps):
             if redo:

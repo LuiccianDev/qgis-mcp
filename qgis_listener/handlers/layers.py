@@ -39,6 +39,14 @@ from ..compat import (
     band_statistics,
 )
 from ..errors import CommandError
+from ..limits import (
+    MAX_FONT_SIZE,
+    MAX_LAYER_LIMIT,
+    MAX_LAYER_OFFSET,
+    MIN_LAYER_LIMIT,
+    validate_finite_float,
+    validate_int_range,
+)
 from ..registry import command
 from ..wire import zip_strict
 
@@ -214,6 +222,8 @@ class LayerHandlers:
 
     @command
     def get_layers(self, limit=50, offset=0, include_counts=True, ids_only=False, **kwargs):
+        limit = validate_int_range(limit, "limit", MIN_LAYER_LIMIT, MAX_LAYER_LIMIT)
+        offset = validate_int_range(offset, "offset", 0, MAX_LAYER_OFFSET)
         project = QgsProject.instance()
         all_layers = list(project.mapLayers().items())
         total_count = len(all_layers)
@@ -554,15 +564,27 @@ class LayerHandlers:
         node.parent().removeChildNode(node)
         return {"ok": True}
 
+    @staticmethod
+    def _validate_opacity(value):
+        return validate_finite_float(value, "opacity", min_value=0.0, max_value=1.0)
+
+    @staticmethod
+    def _validate_min_scale(value):
+        return validate_finite_float(value, "min_scale", min_value=0.0)
+
+    @staticmethod
+    def _validate_max_scale(value):
+        return validate_finite_float(value, "max_scale", min_value=0.0)
+
     # property name -> (coercion, QgsMapLayer setter). The setter is named
     # rather than bound because the layer only exists per call; the "Supported:"
     # list in the error is now generated from the table, so it cannot go stale.
     _LAYER_PROPERTIES: ClassVar[dict] = {
-        "opacity": (float, "setOpacity"),
+        "opacity": (_validate_opacity.__func__, "setOpacity"),
         "name": (str, "setName"),
         "scale_visibility": (_to_bool, "setScaleBasedVisibility"),
-        "min_scale": (float, "setMinimumScale"),
-        "max_scale": (float, "setMaximumScale"),
+        "min_scale": (_validate_min_scale.__func__, "setMinimumScale"),
+        "max_scale": (_validate_max_scale.__func__, "setMaximumScale"),
     }
 
     @command
@@ -660,8 +682,15 @@ class LayerHandlers:
             settings.isExpression = False
 
         text_format = QgsTextFormat()
-        if font_size:
-            text_format.setSize(float(font_size))
+        if font_size is not None:
+            parsed_font_size = self._parse_finite_float(
+                font_size,
+                "font_size",
+                min_value=0.0,
+                max_value=MAX_FONT_SIZE,
+                strict_min=True,
+            )
+            text_format.setSize(parsed_font_size)
             text_format.setSizeUnit(RENDER_UNIT_POINTS)
         if color:
             text_format.setColor(QColor(color))

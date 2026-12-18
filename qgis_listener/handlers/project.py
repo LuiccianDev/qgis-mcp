@@ -175,6 +175,15 @@ class ProjectHandlers:
         # EPSG:4326 used to be assumed, so projected coordinates without a crs
         # made a bookmark off the globe. The project CRS is what every other
         # extent tool defaults to.
+        xmin, ymin, xmax, ymax = self._parse_extent(
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+            allow_antimeridian=False,
+            allow_degenerate=False,
+            label="bookmark extent",
+        )
         crs_obj = self._parse_crs(crs) if crs else QgsProject.instance().crs()
         extent = QgsReferencedRectangle(QgsRectangle(xmin, ymin, xmax, ymax), crs_obj)
         bookmark = QgsBookmark()

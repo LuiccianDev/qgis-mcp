@@ -25,7 +25,15 @@ from qgis.PyQt.QtGui import QColor, QImage
 
 from ..compat import IODEVICE_WRITEONLY, LAYOUT_SUCCESS, SIMPLIFY_ANTIALIAS, SIMPLIFY_GEOMETRY
 from ..errors import CommandError
-from ..limits import MAX_POINTS_BATCH, validate_list_length, validate_render_size
+from ..limits import (
+    MAX_3D_DPI,
+    MAX_POINTS_BATCH,
+    MIN_3D_DPI,
+    _coerce_int,
+    validate_int_range,
+    validate_list_length,
+    validate_render_size,
+)
 from ..registry import command
 
 
@@ -251,8 +259,10 @@ class CanvasHandlers:
         ``distance`` (metres) override the captured camera angle without changing
         the live view.
         """
-        view_index = int(view_index)
-        dpi = max(10, min(int(dpi), 600))  # clamp: bound render cost / memory use
+        view_index = _coerce_int(view_index, "view_index")
+        if view_index < 0:
+            raise CommandError(f"view_index must be non-negative, got {view_index!r}")
+        dpi = validate_int_range(dpi, "dpi", MIN_3D_DPI, MAX_3D_DPI)
         if pitch is not None:
             pitch = self._parse_finite_float(pitch, "pitch", min_value=-90.0, max_value=90.0)
         if heading is not None:

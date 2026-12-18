@@ -47,6 +47,7 @@ from ..limits import (
     MAX_CATEGORIZED_SYMBOLS,
     MAX_STYLE_CLASSES,
     MIN_STYLE_CLASSES,
+    _coerce_int,
     validate_int_range,
 )
 from ..registry import command
@@ -358,7 +359,7 @@ class StyleHandlers:
         band_count = provider.bandCount()
 
         def check_band(b, name):
-            b = int(b)
+            b = _coerce_int(b, name)
             if not 1 <= b <= band_count:
                 raise CommandError(f"{name}={b} out of range (layer has {band_count} band(s))")
             return b

@@ -27,7 +27,12 @@ from qgis.PyQt.QtWidgets import QApplication
 from ..compat import LAYER_RASTER, LAYER_VECTOR
 from ..constants import allow_local_urls
 from ..errors import CommandError, LayerNotFound, WrongLayerType
-from ..limits import DEFAULT_LOOP_TIMEOUT, EVENT_PUMP_INTERVAL
+from ..limits import (
+    DEFAULT_LOOP_TIMEOUT,
+    EVENT_PUMP_INTERVAL,
+    MAX_TIMEOUT,
+    validate_finite_float,
+)
 
 
 class CooperativeDeadline:
@@ -39,10 +44,18 @@ class CooperativeDeadline:
 
     def __init__(self, operation, timeout=DEFAULT_LOOP_TIMEOUT, pump_interval=EVENT_PUMP_INTERVAL):
         self.operation = operation
-        self.timeout = float(timeout)
+        self.timeout = validate_finite_float(
+            timeout, label="timeout", min_value=0.0, max_value=MAX_TIMEOUT, strict_min=True
+        )
+        self._pump_interval = validate_finite_float(
+            pump_interval,
+            label="pump_interval",
+            min_value=0.0,
+            max_value=MAX_TIMEOUT,
+            strict_min=True,
+        )
         start = time.monotonic()
         self._deadline = start + self.timeout
-        self._pump_interval = float(pump_interval)
         self._last_pump = start
 
     def check(self):
@@ -75,8 +88,15 @@ class _ResponsiveMixin:
     _PUMP_INTERVAL = 0.05  # seconds
 
     def _init_budget(self, budget_seconds):
-        self.budget = budget_seconds
-        self._deadline = time.monotonic() + budget_seconds
+        validated = validate_finite_float(
+            budget_seconds,
+            label="timeout",
+            min_value=0.0,
+            max_value=MAX_TIMEOUT,
+            strict_min=True,
+        )
+        self.budget = validated
+        self._deadline = time.monotonic() + validated
         self._last_pump = 0.0
         self.timed_out = False
 
@@ -416,7 +436,7 @@ class HandlerBase:
             raise CommandError("Map canvas is not available")
         return canvas
 
-    _MAX_TIMEOUT = 600.0
+    _MAX_TIMEOUT = MAX_TIMEOUT
 
     @staticmethod
     def _parse_finite_float(
@@ -428,25 +448,14 @@ class HandlerBase:
         strict_max=False,
     ):
         """Parse *value* as a finite float within optional bounds, or raise CommandError."""
-        if isinstance(value, bool):
-            raise CommandError(f"{label} must be a finite number, got {value!r}")
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError) as exc:
-            raise CommandError(f"{label} must be a finite number, got {value!r}") from exc
-        if not math.isfinite(parsed):
-            raise CommandError(f"{label} must be finite, got {value!r}")
-        if min_value is not None:
-            if strict_min and parsed <= min_value:
-                raise CommandError(f"{label} must be greater than {min_value}, got {value!r}")
-            if not strict_min and parsed < min_value:
-                raise CommandError(f"{label} must be at least {min_value}, got {value!r}")
-        if max_value is not None:
-            if strict_max and parsed >= max_value:
-                raise CommandError(f"{label} must be less than {max_value}, got {value!r}")
-            if not strict_max and parsed > max_value:
-                raise CommandError(f"{label} must be at most {max_value}, got {value!r}")
-        return parsed
+        return validate_finite_float(
+            value,
+            label=label,
+            min_value=min_value,
+            max_value=max_value,
+            strict_min=strict_min,
+            strict_max=strict_max,
+        )
 
     @classmethod
     def _parse_timeout(cls, timeout, default, max_timeout=None, label="timeout"):
