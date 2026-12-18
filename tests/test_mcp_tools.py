@@ -1410,9 +1410,8 @@ async def test_create_postgresql_connection_uses_auth_config_and_long_timeout(mo
 async def test_create_postgresql_connection_requires_confirmation_and_has_destructive_hint(
     mock_connection,
 ):
-    tool = srv.mcp._tool_manager._tools["create_postgresql_connection"]
-    assert tool.annotations is not None
-    assert tool.annotations.destructiveHint is True
+    tools = {t.name: t for t in await srv.mcp.list_tools()}
+    assert destructive_hint(tools["create_postgresql_connection"]) is True
 
     # Declining elicitation must cancel before sending to QGIS and show target details.
     ctx = make_ctx(elicitation="decline")
