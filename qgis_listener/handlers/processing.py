@@ -49,6 +49,7 @@ from ..compat import (
     PROCESSING_OPTIONAL,
     RASTER_IDENTIFY_VALUE,
 )
+from ..credentials import acquire_credential_lease
 from ..errors import CommandError
 from ..handlers.base import ResponsiveFeedback, _ResponsiveMixin
 from ..limits import MAX_POINTS_BATCH, validate_list_length, validate_raster_pixels
@@ -459,9 +460,29 @@ class ProcessingHandlers:
         finished = [jid for jid, j in self._jobs.items() if j["state"] != "running"]
         for jid in finished[: max(0, len(self._jobs) - self._MAX_JOBS)]:
             del self._jobs[jid]
-        QgsApplication.taskManager().addTask(task)
+        lease = acquire_credential_lease(background=True)
+        job["_cred_lease"] = lease
+        try:
+            QgsApplication.taskManager().addTask(task)
+        except Exception:
+            self._jobs.pop(job["id"], None)
+            self._cleanup_job(job)
+            raise
         QgsMessageLog.logMessage(f"Background job {job['id']}: {algorithm}", self.LOG_TAG, MSG_INFO)
         return self._job_summary(job)
+
+    def _cleanup_job(self, job):
+        """Restore untouched output mtimes and release heavy objects and credential lease."""
+        self._unchanged_outputs(job.pop("existing", {}))
+        context = job.pop("context", None)
+        if context is not None:
+            with contextlib.suppress(Exception):
+                context.temporaryLayerStore().removeAllMapLayers()
+        job.pop("task", None)
+        job.pop("feedback", None)
+        lease = job.pop("_cred_lease", None)
+        if lease is not None:
+            lease.release()
 
     def _finish_job(self, job, ok, results):
         """Verify and load a finished job's outputs. Runs on the main thread.
@@ -469,14 +490,15 @@ class ProcessingHandlers:
         Called from a Qt signal, where an exception would land in QGIS's Python
         error dialog, so every failure is recorded on the job instead.
         """
-        if job.get("stopped") or getattr(self, "_stopped", False):
-            job.update(state="cancelled", error="Server stopped")
-            return
-        feedback = job["feedback"]
-        algorithm = job["algorithm"]
-        job["elapsed"] = round(time.monotonic() - job["started"], 1)
+        lease = job.get("_cred_lease")
         try:
-            stale = self._unchanged_outputs(job["existing"])
+            if job.get("stopped") or getattr(self, "_stopped", False):
+                job.update(state="cancelled", error="Server stopped")
+                return
+            feedback = job["feedback"]
+            algorithm = job["algorithm"]
+            job["elapsed"] = round(time.monotonic() - job["started"], 1)
+            stale = self._unchanged_outputs(job.pop("existing", {}))
             if not ok:
                 cancelled = feedback.isCanceled()
                 job["state"] = "cancelled" if cancelled else "failed"
@@ -514,6 +536,10 @@ class ProcessingHandlers:
             QgsMessageLog.logMessage(
                 f"Background job {job['id']} failed to finish: {e!r}", self.LOG_TAG, MSG_WARNING
             )
+        finally:
+            if job.get("state") == "failed" and lease is not None:
+                job["error"] = lease.annotate_error(job.get("error", ""))
+            self._cleanup_job(job)
 
     @staticmethod
     def _load_job_outputs(context, feedback):

@@ -136,6 +136,69 @@ def test_server_stop_cancels_only_running_background_jobs(plugin_handlers):
     assert srv.running is False
     running_task.cancel.assert_called_once_with()
     finished_task.cancel.assert_not_called()
+    assert "job2" not in srv._jobs
+    assert "job1" in srv._jobs
+
+
+def test_server_stop_and_finish_job_restores_output_mtime_and_releases_lease(
+    plugin_handlers, monkeypatch, tmp_path
+):
+    import os
+
+    import qgis_listener.credentials as creds_mod
+    import qgis_listener.server as server_mod
+
+    out_file = tmp_path / "existing.gpkg"
+    out_file.write_bytes(b"old-output")
+    orig_ns = os.stat(out_file).st_mtime_ns
+
+    srv = server_mod.QgisMCPServer()
+    srv.running = True
+    monkeypatch.setattr(srv, "_output_paths", lambda alg, params: [str(out_file)])
+    existing = srv._output_files_before("native:buffer", {"OUTPUT": str(out_file)})
+    # Confirm _output_files_before actually backdated the file by 10 seconds.
+    assert os.stat(out_file).st_mtime_ns == orig_ns - 10_000_000_000
+
+    lease = creds_mod.acquire_credential_lease(background=True)
+    assert isinstance(creds_mod.QgsCredentials.instance(), creds_mod._QuietCredentials)
+
+    context = MagicMock()
+    running_task = MagicMock()
+    job = {
+        "id": "job1",
+        "algorithm": "native:buffer",
+        "state": "running",
+        "started": 0.0,
+        "parameters": {"OUTPUT": str(out_file)},
+        "load_results": False,
+        "ellipsoid": None,
+        "existing": existing,
+        "task": running_task,
+        "context": context,
+        "feedback": MagicMock(),
+        "_cred_lease": lease,
+    }
+    srv._jobs["job1"] = job
+    srv._jobs["job_done"] = {"id": "job_done", "state": "succeeded"}
+
+    srv.stop()
+
+    # Finished jobs are pruned and GUI credentials are restored immediately on stop.
+    assert "job_done" not in srv._jobs
+    running_task.cancel.assert_called_once_with()
+    assert lease.released is True
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+    # When Qt later delivers the executed signal, _finish_job restores mtime and cleans up.
+    srv._finish_job(job, False, {})
+
+    assert job["state"] == "cancelled"
+    assert job["error"] == "Server stopped"
+    assert os.stat(out_file).st_mtime_ns == orig_ns
+    for key in ("task", "context", "feedback", "existing", "_cred_lease"):
+        assert key not in job
+    context.temporaryLayerStore.return_value.removeAllMapLayers.assert_called_once_with()
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
 
 
 def test_export_3d_layout_png_deletes_layout_on_early_error(plugin_handlers, monkeypatch):

@@ -403,11 +403,18 @@ class QgisMCPServer(
         self.running = False
         self._stopped = True
 
-        for job in list(getattr(self, "_jobs", {}).values()):
-            if job.get("state") == "running":
-                job["stopped"] = True
-                with contextlib.suppress(Exception):
-                    job["task"].cancel()
+        jobs = getattr(self, "_jobs", None)
+        if jobs:
+            for job_id, job in list(jobs.items()):
+                lease = job.pop("_cred_lease", None)
+                if lease is not None:
+                    lease.release()
+                if job.get("state") == "running":
+                    job["stopped"] = True
+                    with contextlib.suppress(Exception):
+                        job["task"].cancel()
+                else:
+                    jobs.pop(job_id, None)
 
         with contextlib.suppress(Exception):
             msg_log = QgsApplication.messageLog()
