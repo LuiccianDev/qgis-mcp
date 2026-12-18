@@ -7,7 +7,7 @@ catching invalid inputs early with clear ToolError messages.
 import html
 import re
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -347,6 +347,80 @@ class LayerStyleParams(BaseModel):
         return stripped
 
 
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f]")
+_AUTHCFG_RE = re.compile(r"(?:^|[^a-z0-9_])authcfg\s*=", re.IGNORECASE)
+_URI_SCHEME_RE = re.compile(r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE)
+_REMOTE_VSI_RE = re.compile(
+    r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|$)",
+    re.IGNORECASE,
+)
+_REMOTE_DRIVER_PREFIX_RE = re.compile(
+    r"^\s*(?:pg|wfs|wms|wcs|oci|mysql|mssql|oapif|esrijson|eeda|ngw|stacit|stacta|http|https|ftp)\s*:",
+    re.IGNORECASE,
+)
+
+
+def _validate_local_output_path(v: str) -> str:
+    """Validate a local filesystem export path, rejecting remote URIs, UNC, /vsi*, and authcfg."""
+    if not v.strip():
+        raise ValueError("Export output path must not be empty")
+    current = v
+    for _ in range(6):
+        if _CONTROL_CHAR_RE.search(current):
+            raise ValueError("Export output path must not contain control characters")
+        if _AUTHCFG_RE.search(current):
+            raise ValueError("Export output path must not inject authcfg provider parameters")
+        stripped = current.strip()
+        if stripped.startswith("<"):
+            raise ValueError("Inline XML is not allowed for export output paths")
+        normalized = stripped.replace("\\", "/")
+        if normalized.startswith("//"):
+            raise ValueError("UNC or network share paths are not allowed for export outputs")
+        if normalized.lower().startswith("/vsi") or _REMOTE_VSI_RE.search(normalized):
+            raise ValueError(
+                "GDAL virtual filesystem (/vsi*) paths are not allowed for export outputs"
+            )
+        if _REMOTE_DRIVER_PREFIX_RE.match(current):
+            raise ValueError("Remote driver prefixes are not allowed for export outputs")
+        parsed = urlsplit(normalized)
+        if (
+            _URI_SCHEME_RE.search(current)
+            or len(parsed.scheme) > 1
+            or (not parsed.scheme and parsed.netloc)
+        ):
+            raise ValueError(
+                "Export output path must be a local file path, not a remote URL or URI"
+            )
+        decoded = html.unescape(unquote(current))
+        if decoded == current:
+            break
+        current = decoded
+    return v
+
+
+class ExportLayerParams(BaseModel):
+    """Validation for export_layer parameters."""
+
+    layer_id: str = Field(min_length=1, description="Layer ID to export")
+    output_path: str = Field(min_length=1, description="Local destination file path")
+    target_crs: str | None = Field(default=None, description="Optional target CRS")
+    filter_expression: str | None = Field(
+        default=None, description="Optional QGIS filter expression (vector only)"
+    )
+
+    @field_validator("layer_id")
+    @classmethod
+    def layer_id_not_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("layer_id must not be empty")
+        return v
+
+    @field_validator("output_path")
+    @classmethod
+    def output_path_is_local(cls, v: str) -> str:
+        return _validate_local_output_path(v)
+
+
 class LayoutExportParams(BaseModel):
     """Validation for export_layout parameters."""
 
@@ -575,6 +649,7 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "create_postgresql_connection": PostgreSQLConnectionParams,
     "execute_processing": ProcessingParams,
     "execute_processing_batch": ProcessingParams,
+    "export_layer": ExportLayerParams,
     "export_layout": LayoutExportParams,
     "field_calculator": FieldCalculatorParams,
     "get_3d_screenshot": Screenshot3DParams,

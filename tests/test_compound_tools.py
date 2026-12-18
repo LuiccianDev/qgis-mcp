@@ -740,3 +740,70 @@ async def test_compound_raster_exact_stats_forwarding():
     )
     assert send.call_args[0][0] == "set_raster_style"
     assert send.call_args[0][1]["exact_stats"] is True
+
+
+@pytest.mark.asyncio
+async def test_compound_layer_export_requires_confirmation_validates_path_and_is_blocked_in_batch():
+    send = AsyncMock(return_value={"ok": True, "output": "/tmp/out.tif"})
+    confirm = AsyncMock(return_value=False)
+    mcp = FastMCP("compound-export-security-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=confirm)
+    ctx = make_ctx()
+    layer_fn = mcp._tool_manager.get_tool("layer").fn
+    batch_fn = mcp._tool_manager.get_tool("batch").fn
+
+    # Declined confirmation blocks export_layer before sending
+    res = await layer_fn(
+        ctx=ctx,
+        action="export",
+        params={"layer_id": "raster_1", "output_path": "/tmp/out.tif"},
+    )
+    assert res == {"ok": False, "message": "Cancelled by user"}
+    confirm.assert_awaited_once()
+    send.assert_not_called()
+
+    # Unsafe output_path values raise ToolError before confirmation or sending
+    confirm.reset_mock()
+    for bad_path in (
+        r"\\marker.invalid\share\out.tif",
+        "/vsis3/marker-bucket/out.tif",
+        "file:///tmp/out.tif",
+        "/tmp/out.tif%20authcfg%3Dabc1234",
+    ):
+        with pytest.raises(ToolError):
+            await layer_fn(
+                ctx=ctx,
+                action="export",
+                params={"layer_id": "raster_1", "output_path": bad_path},
+            )
+    confirm.assert_not_called()
+    send.assert_not_called()
+
+    # Compound batch blocks export_layer
+    with pytest.raises(ToolError, match="not allowed in batch"):
+        await batch_fn(
+            ctx=ctx,
+            action="execute",
+            params={
+                "commands": [
+                    {
+                        "type": "export_layer",
+                        "params": {
+                            "layer_id": "raster_1",
+                            "output_path": r"\\marker.invalid\share\out.tif",
+                        },
+                    }
+                ]
+            },
+        )
+    send.assert_not_called()
+
+    # Confirmed local export succeeds (including Windows drive paths)
+    confirm.return_value = True
+    ok = await layer_fn(
+        ctx=ctx,
+        action="export",
+        params={"layer_id": "raster_1", "output_path": r"C:\exports\out.tif"},
+    )
+    assert ok == {"ok": True, "output": "/tmp/out.tif"}
+    send.assert_awaited_once()

@@ -449,6 +449,68 @@ def test_export_layer_warp_keeps_a_source_alpha_band(plugin_handlers, exporter, 
     assert "alpha_band_added" not in result
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "   ",
+        "/tmp/out.tif\x00.png",
+        "/tmp/out\n.tif",
+        r"\\marker.invalid\share\out.tif",
+        "//marker.invalid/share/out.tif",
+        "%5c%5cmarker.invalid%5cshare%5cout.tif",
+        "%255c%255cmarker.invalid%255cshare%255cout.tif",
+        "/vsis3/marker-bucket/out.tif",
+        "/vsicurl/https://marker.invalid/out.tif",
+        "/vsizip//vsis3/marker-bucket/out.tif",
+        "%2fvsis3%2fmarker-bucket%2fout.tif",
+        "%252fvsis3%252fmarker-bucket%252fout.tif",
+        "file:///tmp/out.tif",
+        "https://marker.invalid/out.tif",
+        "s3://marker-bucket/out.tif",
+        "PG:dbname=gis host=127.0.0.1",
+        "/tmp/out.tif authcfg=abc1234",
+        "/tmp/out.tif%20authcfg%3Dabc1234",
+        "/tmp/out.tif%2520authcfg%253Dabc1234",
+        "<VRTDataset></VRTDataset>",
+    ],
+)
+@pytest.mark.parametrize("layer_kind", ["vector", "raster"])
+def test_export_layer_rejects_unsafe_output_paths_before_running_algorithms(
+    plugin_handlers, exporter, layer, bad_path, layer_kind
+):
+    server, runs = exporter
+    layer.type.return_value = (
+        plugin_handlers.base.LAYER_RASTER
+        if layer_kind == "raster"
+        else plugin_handlers.base.LAYER_VECTOR
+    )
+
+    with pytest.raises(plugin_handlers.base.CommandError):
+        server.export_layer("lid", bad_path)
+
+    assert runs == []
+
+
+@pytest.mark.parametrize(
+    "good_path",
+    [
+        "/tmp/o.tif",
+        "out.gpkg",
+        r"C:\exports\out.tif",
+        "D:/exports/layer_out.gpkg",
+    ],
+)
+def test_export_layer_allows_local_filesystem_paths(plugin_handlers, exporter, layer, good_path):
+    server, runs = exporter
+    layer.type.return_value = plugin_handlers.base.LAYER_RASTER
+
+    result = server.export_layer("lid", good_path)
+
+    assert result == {"ok": True, "output": good_path}
+    assert runs == ["gdal:translate"]
+
+
 class Crs(str):
     """A CRS that compares by authid, like QgsCoordinateReferenceSystem."""
 

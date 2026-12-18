@@ -12,7 +12,7 @@ import re
 import tempfile
 import time
 from typing import ClassVar
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from qgis.core import (
     QgsLayerTreeGroup,
@@ -77,6 +77,7 @@ class LayerHandlers:
     )
     _LOCAL_RASTER_PROVIDERS: ClassVar[frozenset] = frozenset(("gdal",))
     _MAX_UNQUOTE_PASSES: ClassVar[int] = 5
+    _CONTROL_CHAR_RE: ClassVar[re.Pattern] = re.compile(r"[\x00-\x1f]")
     _AUTHCFG_RE: ClassVar[re.Pattern] = re.compile(r"(?:^|[^a-z0-9_])authcfg\s*=", re.IGNORECASE)
     _URI_SCHEME_RE: ClassVar[re.Pattern] = re.compile(
         r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE
@@ -158,6 +159,37 @@ class LayerHandlers:
                 raise CommandError(
                     "Remote data sources are not allowed for local layers. "
                     "Use add_web_layer for web services or add_layer_from_connection for databases."
+                )
+
+    @classmethod
+    def _validate_export_output_path(cls, path):
+        """Require a local filesystem destination path for layer exports."""
+        if not isinstance(path, str) or not path.strip():
+            raise CommandError("Invalid export output path")
+        cls._reject_authcfg(path, "Export output path")
+        for candidate in cls._iter_unquoted(path):
+            if cls._CONTROL_CHAR_RE.search(candidate):
+                raise CommandError("Export output path must not contain control characters")
+            stripped = candidate.strip()
+            if stripped.startswith("<"):
+                raise CommandError("Inline XML is not allowed for export output paths")
+            normalized = stripped.replace("\\", "/")
+            if normalized.startswith("//"):
+                raise CommandError("UNC or network share paths are not allowed for export outputs")
+            if normalized.lower().startswith("/vsi") or cls._REMOTE_VSI_RE.search(normalized):
+                raise CommandError(
+                    "GDAL virtual filesystem (/vsi*) paths are not allowed for export outputs"
+                )
+            if cls._REMOTE_DRIVER_PREFIX_RE.match(candidate):
+                raise CommandError("Remote driver prefixes are not allowed for export outputs")
+            parsed = urlsplit(normalized)
+            if (
+                cls._URI_SCHEME_RE.search(candidate)
+                or len(parsed.scheme) > 1
+                or (not parsed.scheme and parsed.netloc)
+            ):
+                raise CommandError(
+                    "Export output path must be a local file path, not a remote URL or URI"
                 )
 
     def _add_layer(self, path, name, provider, layer_class, kind):
@@ -1009,6 +1041,7 @@ class LayerHandlers:
         self, layer_id, output_path, target_crs=None, filter_expression=None, **kwargs
     ):
         """Export a vector/raster layer to disk. target_crs reprojects; format by extension."""
+        self._validate_export_output_path(output_path)
         layer = self._layer(layer_id)
         if layer.type() == LAYER_VECTOR:
             return self._export_vector_layer(layer, output_path, target_crs, filter_expression)
