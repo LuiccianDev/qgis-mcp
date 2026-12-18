@@ -12,7 +12,7 @@ import re
 import tempfile
 import time
 from typing import ClassVar
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from qgis.core import (
     QgsLayerTreeGroup,
@@ -82,11 +82,13 @@ class LayerHandlers:
         r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE
     )
     _REMOTE_VSI_RE: ClassVar[re.Pattern] = re.compile(
-        r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|$)",
+        r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|\?|$)",
         re.IGNORECASE,
     )
     _REMOTE_DRIVER_PREFIX_RE: ClassVar[re.Pattern] = re.compile(
-        r"^\s*(?:pg|wfs|wms|wcs|oci|mysql|mssql|oapif|esrijson|eeda|ngw|stacit|stacta|http|https|ftp)\s*:",
+        r"^\s*(?:pg|postgresql|wfs|wms|wmts|wcs|ogcapi|oapif|xyz|oci|mysql|mssql|mssqlspatial|"
+        r"odbc|mongodb|mongodbv3|dods|elastic|couchdb|cloudant|carto|cartodb|amigocloud|"
+        r"plscenes|sosi|esrijson|eeda|ngw|stacit|stacta|http|https|ftp|ftps|sftp)\s*:",
         re.IGNORECASE,
     )
 
@@ -125,6 +127,25 @@ class LayerHandlers:
         return normalized
 
     @classmethod
+    def _validate_uri_schemes(cls, normalized):
+        """Reject non-file URI schemes and remote file:// authorities or UNC paths."""
+        for match in cls._URI_SCHEME_RE.finditer(normalized):
+            scheme = match.group(1)
+            if scheme.lower() != "file":
+                raise CommandError(
+                    f"Remote URI scheme '{scheme}://' is not allowed for local layers. "
+                    "Use add_web_layer for web services or add_layer_from_connection for databases."
+                )
+            parsed = urlsplit(normalized[match.start(1) :])
+            if (parsed.netloc and parsed.netloc.lower() != "localhost") or parsed.path.startswith(
+                "//"
+            ):
+                raise CommandError(
+                    "Remote file:// URIs are not allowed for local layers. "
+                    "Use add_web_layer for web services or add_layer_from_connection for databases."
+                )
+
+    @classmethod
     def _validate_local_source(cls, path):
         """Validate that a local layer *path* does not inject authcfg, XML, UNC, or remote URIs."""
         if (
@@ -141,19 +162,15 @@ class LayerHandlers:
                     "Inline XML layer definitions are not allowed for local layers. "
                     "Use add_web_layer for web services or add_layer_from_connection for databases."
                 )
-            if stripped.startswith(("\\\\", "//")):
+            normalized = stripped.replace("\\", "/")
+            if normalized.startswith("//"):
                 raise CommandError(
                     "UNC or network share paths are not allowed for local layers. "
                     "Use add_web_layer for web services or add_layer_from_connection for databases."
                 )
-            for scheme in cls._URI_SCHEME_RE.findall(candidate):
-                if scheme.lower() != "file":
-                    raise CommandError(
-                        f"Remote URI scheme '{scheme}://' is not allowed for local layers. "
-                        "Use add_web_layer for web services or add_layer_from_connection for databases."
-                    )
-            if cls._REMOTE_VSI_RE.search(candidate) or cls._REMOTE_DRIVER_PREFIX_RE.match(
-                candidate
+            cls._validate_uri_schemes(normalized)
+            if cls._REMOTE_VSI_RE.search(normalized) or cls._REMOTE_DRIVER_PREFIX_RE.match(
+                stripped
             ):
                 raise CommandError(
                     "Remote data sources are not allowed for local layers. "
