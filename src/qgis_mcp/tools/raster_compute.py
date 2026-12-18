@@ -6,6 +6,7 @@ from mcp.types import ToolAnnotations
 
 from qgis_mcp.helpers import checked_timeout
 from qgis_mcp.tools.base import BaseToolset, Context
+from qgis_mcp.validation import RasterCalculatorParams, ZonalStatisticsParams
 
 
 class RasterComputeToolset(BaseToolset):
@@ -34,17 +35,24 @@ class RasterComputeToolset(BaseToolset):
             timeout: int | None = None,
             instance: str | None = None,
         ) -> dict:
+            validated = self.validate(
+                RasterCalculatorParams,
+                expression=expression,
+                output_path=output_path,
+                reference_layer=reference_layer,
+                timeout=timeout,
+            )
             await ctx.info("Computing raster expression...")
             params: dict[str, Any] = {
-                "expression": expression,
-                "output_path": output_path,
-                "reference_layer": reference_layer,
+                "expression": validated.expression,
+                "output_path": validated.output_path,
+                "reference_layer": validated.reference_layer,
             }
-            if timeout is None:
+            if validated.timeout is None:
                 socket_timeout = timeout_long
             else:
-                params["timeout"] = checked_timeout(timeout)
-                socket_timeout = int(timeout) + 5
+                params["timeout"] = checked_timeout(validated.timeout)
+                socket_timeout = int(validated.timeout) + 5
             return await _send(
                 "raster_calculator",
                 params,
@@ -69,16 +77,25 @@ class RasterComputeToolset(BaseToolset):
             output_path: str | None = None,
             instance: str | None = None,
         ) -> dict:
+            validated = self.validate(
+                ZonalStatisticsParams,
+                polygon_layer=polygon_layer,
+                raster_layer=raster_layer,
+                band=band,
+                prefix=prefix,
+                stats=stats,
+                output_path=output_path,
+            )
             await ctx.info("Computing zonal statistics...")
             return await _send(
                 "zonal_statistics",
                 {
-                    "polygon_layer": polygon_layer,
-                    "raster_layer": raster_layer,
-                    "band": band,
-                    "prefix": prefix,
-                    "stats": stats,
-                    "output_path": output_path,
+                    "polygon_layer": validated.polygon_layer,
+                    "raster_layer": validated.raster_layer,
+                    "band": validated.band,
+                    "prefix": validated.prefix,
+                    "stats": validated.stats,
+                    "output_path": validated.output_path,
                 },
                 timeout=timeout_long,
                 instance=instance,

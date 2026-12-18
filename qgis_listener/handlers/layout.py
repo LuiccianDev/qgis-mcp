@@ -430,6 +430,7 @@ class LayoutHandlers:
     @command
     def export_atlas(self, layout_name, output_path, format="pdf", dpi=300, timeout=None, **kwargs):
         """Export an atlas: single multi-page PDF, or one image file per feature."""
+        self._validate_local_output_path(output_path, "Atlas output_path")
         dpi = validate_dpi(dpi)
         self._require_str(format, "format")
         fmt = format.lower()

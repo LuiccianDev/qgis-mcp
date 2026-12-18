@@ -30,14 +30,14 @@ class RenderingToolset(BaseToolset):
             path: str | None = None,
             instance: str | None = None,
         ) -> list:
-            validated = self.validate(RenderMapParams, width=width, height=height)
+            validated = self.validate(RenderMapParams, width=width, height=height, path=path)
             await ctx.info("Rendering map...")
             await ctx.report_progress(0, 100)
             params: dict = {"width": validated.width, "height": validated.height}
-            if path:
-                params["path"] = path
+            if validated.path is not None:
+                params["path"] = validated.path
             result = await _send(
                 "render_map_base64", params, timeout=timeout_long, instance=instance
             )
             await ctx.report_progress(100, 100)
-            return make_render_response(result, validated.width, validated.height, path)
+            return make_render_response(result, validated.width, validated.height, validated.path)

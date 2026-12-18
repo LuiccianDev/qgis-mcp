@@ -33,11 +33,15 @@ from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
     AddRasterLayerParams,
     AddVectorLayerParams,
+    ExportAtlasParams,
     FeatureQueryParams,
     LayerPaginationParams,
     PostgreSQLConnectionParams,
+    RasterCalculatorParams,
     RenderMapParams,
     SettingKeyParams,
+    SpatialJoinParams,
+    ZonalStatisticsParams,
     validate_batch_commands,
     validate_params,
 )
@@ -937,22 +941,41 @@ class CompoundToolset:
         ) -> dict[str, Any] | list:
             return await _dispatch("canvas", canvas_actions, ctx, action, params)
 
+    async def _render_export_atlas(self, ctx: Context, kwargs: dict[str, Any]) -> dict[str, Any]:
+        v = validate_params(
+            ExportAtlasParams,
+            layout_name=kwargs["layout_name"],
+            output_path=kwargs["output_path"],
+            format=kwargs.get("format", "pdf"),
+            dpi=kwargs.get("dpi", 300),
+            timeout=kwargs.get("timeout"),
+        )
+        await ctx.info(f"Exporting atlas '{v.layout_name}'")
+        payload: dict[str, Any] = {
+            "layout_name": v.layout_name,
+            "output_path": v.output_path,
+            "format": v.format,
+            "dpi": v.dpi,
+        }
+        socket_timeout = _with_timeout(payload, kwargs)
+        return await self._send("export_atlas", payload, timeout=socket_timeout)
+
     def _register_render(self) -> None:
         async def render_map(ctx, kwargs):
             v = validate_params(
                 RenderMapParams,
                 width=kwargs.get("width", 800),
                 height=kwargs.get("height", 600),
+                path=kwargs.get("path"),
             )
             await ctx.info("Rendering map...")
             await ctx.report_progress(0, 100)
             payload: dict[str, Any] = {"width": v.width, "height": v.height}
-            path = kwargs.get("path")
-            if path:
-                payload["path"] = path
+            if v.path is not None:
+                payload["path"] = v.path
             result = await self._send("render_map_base64", payload, timeout=TIMEOUT_LONG)
             await ctx.report_progress(100, 100)
-            return make_render_response(result, v.width, v.height, path)
+            return make_render_response(result, v.width, v.height, v.path)
 
         async def render_remove_layout(ctx, kwargs):
             name = kwargs["layout_name"]
@@ -969,17 +992,6 @@ class CompoundToolset:
             return await self._send(
                 "remove_layout_item", {"layout_name": layout_name, "item_id": item_id}
             )
-
-        async def render_export_atlas(ctx, kwargs):
-            await ctx.info(f"Exporting atlas '{kwargs['layout_name']}'")
-            payload: dict[str, Any] = {
-                "layout_name": kwargs["layout_name"],
-                "output_path": kwargs["output_path"],
-                "format": kwargs.get("format", "pdf"),
-                "dpi": kwargs.get("dpi", 300),
-            }
-            socket_timeout = _with_timeout(payload, kwargs)
-            return await self._send("export_atlas", payload, timeout=socket_timeout)
 
         render_actions: dict[str, _Action] = {
             "map": render_map,
@@ -1005,7 +1017,7 @@ class CompoundToolset:
                     "dpi": kwargs.get("dpi", 300),
                 },
             ),
-            "export_atlas": render_export_atlas,
+            "export_atlas": self._render_export_atlas,
             **{
                 item_action: (
                     lambda ctx, kwargs, command=_LAYOUT_ITEM_COMMANDS[item_action], req=req, opt=opt: (
@@ -1637,42 +1649,68 @@ class CompoundToolset:
 
     def _register_analysis(self) -> None:
         async def analysis_spatial_join(ctx, kwargs):
+            v = validate_params(
+                SpatialJoinParams,
+                target_layer=kwargs["target_layer"],
+                join_layer=kwargs["join_layer"],
+                predicates=kwargs.get("predicates"),
+                join_fields=kwargs.get("join_fields"),
+                method=kwargs.get("method", 1),
+                prefix=kwargs.get("prefix", ""),
+                output_path=kwargs.get("output_path"),
+            )
             await ctx.info("Joining attributes by location...")
             return await self._send(
                 "spatial_join",
                 {
-                    "target_layer": kwargs["target_layer"],
-                    "join_layer": kwargs["join_layer"],
-                    "predicates": kwargs.get("predicates"),
-                    "join_fields": kwargs.get("join_fields"),
-                    "method": kwargs.get("method", 1),
-                    "prefix": kwargs.get("prefix", ""),
-                    "output_path": kwargs.get("output_path"),
+                    "target_layer": v.target_layer,
+                    "join_layer": v.join_layer,
+                    "predicates": v.predicates,
+                    "join_fields": v.join_fields,
+                    "method": v.method,
+                    "prefix": v.prefix,
+                    "output_path": v.output_path,
                 },
                 timeout=TIMEOUT_LONG,
             )
 
         async def analysis_zonal_statistics(ctx, kwargs):
+            v = validate_params(
+                ZonalStatisticsParams,
+                polygon_layer=kwargs["polygon_layer"],
+                raster_layer=kwargs["raster_layer"],
+                band=kwargs.get("band", 1),
+                prefix=kwargs.get("prefix", "_"),
+                stats=kwargs.get("stats"),
+                output_path=kwargs.get("output_path"),
+            )
             await ctx.info("Computing zonal statistics...")
             return await self._send(
                 "zonal_statistics",
                 {
-                    "polygon_layer": kwargs["polygon_layer"],
-                    "raster_layer": kwargs["raster_layer"],
-                    "band": kwargs.get("band", 1),
-                    "prefix": kwargs.get("prefix", "_"),
-                    "stats": kwargs.get("stats"),
-                    "output_path": kwargs.get("output_path"),
+                    "polygon_layer": v.polygon_layer,
+                    "raster_layer": v.raster_layer,
+                    "band": v.band,
+                    "prefix": v.prefix,
+                    "stats": v.stats,
+                    "output_path": v.output_path,
                 },
                 timeout=TIMEOUT_LONG,
             )
 
         async def analysis_raster_calculator(ctx, kwargs):
+            v = validate_params(
+                RasterCalculatorParams,
+                expression=kwargs["expression"],
+                output_path=kwargs["output_path"],
+                reference_layer=kwargs.get("reference_layer"),
+                timeout=kwargs.get("timeout"),
+            )
             await ctx.info("Computing raster expression...")
             payload: dict[str, Any] = {
-                "expression": kwargs["expression"],
-                "output_path": kwargs["output_path"],
-                "reference_layer": kwargs.get("reference_layer"),
+                "expression": v.expression,
+                "output_path": v.output_path,
+                "reference_layer": v.reference_layer,
             }
             socket_timeout = _with_timeout(payload, kwargs)
             return await self._send("raster_calculator", payload, timeout=socket_timeout)

@@ -609,3 +609,151 @@ def test_dispatch_returns_clean_client_error_without_internal_flag(
     assert resp["status"] == "error"
     assert not resp.get("internal"), f"Unexpected internal error for {cmd_type}: {resp}"
     assert math.isfinite(1.0)  # keep math imported for explicit sanity checks
+
+
+# ---------------------------------------------------------------------------
+# Local output-path validation on file-writing handlers
+# ---------------------------------------------------------------------------
+
+_BAD_OUTPUT_PATHS = [
+    None,
+    123,
+    "",
+    "   ",
+    r"\\127.0.0.1\share\canary.png",
+    "//127.0.0.1/share/canary.png",
+    r"\/127.0.0.1/share/canary.png",
+    "/vsicurl/http://127.0.0.1/canary.tif",
+    "/vsis3/bucket/canary.tif",
+    "%2fvsicurl%2fhttp://127.0.0.1/canary.tif",
+    "&#47;vsicurl&#47;http://127.0.0.1/canary.tif",
+    "%5c%5c127.0.0.1%5cshare%5ccanary.png",
+    "&#92;&#92;127.0.0.1&#92;share&#92;canary.png",
+    "http://127.0.0.1/canary.tif",
+    "https://example.com/canary.png",
+    "file:///tmp/canary.png",
+    "/tmp/out\x00.png",
+    "/tmp/out\n.png",
+    "/tmp/out\r.png",
+    "/tmp/out%00.png",
+]
+
+
+@pytest.mark.parametrize(
+    "good_path",
+    [
+        "/tmp/map.pdf",
+        r"C:\exports\map.pdf",
+        "D:/exports/out.tif",
+        "relative/out.gpkg",
+    ],
+)
+def test_validate_local_output_path_accepts_valid_local_paths(plugin_handlers, good_path):
+    plugin_handlers.base.HandlerBase._validate_local_output_path(good_path)
+
+
+@pytest.mark.parametrize("bad_path", _BAD_OUTPUT_PATHS)
+def test_validate_local_output_path_rejects_unsafe_paths(plugin_handlers, bad_path):
+    base_mod = plugin_handlers.base
+    with pytest.raises(base_mod.CommandError):
+        base_mod.HandlerBase._validate_local_output_path(bad_path)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        r"\\127.0.0.1\share\canary.png",
+        "//127.0.0.1/share/canary.png",
+        "/vsicurl/http://127.0.0.1/canary.tif",
+        "http://127.0.0.1/canary.tif",
+        "/tmp/canary\x00.png",
+        "/tmp/canary\n.png",
+    ],
+)
+def test_file_writing_handlers_reject_unsafe_output_paths_before_sinks(
+    plugin_handlers, monkeypatch, bad_path
+):
+    base_mod = plugin_handlers.base
+    layout_mod = plugin_handlers.layout
+    canvas_mod = plugin_handlers.canvas
+    proc_mod = plugin_handlers.processing
+
+    # 1. export_atlas: rejects before _get_layout / os.makedirs / QgsLayoutExporter
+    class LayoutServer(layout_mod.LayoutHandlers, base_mod.HandlerBase):
+        pass
+
+    layout_srv = LayoutServer()
+    get_layout = MagicMock(side_effect=AssertionError("_get_layout must not be called"))
+    makedirs = MagicMock(side_effect=AssertionError("os.makedirs must not be called"))
+    monkeypatch.setattr(layout_srv, "_get_layout", get_layout)
+    monkeypatch.setattr(layout_mod.os, "makedirs", makedirs)
+    with pytest.raises(base_mod.CommandError):
+        layout_srv.export_atlas("AtlasLayout", bad_path, format="png")
+    get_layout.assert_not_called()
+    makedirs.assert_not_called()
+
+    # 2. render_map_base64: rejects before _canvas / rendering / img.save
+    class CanvasServer(canvas_mod.CanvasHandlers, base_mod.HandlerBase):
+        pass
+
+    canvas_srv = CanvasServer()
+    canvas_fn = MagicMock(side_effect=AssertionError("_canvas must not be called"))
+    monkeypatch.setattr(canvas_srv, "_canvas", canvas_fn)
+    with pytest.raises(base_mod.CommandError):
+        canvas_srv.render_map_base64(width=64, height=64, path=bad_path)
+    canvas_fn.assert_not_called()
+
+    # 3. raster_calculator, zonal_statistics, spatial_join: reject before sinks
+    class ProcServer(proc_mod.ProcessingHandlers, base_mod.HandlerBase):
+        pass
+
+    proc_srv = ProcServer()
+    calc_entries = MagicMock(side_effect=AssertionError("_raster_calc_entries must not be called"))
+    get_vec = MagicMock(side_effect=AssertionError("_get_vector_layer must not be called"))
+    run_alg = MagicMock(side_effect=AssertionError("_run_alg_with_warnings must not be called"))
+    monkeypatch.setattr(proc_srv, "_raster_calc_entries", calc_entries)
+    monkeypatch.setattr(proc_srv, "_get_vector_layer", get_vec)
+    monkeypatch.setattr(proc_srv, "_run_alg_with_warnings", run_alg)
+
+    with pytest.raises(base_mod.CommandError):
+        proc_srv.raster_calculator('"dem@1" * 1', bad_path)
+    with pytest.raises(base_mod.CommandError):
+        proc_srv.zonal_statistics("poly_1", "rast_1", output_path=bad_path)
+    with pytest.raises(base_mod.CommandError):
+        proc_srv.spatial_join("t_1", "j_1", output_path=bad_path)
+
+    calc_entries.assert_not_called()
+    get_vec.assert_not_called()
+    run_alg.assert_not_called()
+
+
+def test_optional_in_memory_defaults_still_work_in_processing_handlers(
+    plugin_handlers, monkeypatch
+):
+    base_mod = plugin_handlers.base
+    proc_mod = plugin_handlers.processing
+
+    class ProcServer(proc_mod.ProcessingHandlers, base_mod.HandlerBase):
+        pass
+
+    proc_srv = ProcServer()
+    vec = MagicMock()
+    vec.featureCount.return_value = 2
+    rast = MagicMock()
+    captured = []
+
+    def fake_run(alg, params):
+        captured.append((alg, dict(params)))
+        return {"OUTPUT": params["OUTPUT"], "JOINED_COUNT": 2}, {}
+
+    monkeypatch.setattr(proc_srv, "_get_vector_layer", lambda _lid: vec)
+    monkeypatch.setattr(proc_srv, "_get_raster_layer", lambda _lid: rast)
+    monkeypatch.setattr(proc_srv, "_run_alg_with_warnings", fake_run)
+
+    zonal_res = proc_srv.zonal_statistics("poly_1", "rast_1")
+    join_res = proc_srv.spatial_join("t_1", "j_1")
+
+    assert zonal_res["output"] == "memory:zonal_stats"
+    assert join_res["output"] == "memory:joined"
+    assert captured[0][1]["OUTPUT"] == "memory:zonal_stats"
+    assert captured[1][1]["OUTPUT"] == "memory:joined"

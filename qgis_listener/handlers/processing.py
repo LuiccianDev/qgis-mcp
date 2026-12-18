@@ -1397,6 +1397,7 @@ class ProcessingHandlers:
         self, expression, output_path, reference_layer=None, timeout=None, **kwargs
     ):
         """Band math via QgsRasterCalculator. Reference loaded rasters as 'name@band'."""
+        self._validate_local_output_path(output_path, "Raster calculator output_path")
         budget = self._parse_timeout(timeout, self._PROCESSING_TIMEOUT)
         from qgis.analysis import QgsRasterCalculator
 
@@ -1454,6 +1455,8 @@ class ProcessingHandlers:
         stats: list of int codes (0=count,1=sum,2=mean,3=median,4=stdev,5=min,
         6=max,7=range,8=minority,9=majority,10=variety,11=variance).
         """
+        if output_path is not None:
+            self._validate_local_output_path(output_path, "Zonal statistics output_path")
         poly = self._get_vector_layer(polygon_layer)
         rast = self._get_raster_layer(raster_layer)
         params = {
@@ -1578,6 +1581,8 @@ class ProcessingHandlers:
         4=overlaps,5=within,6=crosses). method: 0=one-to-many, 1=first match,
         2=largest overlap.
         """
+        if output_path is not None:
+            self._validate_local_output_path(output_path, "Spatial join output_path")
         method = self._parse_int(method, "method")
         target = self._get_vector_layer(target_layer)
         join = self._get_vector_layer(join_layer)

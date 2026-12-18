@@ -4,6 +4,7 @@ Mixed into ``QgisMCPServer`` last, so the domain mixins can rely on these
 without importing each other.
 """
 
+import html
 import ipaddress
 import math
 import os
@@ -11,7 +12,7 @@ import re
 import socket
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from qgis.core import (
     QgsCoordinateReferenceSystem,
@@ -310,6 +311,63 @@ class HandlerBase:
             cls._check_ip_address(ipaddress.ip_address(resolved_host), allow_local, label)
         if resolved_hosts is not None:
             resolved_hosts.add(key)
+
+    _MAX_UNQUOTE_PASSES = 5
+    _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f]")
+    _URI_SCHEME_RE = re.compile(r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE)
+    _REMOTE_VSI_RE = re.compile(
+        r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|$)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _iter_unquoted_path(cls, value):
+        """Yield *value* and up to ``_MAX_UNQUOTE_PASSES`` percent/entity-decoded forms."""
+        current = value
+        yield current
+        for _ in range(cls._MAX_UNQUOTE_PASSES):
+            decoded = html.unescape(unquote(current))
+            if decoded == current:
+                break
+            current = decoded
+            yield current
+
+    @classmethod
+    def _validate_local_output_path(cls, path, label="Output path"):
+        """Require a local filesystem output path; reject UNC, remote URIs, control chars, and /vsi*.
+
+        File-writing handlers (export_atlas, render_map_base64, raster_calculator,
+        zonal_statistics, spatial_join) enforce this local-only output boundary
+        independently of the MCP server so direct socket callers cannot trigger
+        UNC SMB/NTLM leaks or GDAL remote virtual-filesystem writes.
+        """
+        if not isinstance(path, str):
+            raise CommandError(f"{label} must be a non-empty string")
+        if cls._CONTROL_CHAR_RE.search(path):
+            raise CommandError(f"{label} must not contain control characters")
+        if not path.strip():
+            raise CommandError(f"{label} must not be empty")
+        for candidate in cls._iter_unquoted_path(path):
+            if cls._CONTROL_CHAR_RE.search(candidate):
+                raise CommandError(f"{label} must not contain control characters")
+            stripped = candidate.strip()
+            normalized = stripped.replace("\\", "/")
+            if normalized.startswith("//"):
+                raise CommandError(
+                    f"{label} must be a local file path, not a UNC or network share path"
+                )
+            if normalized.lower().startswith("/vsi") or cls._REMOTE_VSI_RE.search(normalized):
+                raise CommandError(
+                    f"{label} must be a local file path, not a GDAL /vsi* virtual path"
+                )
+            parsed = urlsplit(normalized)
+            # Single-letter schemes are Windows drive prefixes (e.g. C:\exports\map.pdf).
+            if (
+                len(parsed.scheme) > 1
+                or (not parsed.scheme and parsed.netloc)
+                or any(len(scheme) > 1 for scheme in cls._URI_SCHEME_RE.findall(candidate))
+            ):
+                raise CommandError(f"{label} must be a local file path, not a remote URL or URI")
 
     @staticmethod
     def _validate_local_picture_path(path):

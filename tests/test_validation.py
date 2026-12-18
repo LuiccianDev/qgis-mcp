@@ -869,3 +869,216 @@ class TestLocalLayerPathValidation:
                 type="add_vector_layer",
                 params={"path": None},
             )
+
+
+class TestLocalOutputPathValidation:
+    """Tests for local output-path validation across models, batch, granular, and compound tools."""
+
+    _BAD_OUTPUT_PATHS = (
+        "",
+        "   ",
+        r"\\127.0.0.1\share\canary.png",
+        "//127.0.0.1/share/canary.png",
+        r"\/127.0.0.1/share/canary.png",
+        "/vsicurl/http://127.0.0.1/canary.tif",
+        "/vsis3/bucket/canary.tif",
+        "%2fvsicurl%2fhttp://127.0.0.1/canary.tif",
+        "&#47;vsicurl&#47;http://127.0.0.1/canary.tif",
+        "%5c%5c127.0.0.1%5cshare%5ccanary.png",
+        "&#92;&#92;127.0.0.1&#92;share&#92;canary.png",
+        "http://127.0.0.1/canary.tif",
+        "https://example.com/canary.png",
+        "file:///tmp/canary.png",
+        "/tmp/out\x00.png",
+        "/tmp/out\n.png",
+        "/tmp/out\r.png",
+        "/tmp/out%00.png",
+    )
+
+    @pytest.mark.parametrize(
+        "good_path",
+        [
+            "/tmp/map.pdf",
+            r"C:\exports\map.pdf",
+            "D:/exports/out.tif",
+            "relative/out.gpkg",
+        ],
+    )
+    def test_valid_local_output_paths_accepted(self, good_path):
+        from qgis_mcp.validation import (
+            ExportAtlasParams,
+            RasterCalculatorParams,
+            SpatialJoinParams,
+            ZonalStatisticsParams,
+            validate_batch_commands,
+        )
+
+        assert ExportAtlasParams(layout_name="Atlas", output_path=good_path).output_path == (
+            good_path
+        )
+        assert RenderMapParams(width=64, height=64, path=good_path).path == good_path
+        assert (
+            RasterCalculatorParams(expression='"dem@1" * 1', output_path=good_path).output_path
+            == good_path
+        )
+        assert (
+            ZonalStatisticsParams(
+                polygon_layer="poly_1", raster_layer="rast_1", output_path=good_path
+            ).output_path
+            == good_path
+        )
+        assert (
+            SpatialJoinParams(
+                target_layer="t_1", join_layer="j_1", output_path=good_path
+            ).output_path
+            == good_path
+        )
+        batch = [
+            {"type": "export_atlas", "params": {"layout_name": "Atlas", "output_path": good_path}},
+            {"type": "render_map_base64", "params": {"width": 64, "height": 64, "path": good_path}},
+            {
+                "type": "raster_calculator",
+                "params": {"expression": '"dem@1" * 1', "output_path": good_path},
+            },
+            {
+                "type": "zonal_statistics",
+                "params": {
+                    "polygon_layer": "poly_1",
+                    "raster_layer": "rast_1",
+                    "output_path": good_path,
+                },
+            },
+            {
+                "type": "spatial_join",
+                "params": {"target_layer": "t_1", "join_layer": "j_1", "output_path": good_path},
+            },
+        ]
+        assert validate_batch_commands(batch) == batch
+
+    def test_optional_none_output_paths_preserved(self):
+        from qgis_mcp.validation import (
+            SpatialJoinParams,
+            ZonalStatisticsParams,
+            validate_batch_commands,
+        )
+
+        assert RenderMapParams(width=64, height=64).path is None
+        assert ZonalStatisticsParams(polygon_layer="p", raster_layer="r").output_path is None
+        assert SpatialJoinParams(target_layer="t", join_layer="j").output_path is None
+        batch = [
+            {"type": "render_map_base64", "params": {"width": 64, "height": 64}},
+            {"type": "zonal_statistics", "params": {"polygon_layer": "p", "raster_layer": "r"}},
+            {"type": "spatial_join", "params": {"target_layer": "t", "join_layer": "j"}},
+        ]
+        assert validate_batch_commands(batch) == batch
+
+    @pytest.mark.parametrize("bad_path", _BAD_OUTPUT_PATHS)
+    def test_invalid_output_paths_rejected_in_models_and_batch(self, bad_path):
+        from qgis_mcp.validation import (
+            ExportAtlasParams,
+            RasterCalculatorParams,
+            SpatialJoinParams,
+            ZonalStatisticsParams,
+            validate_batch_commands,
+        )
+
+        with pytest.raises(ValidationError):
+            ExportAtlasParams(layout_name="Atlas", output_path=bad_path)
+        with pytest.raises(ValidationError):
+            RenderMapParams(width=64, height=64, path=bad_path)
+        with pytest.raises(ValidationError):
+            RasterCalculatorParams(expression='"dem@1" * 1', output_path=bad_path)
+        with pytest.raises(ValidationError):
+            ZonalStatisticsParams(polygon_layer="p", raster_layer="r", output_path=bad_path)
+        with pytest.raises(ValidationError):
+            SpatialJoinParams(target_layer="t", join_layer="j", output_path=bad_path)
+
+        for cmd in (
+            {"type": "export_atlas", "params": {"layout_name": "Atlas", "output_path": bad_path}},
+            {"type": "render_map_base64", "params": {"width": 64, "height": 64, "path": bad_path}},
+            {
+                "type": "raster_calculator",
+                "params": {"expression": '"dem@1" * 1', "output_path": bad_path},
+            },
+            {
+                "type": "zonal_statistics",
+                "params": {"polygon_layer": "p", "raster_layer": "r", "output_path": bad_path},
+            },
+            {
+                "type": "spatial_join",
+                "params": {"target_layer": "t", "join_layer": "j", "output_path": bad_path},
+            },
+        ):
+            with pytest.raises(ToolError):
+                validate_batch_commands([cmd])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            r"\\127.0.0.1\share\canary.png",
+            "//127.0.0.1/share/canary.png",
+            "/vsicurl/http://127.0.0.1/canary.tif",
+            "http://127.0.0.1/canary.tif",
+            "/tmp/canary\x00.png",
+        ],
+    )
+    async def test_granular_and_compound_wrappers_reject_bad_output_paths(self, bad_path):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import qgis_mcp.server as srv
+        from qgis_mcp.compound_tools import register_compound_tools
+        from qgis_mcp.tools.base import FastMCP
+
+        ctx = MagicMock(info=AsyncMock(), report_progress=AsyncMock())
+
+        with patch("qgis_mcp.server._send_sync") as mock_send_sync:
+            with pytest.raises(ToolError):
+                await srv.export_atlas(ctx, layout_name="Atlas", output_path=bad_path)
+            with pytest.raises(ToolError):
+                await srv.render_map(ctx, width=64, height=64, path=bad_path)
+            with pytest.raises(ToolError):
+                await srv.raster_calculator(ctx, expression='"dem@1" * 1', output_path=bad_path)
+            with pytest.raises(ToolError):
+                await srv.zonal_statistics(
+                    ctx, polygon_layer="p", raster_layer="r", output_path=bad_path
+                )
+            with pytest.raises(ToolError):
+                await srv.spatial_join(ctx, target_layer="t", join_layer="j", output_path=bad_path)
+            mock_send_sync.assert_not_called()
+
+        send = AsyncMock(return_value={"ok": True})
+        mcp = FastMCP("output-path-compound-test")
+        register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+        render_fn = mcp._tool_manager.get_tool("render").fn
+        analysis_fn = mcp._tool_manager.get_tool("analysis").fn
+
+        with pytest.raises(ToolError):
+            await render_fn(
+                ctx=ctx,
+                action="export_atlas",
+                params={"layout_name": "Atlas", "output_path": bad_path},
+            )
+        with pytest.raises(ToolError):
+            await render_fn(
+                ctx=ctx, action="map", params={"width": 64, "height": 64, "path": bad_path}
+            )
+        with pytest.raises(ToolError):
+            await analysis_fn(
+                ctx=ctx,
+                action="raster_calculator",
+                params={"expression": '"dem@1" * 1', "output_path": bad_path},
+            )
+        with pytest.raises(ToolError):
+            await analysis_fn(
+                ctx=ctx,
+                action="zonal_statistics",
+                params={"polygon_layer": "p", "raster_layer": "r", "output_path": bad_path},
+            )
+        with pytest.raises(ToolError):
+            await analysis_fn(
+                ctx=ctx,
+                action="spatial_join",
+                params={"target_layer": "t", "join_layer": "j", "output_path": bad_path},
+            )
+        send.assert_not_called()
