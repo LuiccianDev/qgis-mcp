@@ -158,6 +158,20 @@ def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, 
             },
             {
                 "type": "execute_processing",
+                "params": {"algorithm": "r:custom_script", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {
+                    "algorithm": "native:savefeatures",
+                    "parameters": {
+                        "INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson",
+                        "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg",
+                    },
+                },
+            },
+            {
+                "type": "execute_processing",
                 "params": {"algorithm": "native:buffer", "parameters": {"OUTPUT": "memory:"}},
             },
             {
@@ -168,6 +182,8 @@ def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, 
     )
 
     assert [r["status"] for r in results] == [
+        "error",
+        "error",
         "error",
         "error",
         "error",

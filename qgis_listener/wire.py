@@ -8,7 +8,10 @@ side. Must stay importable on Python 3.9 (QGIS 3.28 ships it).
 from __future__ import annotations
 
 import errno
+import html
+import re
 import struct
+from urllib.parse import unquote
 
 HEADER_STRUCT = struct.Struct(">I")  # 4-byte big-endian uint32 length prefix
 RECV_CHUNK_SIZE = 65536
@@ -70,19 +73,7 @@ HIGH_RISK_ALGORITHM_SUBSTRINGS = frozenset(
     }
 )
 HIGH_RISK_ALGORITHMS = frozenset({"native:filedownloader"})
-HIGH_RISK_PROVIDER_PREFIXES = frozenset(
-    {
-        "script:",
-        "model:",
-        "gdal:",
-        "grass:",
-        "grass7:",
-        "saga:",
-        "sagang:",
-        "otb:",
-        "pdal:",
-    }
-)
+SAFE_PROVIDER_PREFIXES = frozenset({"native:", "qgis:", "3d:"})
 PROCESSING_BATCH_INSPECTED_COMMANDS = frozenset(
     {
         "execute_processing",
@@ -91,10 +82,89 @@ PROCESSING_BATCH_INSPECTED_COMMANDS = frozenset(
     }
 )
 
+_MAX_UNQUOTE_PASSES = 5
+_AUTHCFG_RE = re.compile(r"(?:^|[^a-z0-9_])authcfg\s*=", re.IGNORECASE)
+_URI_SCHEME_RE = re.compile(r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE)
+_REMOTE_VSI_RE = re.compile(
+    r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|\?|$)",
+    re.IGNORECASE,
+)
+_REMOTE_DRIVER_PREFIX_RE = re.compile(
+    r"^\s*(?:pg|postgres|postgresql|wfs|wms|wcs|oci|mysql|mssql|oapif|esrijson|eeda|ngw|stacit|stacta|http|https|ftp)\s*:",
+    re.IGNORECASE,
+)
+
+
+def _iter_unquoted(value: str):
+    """Yield *value* and up to ``_MAX_UNQUOTE_PASSES`` percent/entity-decoded forms."""
+    current = value
+    yield current
+    for _ in range(_MAX_UNQUOTE_PASSES):
+        decoded = html.unescape(unquote(current))
+        if decoded == current:
+            break
+        current = decoded
+        yield current
+
+
+def _unsafe_parameter_string_reason(value: str) -> str | None:
+    """Return a reason string if *value* embeds remote VSI, UNC, URI, XML, or authcfg."""
+    if "\x00" in value:
+        return "parameter contains null byte"
+    for candidate in _iter_unquoted(value):
+        stripped = candidate.strip()
+        if _AUTHCFG_RE.search(candidate):
+            return "parameter must not inject authcfg provider parameters"
+        if stripped.startswith("<"):
+            return "inline XML definitions are not allowed"
+        if stripped.startswith(("\\\\", "//")):
+            return "UNC or network share paths are not allowed"
+        for scheme in _URI_SCHEME_RE.findall(candidate):
+            if scheme.lower() != "file":
+                return f"remote URI scheme '{scheme}://' is not allowed"
+        if _REMOTE_VSI_RE.search(candidate):
+            return "remote VSI virtual filesystem paths are not allowed"
+        if _REMOTE_DRIVER_PREFIX_RE.match(candidate):
+            return "remote GDAL/OGR driver prefixes are not allowed"
+    return None
+
+
+def find_unsafe_processing_parameter(parameters: object, allowed_values=()) -> str | None:
+    """Recursively inspect nested strings in *parameters* and return the first violation reason."""
+    if parameters is None:
+        return None
+    stack = [parameters]
+    seen = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if item in allowed_values:
+                continue
+            reason = _unsafe_parameter_string_reason(item)
+            if reason is not None:
+                return reason
+        elif isinstance(item, dict):
+            obj_id = id(item)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            obj_id = id(item)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            stack.extend(item)
+    return None
+
+
+def has_high_risk_parameters(parameters: object) -> bool:
+    """Return True if *parameters* contains any remote VSI, UNC, URI, XML, or authcfg string."""
+    return find_unsafe_processing_parameter(parameters) is not None
+
 
 def is_high_risk_algorithm(algorithm: object, parameters: object = None) -> bool:
-    """Return True if *algorithm* can run SQL, write to databases, download URLs, or shell out."""
-    del parameters
+    """Return True if *algorithm* or *parameters* is high-risk or from an unlisted provider."""
     if not isinstance(algorithm, str):
         return False
     normalized = algorithm.strip().lower()
@@ -104,7 +174,9 @@ def is_high_risk_algorithm(algorithm: object, parameters: object = None) -> bool
         return True
     if any(sub in normalized for sub in HIGH_RISK_ALGORITHM_SUBSTRINGS):
         return True
-    return any(normalized.startswith(prefix) for prefix in HIGH_RISK_PROVIDER_PREFIXES)
+    if not any(normalized.startswith(prefix) for prefix in SAFE_PROVIDER_PREFIXES):
+        return True
+    return has_high_risk_parameters(parameters)
 
 
 def is_high_risk_processing_command(cmd_type: object, params: object) -> bool:

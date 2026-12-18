@@ -901,3 +901,96 @@ def test_list_processing_algorithms_allows_none_search(processing, plugin_handle
     with patch.object(registry, "algorithms", return_value=[]):
         res = server.list_processing_algorithms(search=None)
     assert res == {"algorithms": [], "count": 0}
+
+
+@pytest.mark.parametrize(
+    "bad_params",
+    [
+        {"INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "lyr", "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg"},
+        {"INPUT": "//127.0.0.1/share/canary.gpkg", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "http://127.0.0.1:9/canary.geojson", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "pg:host=127.0.0.1 dbname=gis", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "dbname=gis authcfg=secret1", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "<VRTDataset rasterXSize='1' rasterYSize='1'></VRTDataset>"},
+        {"LAYERS": ["lyr1", {"path": "%2Fvsicurl%2Fhttp%3A%2F%2F127.0.0.1%2Fa.geojson"}]},
+        {"INPUT": "&#47;vsicurl&#47;https&#58;//example.invalid/a.tif"},
+    ],
+)
+def test_processing_endpoints_reject_unsafe_parameters_before_utime_or_run(
+    processing, plugin_handlers, monkeypatch, bad_params
+):
+    """execute_processing, start_processing_job, and execute_processing_batch reject unsafe params."""
+    server, calls = processing
+    CommandError = plugin_handlers.processing.CommandError
+
+    before_calls = []
+    monkeypatch.setattr(
+        server,
+        "_output_files_before",
+        lambda alg, params: (before_calls.append((alg, params)), {})[1],
+    )
+
+    with pytest.raises(CommandError, match="Unsafe processing parameter"):
+        server.execute_processing("native:savefeatures", bad_params)
+    with pytest.raises(CommandError, match="Unsafe processing parameter"):
+        server.start_processing_job("native:savefeatures", bad_params)
+    with pytest.raises(CommandError, match="Unsafe processing parameter"):
+        server.execute_processing_batch("native:savefeatures", [bad_params])
+
+    assert calls["runner"] is None
+    assert before_calls == []
+
+
+def test_output_files_before_skips_unc_remote_and_symlinks(
+    processing, plugin_handlers, monkeypatch, tmp_path
+):
+    """_output_paths and _output_files_before never stat/utime UNC, remote URIs, or symlinks."""
+    server, _ = processing
+    real_file = tmp_path / "real.gpkg"
+    real_file.write_bytes(b"original")
+    orig_mtime = os.lstat(real_file).st_mtime_ns
+
+    link_file = tmp_path / "link.gpkg"
+    link_file.symlink_to(real_file)
+
+    assert not server._is_safe_local_output_path("\\\\127.0.0.1\\share\\canary.gpkg")
+    assert not server._is_safe_local_output_path("//127.0.0.1/share/canary.gpkg")
+    assert not server._is_safe_local_output_path("/vsicurl/http://127.0.0.1/a.gpkg")
+    assert not server._is_safe_local_output_path("http://127.0.0.1/a.gpkg")
+    assert not server._is_safe_local_output_path(str(link_file))
+    assert server._is_safe_local_output_path(str(real_file))
+
+    monkeypatch.setattr(
+        server,
+        "_output_paths",
+        lambda alg, params: [
+            "\\\\127.0.0.1\\share\\canary.gpkg",
+            "/vsicurl/http://127.0.0.1/a.gpkg",
+            str(link_file),
+        ],
+    )
+    utime_calls = []
+    monkeypatch.setattr(os, "utime", lambda *a, **k: utime_calls.append(a))
+
+    state = server._output_files_before("native:buffer", {"OUTPUT": str(link_file)})
+
+    assert state == {}
+    assert utime_calls == []
+    assert os.lstat(real_file).st_mtime_ns == orig_mtime
+
+
+def test_processing_allows_loaded_layer_ids_and_safe_local_outputs(
+    processing, plugin_handlers, tmp_path
+):
+    """Loaded layer IDs, TEMPORARY_OUTPUT, memory:, and plain local paths remain allowed."""
+    server, calls = processing
+    out_path = str(tmp_path / "buf.gpkg")
+    project = plugin_handlers.processing.QgsProject.instance.return_value
+    with patch.object(project, "mapLayers", return_value={"roads_123": _Layer("roads")}):
+        res = server.execute_processing(
+            "native:buffer",
+            {"INPUT": "roads_123", "DISTANCE": 10, "OUTPUT": out_path},
+        )
+    assert calls["runner"] == "run"
+    assert res["result"]["OUTPUT"] == out_path
