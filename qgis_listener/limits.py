@@ -24,14 +24,19 @@ MAX_ATLAS_PAGES = 200
 # Raster calculator output grid cap (raster_calculator)
 MAX_RASTER_CALC_PIXELS = 100_000_000  # 10,000 x 10,000
 
-# Feature query, SQL, and unique value caps
+# Feature query, mutation, selection, identify, SQL, and unique value caps
 MAX_FEATURE_LIMIT = 1000
 MAX_FEATURE_OFFSET = 100_000
+MAX_FEATURE_BATCH = 10_000
+MAX_SELECTION_FIDS = 10_000
+MAX_IDENTIFY_LIMIT = 1000
 MAX_SQL_ROWS = 10_000
 MAX_UNIQUE_VALUES = 10_000
 
-# Categorized symbology cap (_style_categorized)
+# Symbology caps (_style_categorized, _style_graduated, _raster_pseudocolor)
 MAX_CATEGORIZED_SYMBOLS = 500
+MIN_STYLE_CLASSES = 1
+MAX_STYLE_CLASSES = 100
 
 # Point list batch cap (sample_raster_values, transform_coordinates)
 MAX_POINTS_BATCH = 10_000
@@ -111,6 +116,19 @@ def validate_positive_finite(value, name):
         raise CommandError(f"{name} must be a positive finite number, got {value!r}") from exc
     if not math.isfinite(numeric) or numeric <= 0.0:
         raise CommandError(f"{name} must be a positive finite number, got {value!r}")
+    return numeric
+
+
+def validate_non_negative_finite(value, name):
+    """Ensure *value* is a non-negative finite float."""
+    if isinstance(value, bool):
+        raise CommandError(f"{name} must be a non-negative finite number, got {value!r}")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise CommandError(f"{name} must be a non-negative finite number, got {value!r}") from exc
+    if not math.isfinite(numeric) or numeric < 0.0:
+        raise CommandError(f"{name} must be a non-negative finite number, got {value!r}")
     return numeric
 
 
