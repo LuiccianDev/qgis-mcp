@@ -221,9 +221,10 @@ class ProcessingHandlers:
             )
         return None
 
-    @staticmethod
-    def _check_ellipsoid(ellipsoid):
+    @classmethod
+    def _check_ellipsoid(cls, ellipsoid):
         """Raise unless *ellipsoid* is one QGIS knows (or 'NONE')."""
+        cls._require_str(ellipsoid, "ellipsoid")
         known = QgsEllipsoidUtils.ellipsoidParameters(ellipsoid).valid
         # QGIS reports 'NONE' as invalid, but it is the planimetric setting.
         if not known and ellipsoid.upper() != "NONE":
@@ -601,14 +602,18 @@ class ProcessingHandlers:
 
     @command
     def list_processing_algorithms(self, search=None, provider=None, **kwargs):
+        if search is not None:
+            self._require_str(search, "search")
+        if provider is not None:
+            self._require_str(provider, "provider")
+        search_lower = search.lower() if search else None
         registry = QgsApplication.processingRegistry()
         algorithms = []
 
         for alg in registry.algorithms():
             if provider and alg.provider().id() != provider:
                 continue
-            if search:
-                search_lower = search.lower()
+            if search_lower:
                 in_id = search_lower in alg.id().lower()
                 in_name = search_lower in alg.displayName().lower()
                 if not in_id and not in_name:
@@ -1285,6 +1290,10 @@ class ProcessingHandlers:
         gets the results collected so far instead of a client timeout that loses all of
         them (#43).
         """
+        if not isinstance(parameters_list, list):
+            raise CommandError(
+                f"parameters_list must be a list, got {type(parameters_list).__name__}"
+            )
         budget = self._parse_timeout(timeout, self._PROCESSING_TIMEOUT)
         if ellipsoid is not None:
             # Once, up front: a bad ellipsoid is not a per-run failure.
@@ -1321,9 +1330,10 @@ class ProcessingHandlers:
             response["timed_out"] = True
         return response
 
-    @staticmethod
-    def _raster_calc_entries(project, expression):
+    @classmethod
+    def _raster_calc_entries(cls, project, expression):
         """Collect loaded rasters and referenced ``name@band`` entries, rejecting ambiguous names."""
+        cls._require_str(expression, "expression")
         from qgis.analysis import QgsRasterCalculatorEntry
 
         rasters = [layer for layer in project.mapLayers().values() if layer.type() == LAYER_RASTER]
@@ -1563,6 +1573,7 @@ class ProcessingHandlers:
         4=overlaps,5=within,6=crosses). method: 0=one-to-many, 1=first match,
         2=largest overlap.
         """
+        method = self._parse_int(method, "method")
         target = self._get_vector_layer(target_layer)
         join = self._get_vector_layer(join_layer)
         params = {
@@ -1580,7 +1591,7 @@ class ProcessingHandlers:
         # match (the default) kept one arbitrary match and dropped the rest.
         response.update(
             {
-                "method": self._JOIN_METHODS.get(int(method), str(method)),
+                "method": self._JOIN_METHODS.get(method, str(method)),
                 "target_features": target.featureCount(),
                 # Target features that found a match, whatever the method: a
                 # one-to-many layer has more rows than this.

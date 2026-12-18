@@ -319,14 +319,16 @@ class SystemHandlers:
     def get_message_log(self, level=None, tag=None, limit=100, **kwargs):
         entries = list(self._message_log)
         entries.reverse()  # newest first
-        if level:
-            # An unknown level ("error") used to filter everything out silently.
-            level = level.lower()
-            if level not in self._LEVEL_MAP.values():
-                raise CommandError(
-                    f"Unknown level: {level!r}. Use one of {sorted(self._LEVEL_MAP.values())}"
-                )
-            entries = [e for e in entries if e["level"] == level]
+        if level is not None:
+            self._require_str(level, "level")
+            if level:
+                # An unknown level ("error") used to filter everything out silently.
+                level = level.lower()
+                if level not in self._LEVEL_MAP.values():
+                    raise CommandError(
+                        f"Unknown level: {level!r}. Use one of {sorted(self._LEVEL_MAP.values())}"
+                    )
+                entries = [e for e in entries if e["level"] == level]
         if tag:
             entries = [e for e in entries if e["tag"] == tag]
         total = len(entries)

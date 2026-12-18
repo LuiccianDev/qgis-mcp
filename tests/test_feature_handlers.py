@@ -2032,3 +2032,99 @@ def test_set_layer_order_reports_missing_and_cross_group_layers(layers_server):
         server.set_layer_order(["a", "b"])
     root.findLayers.assert_called_once_with()
     root.findLayer.assert_not_called()
+
+
+def test_add_features_catches_qgs_cs_exception_without_mutating_layer(
+    server, features, layer, plugin_handlers, monkeypatch
+):
+    layer.isEditable.return_value = False
+    layer.fields.return_value = []
+    layer.geometryType.return_value = features.GEOM_UNKNOWN
+    layer.crs.return_value.authid.return_value = "EPSG:3857"
+
+    src_crs = MagicMock()
+    src_crs.isValid.return_value = True
+    monkeypatch.setattr(plugin_handlers.base, "QgsCoordinateReferenceSystem", lambda _c: src_crs)
+    monkeypatch.setattr(features, "QgsCoordinateTransform", MagicMock())
+
+    geom = MagicMock()
+    geom.isNull.return_value = False
+    geom.isGeosValid.return_value = True
+    geom.transform.side_effect = features.QgsCsException("out of bounds")
+    monkeypatch.setattr(features, "QgsGeometry", MagicMock(**{"fromWkt.return_value": geom}))
+    monkeypatch.setattr(features, "QgsWkbTypes", MagicMock(**{"hasZ.return_value": False}))
+
+    with pytest.raises(features.CommandError, match="failed to transform geometry"):
+        server.add_features("lid", [{"geometry_wkt": "POINT(0 90)"}], crs="EPSG:4326")
+
+    layer.addFeatures.assert_not_called()
+    layer.dataProvider.return_value.addFeatures.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_fid", [True, False, "1", 1.5, None, {"id": 1}, [1]])
+def test_feature_fid_validation_rejects_non_int_and_bool(server, features, layer, bad_fid):
+    CommandError = features.CommandError
+
+    with pytest.raises(CommandError, match="fids must contain only integers"):
+        server.update_features("lid", [{"fid": bad_fid, "attributes": {"a": 1}}])
+
+    with pytest.raises(CommandError, match="fids must contain only integers"):
+        server.update_feature_geometry("lid", [{"fid": bad_fid, "geometry_wkt": "POINT(0 0)"}])
+
+    with pytest.raises(CommandError, match="fids must contain only integers"):
+        server.delete_features("lid", fids=[bad_fid])
+
+    with pytest.raises(CommandError, match="fids must contain only integers"):
+        server.select_features("lid", fids=[bad_fid])
+
+    layer.deleteFeatures.assert_not_called()
+    layer.dataProvider.return_value.deleteFeatures.assert_not_called()
+    layer.selectByIds.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_fids", ["123", 123, {"fid": 1}, True])
+def test_delete_and_select_features_reject_non_list_fids(server, features, layer, bad_fids):
+    CommandError = features.CommandError
+
+    with pytest.raises(CommandError, match="fids must be a list of integers"):
+        server.delete_features("lid", fids=bad_fids)
+
+    with pytest.raises(CommandError, match="fids must be a list of integers"):
+        server.select_features("lid", fids=bad_fids)
+
+    layer.deleteFeatures.assert_not_called()
+    layer.selectByIds.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_str", [123, None, ["text"], {"a": 1}, True])
+def test_feature_handlers_reject_non_string_field_and_expression_inputs(
+    server, features, layer, bad_str
+):
+    CommandError = features.CommandError
+
+    with pytest.raises(CommandError, match="field_type must be a string"):
+        server.add_field("lid", "col", bad_str)
+
+    with pytest.raises(CommandError, match="field_name must be a string"):
+        server.add_field("lid", bad_str, "string")
+
+    with pytest.raises(CommandError, match="expression must be a string"):
+        server.validate_expression(bad_str)
+
+    with pytest.raises(CommandError, match="expression must be a string"):
+        server.evaluate_expression(bad_str)
+
+
+@pytest.mark.parametrize("bad_layers", ["lid", 123, {"a": 1}, False])
+def test_virtual_layer_definition_rejects_non_list_layers(server, features, bad_layers):
+    project = MagicMock()
+    with pytest.raises(features.CommandError, match="layers must be a list"):
+        server._virtual_layer_definition(project, "SELECT 1", bad_layers, None, None)
+
+
+def test_virtual_layer_definition_allows_none_layers(server, layer, plugin_handlers):
+    project = plugin_handlers.base.QgsProject.instance.return_value
+    layer.name.return_value = "cities"
+    project.mapLayers.return_value = {"lid": layer}
+    _defn, sources = server._virtual_layer_definition(project, "SELECT 1", None, None, None)
+    assert sources == ["cities"]

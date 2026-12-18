@@ -169,6 +169,8 @@ def plugin_handlers():
         sys.modules[name] = MagicMock()
     sys.modules["qgis.core"].QgsCredentials = FakeCredentials
     sys.modules["qgis.core"].QgsCsException = FakeQgsCsException
+    sys.modules["qgis.core"].QgsExpression.return_value.hasParserError.return_value = False
+    sys.modules["qgis.core"].QgsExpression.return_value.hasEvalError.return_value = False
     sys.modules["qgis.core"].QgsFeedback = FakeQObject
     sys.modules["qgis.core"].QgsProcessingFeedback = FakeQObject
     sys.modules["qgis.core"].QgsProviderConnectionException = FakeProviderConnectionException

@@ -342,7 +342,34 @@ class HandlerBase:
             dialog.reject()
 
     @staticmethod
-    def _layer(layer_id):
+    def _require_str(value, label):
+        """Ensure *value* is a ``str``, or raise :class:`CommandError`."""
+        if not isinstance(value, str):
+            raise CommandError(f"{label} must be a string, got {type(value).__name__}")
+        return value
+
+    @staticmethod
+    def _require_int_list(value, label="fids"):
+        """Ensure *value* is a list of non-bool integers, or raise :class:`CommandError`."""
+        if not isinstance(value, list):
+            raise CommandError(f"{label} must be a list of integers, got {type(value).__name__}")
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise CommandError(f"{label} must contain only integers, got {type(item).__name__}")
+        return value
+
+    @staticmethod
+    def _parse_int(value, label="value"):
+        """Parse *value* as a non-bool integer, or raise :class:`CommandError`."""
+        if isinstance(value, (bool, float)):
+            raise CommandError(f"{label} must be an integer, got {value!r}")
+        try:
+            return int(value)
+        except (TypeError, ValueError) as exc:
+            raise CommandError(f"{label} must be an integer, got {value!r}") from exc
+
+    @classmethod
+    def _layer(cls, layer_id):
         """The project layer with *layer_id*, or raise :class:`LayerNotFound`.
 
         Every handler that takes a ``layer_id`` needs exactly this lookup, and
@@ -350,6 +377,7 @@ class HandlerBase:
         membership test, a raise, and a ``mapLayer()`` call, with the wording of
         the error drifting between sites.
         """
+        cls._require_str(layer_id, "layer_id")
         layer = QgsProject.instance().mapLayer(layer_id)
         if layer is None:
             raise LayerNotFound(layer_id)
@@ -371,9 +399,10 @@ class HandlerBase:
             raise WrongLayerType(f"Not a raster layer: {layer_id}")
         return layer
 
-    @staticmethod
-    def _parse_crs(crs, label="CRS"):
+    @classmethod
+    def _parse_crs(cls, crs, label="CRS"):
         """The CRS *crs* names, or raise - an invalid one would transform nothing."""
+        cls._require_str(crs, label)
         parsed = QgsCoordinateReferenceSystem(crs)
         if not parsed.isValid():
             raise CommandError(f"Invalid {label}: {crs}")
@@ -570,14 +599,15 @@ class HandlerBase:
             if tree_view is not None:
                 tree_view.refreshLayerSymbology(layer.id())
 
-    @staticmethod
-    def _check_filter_expression(layer, expression):
+    @classmethod
+    def _check_filter_expression(cls, layer, expression):
         """Raise unless *expression* parses and prepares against *layer*.
 
         A filter that fails to parse, or names a field the layer lacks, matches
         nothing without raising - so "0 features" reads as a real answer when
         the filter never ran.
         """
+        cls._require_str(expression, "expression")
         expr = QgsExpression(expression)
         if expr.hasParserError():
             raise CommandError(f"Expression parse error: {expr.parserErrorString()}")
@@ -590,7 +620,7 @@ class HandlerBase:
     def _pick(mapping, key, label):
         try:
             return mapping[key]
-        except KeyError:
+        except (KeyError, TypeError):
             raise CommandError(f"Unknown {label}: {key!r}. Use one of {sorted(mapping)}") from None
 
     @staticmethod
