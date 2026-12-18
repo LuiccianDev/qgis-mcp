@@ -18,6 +18,7 @@ from qgis.core import (
     QgsExpression,
     QgsExpressionContext,
     QgsExpressionContextUtils,
+    QgsExpressionNodeFunction,
     QgsFeedback,
     QgsProject,
 )
@@ -32,6 +33,35 @@ from ..limits import (
     EVENT_PUMP_INTERVAL,
     MAX_TIMEOUT,
     validate_finite_float,
+)
+
+# Built-in QGIS expression functions that expose process environment secrets,
+# perform dynamic expression evaluation, or probe the local filesystem.
+_BLOCKED_EXPRESSION_FUNCTIONS = frozenset(
+    {
+        "env",
+        "eval",
+        "eval_template",
+        "file_exists",
+        "file_size",
+        "is_file",
+        "is_directory",
+        "file_is_readable",
+        "file_is_writable",
+    }
+)
+
+# Child accessors of each QgsExpressionNode kind; PyQGIS has no findNodes().
+_EXPRESSION_SINGLE_CHILDREN = (
+    "opLeft",
+    "opRight",
+    "operand",
+    "node",
+    "lowerBound",
+    "higherBound",
+    "container",
+    "index",
+    "elseExp",
 )
 
 
@@ -609,8 +639,61 @@ class HandlerBase:
                 tree_view.refreshLayerSymbology(layer.id())
 
     @classmethod
+    def _function_calls(cls, node):
+        """Yield every ``QgsExpressionNodeFunction`` in the expression tree under *node*."""
+        if isinstance(node, QgsExpressionNodeFunction):
+            yield node
+        kids = [
+            getattr(node, name)() for name in _EXPRESSION_SINGLE_CHILDREN if hasattr(node, name)
+        ]
+        for name in ("args", "list"):
+            node_list = getattr(node, name)() if hasattr(node, name) else None
+            if node_list is not None:
+                kids.extend(node_list.list() or ())
+        conditions = node.conditions() if hasattr(node, "conditions") else None
+        for when_then in conditions or ():
+            kids.extend((when_then.whenExp(), when_then.thenExp()))
+        for kid in kids:
+            if kid is not None:
+                yield from cls._function_calls(kid)
+
+    @classmethod
+    def _check_safe_expression(cls, expr):
+        """Raise ``CommandError`` if *expr* cannot be parsed safely or calls a blocked function.
+
+        Keeps *expr* alive for the duration of the AST walk so QGIS 4 does not
+        free the underlying ``QgsExpressionNode`` tree under it.
+        """
+        if expr is None or expr.hasParserError():
+            err = expr.parserErrorString() if expr is not None else "missing expression"
+            raise CommandError(f"Expression parse error: {err}")
+        root = expr.rootNode()
+        if root is None:
+            raise CommandError("Expression AST could not be parsed safely")
+        functions = None
+        for call in cls._function_calls(root):
+            if functions is None:
+                expr_cls = type(expr)
+                functions = (
+                    expr_cls.Functions()
+                    if hasattr(expr_cls, "Functions")
+                    else QgsExpression.Functions()
+                )
+            fn_index = call.fnIndex()
+            if not isinstance(fn_index, int) or fn_index < 0:
+                raise CommandError("Expression AST could not be validated safely")
+            try:
+                fn_name = functions[fn_index].name()
+            except (IndexError, TypeError, AttributeError):
+                raise CommandError("Expression AST could not be validated safely") from None
+            if not isinstance(fn_name, str):
+                raise CommandError("Expression AST could not be validated safely")
+            if fn_name.lower() in _BLOCKED_EXPRESSION_FUNCTIONS:
+                raise CommandError(f"Function '{fn_name}' is not allowed in expressions")
+
+    @classmethod
     def _check_filter_expression(cls, layer, expression):
-        """Raise unless *expression* parses and prepares against *layer*.
+        """Raise unless *expression* parses safely and prepares against *layer*.
 
         A filter that fails to parse, or names a field the layer lacks, matches
         nothing without raising - so "0 features" reads as a real answer when
@@ -620,6 +703,7 @@ class HandlerBase:
         expr = QgsExpression(expression)
         if expr.hasParserError():
             raise CommandError(f"Expression parse error: {expr.parserErrorString()}")
+        cls._check_safe_expression(expr)
         context = QgsExpressionContext(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
         if not expr.prepare(context) or expr.hasEvalError():
             raise CommandError(f"Expression error: {expr.evalErrorString()}")

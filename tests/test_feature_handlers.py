@@ -55,6 +55,9 @@ class FakeExpression:
     def needsGeometry(self):
         return self.needs_geometry
 
+    def rootNode(self):
+        return None if self.parse_error else object()
+
 
 @pytest.fixture
 def features(plugin_handlers, monkeypatch):
@@ -2128,3 +2131,276 @@ def test_virtual_layer_definition_allows_none_layers(server, layer, plugin_handl
     project.mapLayers.return_value = {"lid": layer}
     _defn, sources = server._virtual_layer_definition(project, "SELECT 1", None, None, None)
     assert sources == ["cities"]
+
+
+# --- expression AST function denylist ------------------------------------------
+
+
+class _FakeFnDef:
+    def __init__(self, name):
+        self._name = name
+
+    def name(self):
+        return self._name
+
+
+class _FakeNodeList:
+    def __init__(self, items):
+        self._items = list(items)
+
+    def list(self):
+        return self._items
+
+
+class _FakeWhenThen:
+    def __init__(self, when_node, then_node):
+        self._when = when_node
+        self._then = then_node
+
+    def whenExp(self):
+        return self._when
+
+    def thenExp(self):
+        return self._then
+
+
+class _FakeConditionNode:
+    def __init__(self, conditions, else_node=None):
+        self._conditions = conditions
+        self._else = else_node
+
+    def conditions(self):
+        return self._conditions
+
+    def elseExp(self):
+        return self._else
+
+
+class _FakeBinaryNode:
+    def __init__(self, left, right):
+        self._left = left
+        self._right = right
+
+    def opLeft(self):
+        return self._left
+
+    def opRight(self):
+        return self._right
+
+
+class _FakeLiteralNode:
+    def __init__(self, value):
+        self.value = value
+
+
+def _make_ast_expression_cls(fn_node_cls, fn_names, root_builder):
+    """Build a QgsExpression stand-in backed by a real function table and AST."""
+    fn_table = [_FakeFnDef(n) for n in fn_names]
+    fn_index_map = {n.lower(): idx for idx, n in enumerate(fn_names)}
+
+    class _FnNode(fn_node_cls):
+        def __init__(self, name, args=()):
+            self._idx = fn_index_map[name.lower()]
+            self._args = _FakeNodeList(args)
+
+        def fnIndex(self):
+            return self._idx
+
+        def args(self):
+            return self._args
+
+    class _AstExpr:
+        evaluated = False
+
+        def __init__(self, text):
+            self.text = text
+            self._root = root_builder(text, _FnNode)
+
+        @classmethod
+        def Functions(cls):
+            return fn_table
+
+        def hasParserError(self):
+            return False
+
+        def parserErrorString(self):
+            return ""
+
+        def hasEvalError(self):
+            return False
+
+        def evalErrorString(self):
+            return ""
+
+        def prepare(self, context):
+            return True
+
+        def rootNode(self):
+            return self._root
+
+        def needsGeometry(self):
+            return False
+
+        def referencedColumns(self):
+            return set()
+
+        def evaluate(self, context):
+            type(self).evaluated = True
+            return "LEAKED"
+
+    return _AstExpr, _FnNode
+
+
+_BLOCKED_FN_CASES = [
+    ("env('QGIS_MCP_TEST_MARKER')", "env"),
+    ("ENV('QGIS_MCP_TEST_MARKER')", "env"),
+    ("eval(\"env('QGIS_MCP_TEST_MARKER')\")", "eval"),
+    ("eval_template(\"[% env('QGIS_MCP_TEST_MARKER') %]\")", "eval_template"),
+    ("file_exists('/etc/passwd')", "file_exists"),
+    ("file_size('/etc/passwd')", "file_size"),
+    ("is_file('/etc/passwd')", "is_file"),
+    ("is_directory('/etc')", "is_directory"),
+    ("file_is_readable('/etc/passwd')", "file_is_readable"),
+    ("file_is_writable('/tmp')", "file_is_writable"),
+]
+
+
+@pytest.mark.parametrize("expr_text, fn_name", _BLOCKED_FN_CASES)
+def test_check_safe_expression_blocks_dangerous_functions(
+    server, plugin_handlers, expr_text, fn_name
+):
+    fn_node_cls = plugin_handlers.base.QgsExpressionNodeFunction
+    ast_cls, _ = _make_ast_expression_cls(
+        fn_node_cls,
+        [fn_name],
+        lambda _t, fn_node: fn_node(fn_name, [_FakeLiteralNode("arg")]),
+    )
+
+    with pytest.raises(plugin_handlers.base.CommandError, match=fn_name):
+        server._check_safe_expression(ast_cls(expr_text))
+
+
+def test_check_safe_expression_blocks_nested_case_and_binary_calls(server, plugin_handlers):
+    fn_node_cls = plugin_handlers.base.QgsExpressionNodeFunction
+    fn_names = ["concat", "ENV", "file_size"]
+
+    # Nested function call: concat('x', ENV('VAR'))
+    nested_cls, _ = _make_ast_expression_cls(
+        fn_node_cls,
+        fn_names,
+        lambda _t, fn_node: fn_node(
+            "concat", [_FakeLiteralNode("x"), fn_node("ENV", [_FakeLiteralNode("VAR")])]
+        ),
+    )
+    with pytest.raises(plugin_handlers.base.CommandError, match="ENV"):
+        server._check_safe_expression(nested_cls("concat('x', ENV('VAR'))"))
+
+    # CASE WHEN ... THEN ENV('VAR') ELSE 'ok' END
+    case_cls, _ = _make_ast_expression_cls(
+        fn_node_cls,
+        fn_names,
+        lambda _t, fn_node: _FakeConditionNode(
+            [_FakeWhenThen(_FakeLiteralNode(True), fn_node("ENV", [_FakeLiteralNode("VAR")]))],
+            _FakeLiteralNode("ok"),
+        ),
+    )
+    with pytest.raises(plugin_handlers.base.CommandError, match="ENV"):
+        server._check_safe_expression(case_cls("CASE WHEN 1 THEN ENV('VAR') ELSE 'ok' END"))
+
+    # Binary expression: 1 + file_size('/etc/passwd')
+    bin_cls, _ = _make_ast_expression_cls(
+        fn_node_cls,
+        fn_names,
+        lambda _t, fn_node: _FakeBinaryNode(
+            _FakeLiteralNode(1), fn_node("file_size", [_FakeLiteralNode("/etc/passwd")])
+        ),
+    )
+    with pytest.raises(plugin_handlers.base.CommandError, match="file_size"):
+        server._check_safe_expression(bin_cls("1 + file_size('/etc/passwd')"))
+
+
+@pytest.mark.parametrize(
+    "fn_name",
+    [
+        "aggregate",
+        "now",
+        "area",
+        "length",
+        "file_name",
+        "file_base_name",
+        "file_suffix",
+        "file_path",
+    ],
+)
+def test_check_safe_expression_allows_benign_gis_and_path_string_functions(
+    server, plugin_handlers, fn_name
+):
+    fn_node_cls = plugin_handlers.base.QgsExpressionNodeFunction
+    ast_cls, _ = _make_ast_expression_cls(
+        fn_node_cls,
+        [fn_name],
+        lambda _t, fn_node: fn_node(fn_name, [_FakeLiteralNode("/tmp/a.gpkg")]),
+    )
+    server._check_safe_expression(ast_cls(f"{fn_name}('/tmp/a.gpkg')"))
+
+
+def test_check_safe_expression_rejects_unparseable_ast_and_bad_fn_index(server, plugin_handlers):
+    CommandError = plugin_handlers.base.CommandError
+    fn_node_cls = plugin_handlers.base.QgsExpressionNodeFunction
+
+    # rootNode() is None -> fail closed
+    null_root_cls, _ = _make_ast_expression_cls(fn_node_cls, [], lambda _t, _fn: None)
+    with pytest.raises(CommandError, match="AST could not be parsed safely"):
+        server._check_safe_expression(null_root_cls(""))
+
+    # Out-of-bounds fnIndex -> fail closed
+    class _BadIdxNode(fn_node_cls):
+        def fnIndex(self):
+            return 999
+
+    bad_idx_cls, _ = _make_ast_expression_cls(fn_node_cls, ["now"], lambda _t, _fn: _BadIdxNode())
+    with pytest.raises(CommandError, match="AST could not be validated safely"):
+        server._check_safe_expression(bad_idx_cls("unknown()"))
+
+
+@pytest.mark.parametrize(
+    "expr_text, fn_name",
+    [
+        ("env('QGIS_MCP_TEST_MARKER')", "env"),
+        ("eval(\"env('QGIS_MCP_TEST_MARKER')\")", "eval"),
+        ("eval_template(\"[% env('QGIS_MCP_TEST_MARKER') %]\")", "eval_template"),
+        ("file_exists('/etc/passwd')", "file_exists"),
+    ],
+)
+def test_all_feature_expression_handlers_reject_blocked_functions(
+    server, features, layer, plugin_handlers, monkeypatch, expr_text, fn_name
+):
+    CommandError = plugin_handlers.base.CommandError
+    fn_node_cls = plugin_handlers.base.QgsExpressionNodeFunction
+    ast_cls, _ = _make_ast_expression_cls(
+        fn_node_cls,
+        [fn_name],
+        lambda _t, fn_node: fn_node(fn_name, [_FakeLiteralNode("x")]),
+    )
+    monkeypatch.setattr(plugin_handlers.base, "QgsExpression", ast_cls)
+    monkeypatch.setattr(features, "QgsExpression", ast_cls)
+    layer.isEditable.return_value = False
+
+    with pytest.raises(CommandError, match=fn_name):
+        server.evaluate_expression(expr_text)
+    assert ast_cls.evaluated is False
+
+    with pytest.raises(CommandError, match=fn_name):
+        server.validate_expression(expr_text)
+
+    with pytest.raises(CommandError, match=fn_name):
+        server.field_calculator("lid", "out", expr_text)
+
+    with pytest.raises(CommandError, match=fn_name):
+        server.get_layer_features("lid", expression=expr_text)
+
+    with pytest.raises(CommandError, match=fn_name):
+        server.select_features("lid", expression=expr_text)
+
+    with pytest.raises(CommandError, match=fn_name):
+        server.delete_features("lid", expression=expr_text)

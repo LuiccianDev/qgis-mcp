@@ -1951,3 +1951,68 @@ def test_get_message_log_allows_none_level(server):
     resp = server._dispatch({"type": "get_message_log", "params": {"level": None}})
     assert resp["status"] == "success"
     assert resp["result"]["count"] == 0
+
+
+def test_direct_and_batch_evaluate_expression_block_env_over_socket(
+    server, peer, plugin_handlers, monkeypatch
+):
+    canary = "SECRET_CANARY_VALUE_98765"
+    monkeypatch.setenv("QGIS_MCP_TEST_MARKER", canary)
+    fn_node_cls = plugin_handlers.base.QgsExpressionNodeFunction
+
+    class _EnvNode(fn_node_cls):
+        def fnIndex(self):
+            return 0
+
+    class _EnvFn:
+        def name(self):
+            return "env"
+
+    class _StubExpr:
+        def __init__(self, text):
+            self.text = text
+
+        @classmethod
+        def Functions(cls):
+            return [_EnvFn()]
+
+        def hasParserError(self):
+            return False
+
+        def hasEvalError(self):
+            return False
+
+        def rootNode(self):
+            return _EnvNode()
+
+        def evaluate(self, _ctx):
+            return canary
+
+    monkeypatch.setattr(plugin_handlers.base, "QgsExpression", _StubExpr)
+    monkeypatch.setattr(plugin_handlers.features, "QgsExpression", _StubExpr)
+
+    direct_cmd = {
+        "type": "evaluate_expression",
+        "params": {"expression": "env('QGIS_MCP_TEST_MARKER')"},
+    }
+    batch_cmd = {
+        "type": "batch",
+        "params": {"commands": [direct_cmd]},
+    }
+    peer.sendall(_frame(direct_cmd) + _frame(batch_cmd))
+    server.process_server()
+
+    direct_resp = _read_frame(peer)
+    batch_resp = _read_frame(peer)
+
+    assert direct_resp["status"] == "error"
+    assert "internal" not in direct_resp
+    assert canary not in json.dumps(direct_resp)
+    assert "env" in direct_resp["message"].lower()
+
+    assert batch_resp["status"] == "success"
+    item_resp = batch_resp["result"][0]
+    assert item_resp["status"] == "error"
+    assert "internal" not in item_resp
+    assert canary not in json.dumps(batch_resp)
+    assert "env" in item_resp["message"].lower()
