@@ -136,6 +136,8 @@ class CanvasHandlers:
     def render_map_base64(self, width=800, height=600, path=None, **kwargs):
         """Render the map and return base64-encoded PNG data."""
         width, height = validate_render_size(width, height)
+        if path is not None:
+            self._validate_local_output_path(path, "Render output path")
         try:
             canvas = self._canvas()
             ms = self._clone_canvas_map_settings(canvas, width, height)

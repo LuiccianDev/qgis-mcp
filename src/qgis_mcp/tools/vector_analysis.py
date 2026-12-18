@@ -5,7 +5,7 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import FieldCalculatorParams
+from qgis_mcp.validation import FieldCalculatorParams, SpatialJoinParams
 
 
 class VectorAnalysisToolset(BaseToolset):
@@ -103,17 +103,27 @@ class VectorAnalysisToolset(BaseToolset):
             output_path: str | None = None,
             instance: str | None = None,
         ) -> dict:
+            validated = self.validate(
+                SpatialJoinParams,
+                target_layer=target_layer,
+                join_layer=join_layer,
+                predicates=predicates,
+                join_fields=join_fields,
+                method=method,
+                prefix=prefix,
+                output_path=output_path,
+            )
             await ctx.info("Joining attributes by location...")
             return await _send(
                 "spatial_join",
                 {
-                    "target_layer": target_layer,
-                    "join_layer": join_layer,
-                    "predicates": predicates,
-                    "join_fields": join_fields,
-                    "method": method,
-                    "prefix": prefix,
-                    "output_path": output_path,
+                    "target_layer": validated.target_layer,
+                    "join_layer": validated.join_layer,
+                    "predicates": validated.predicates,
+                    "join_fields": validated.join_fields,
+                    "method": validated.method,
+                    "prefix": validated.prefix,
+                    "output_path": validated.output_path,
                 },
                 timeout=timeout_long,
                 instance=instance,

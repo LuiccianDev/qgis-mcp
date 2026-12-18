@@ -7,7 +7,7 @@ catching invalid inputs early with clear ToolError messages.
 import html
 import re
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -101,10 +101,16 @@ class TransformCoordinatesParams(BaseModel):
 
 
 class RenderMapParams(BaseModel):
-    """Validation for render_map parameters."""
+    """Validation for render_map / render_map_base64 parameters."""
 
     width: int = Field(default=800, ge=1, le=10000, description="Image width in pixels")
     height: int = Field(default=600, ge=1, le=10000, description="Image height in pixels")
+    path: str | None = Field(default=None, description="Optional local output image path")
+
+    @field_validator("path")
+    @classmethod
+    def path_valid(cls, v: str | None) -> str | None:
+        return _validate_local_output_path(v, "Render output path")
 
 
 class CanvasExtentParams(BaseModel):
@@ -258,6 +264,51 @@ def _validate_local_provider(v: str, allowed: frozenset[str], kind: str) -> str:
             "Use add_web_layer for web services or add_layer_from_connection for databases."
         )
     return normalized
+
+
+_URI_SCHEME_RE = re.compile(r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE)
+_REMOTE_VSI_RE = re.compile(
+    r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def _validate_local_output_path(v: str | None, label: str = "Output path") -> str | None:
+    """Validate a local output file/directory path, rejecting UNC, URIs, control chars, and /vsi*.
+
+    Mirrors ``HandlerBase._validate_local_output_path`` in the QGIS plugin so
+    both direct MCP tool calls and ``batch_commands`` reject unsafe output
+    targets before sending anything over the socket.
+    """
+    if v is None:
+        return None
+    if re.search(r"[\x00-\x1f]", v):
+        raise ValueError(f"{label} must not contain control characters")
+    if not v.strip():
+        raise ValueError(f"{label} must not be empty")
+    current = v
+    for _ in range(6):
+        if re.search(r"[\x00-\x1f]", current):
+            raise ValueError(f"{label} must not contain control characters")
+        stripped = current.strip()
+        normalized = stripped.replace("\\", "/")
+        if normalized.startswith("//"):
+            raise ValueError(f"{label} must be a local file path, not a UNC or network share path")
+        if normalized.lower().startswith("/vsi") or _REMOTE_VSI_RE.search(normalized):
+            raise ValueError(f"{label} must be a local file path, not a GDAL /vsi* virtual path")
+        parsed = urlsplit(normalized)
+        # Single-letter schemes are Windows drive prefixes (e.g. C:\exports\map.pdf).
+        if (
+            len(parsed.scheme) > 1
+            or (not parsed.scheme and parsed.netloc)
+            or any(len(scheme) > 1 for scheme in _URI_SCHEME_RE.findall(current))
+        ):
+            raise ValueError(f"{label} must be a local file path, not a remote URL or URI")
+        decoded = html.unescape(unquote(current))
+        if decoded == current:
+            break
+        current = decoded
+    return v
 
 
 def _validate_local_layer_path(v: str | None) -> str | None:
@@ -567,6 +618,86 @@ class RemoveLayoutItemParams(BaseModel):
     item_id: str = Field(min_length=1, description="Layout item UUID or ID")
 
 
+class ExportAtlasParams(BaseModel):
+    """Validation for export_atlas parameters."""
+
+    layout_name: str = Field(min_length=1, description="Print layout name")
+    output_path: str = Field(min_length=1, description="Local output file or directory path")
+    format: str = Field(default="pdf", min_length=1, description="Export format")
+    dpi: int = Field(default=300, ge=10, le=3000, description="Export resolution in DPI")
+    timeout: int | None = Field(
+        default=None, ge=1, le=600, description="Seconds before cancellation (1-600)"
+    )
+
+    @field_validator("output_path")
+    @classmethod
+    def output_path_valid(cls, v: str) -> str:
+        validated = _validate_local_output_path(v, "Atlas output_path")
+        if validated is None:
+            raise ValueError("Atlas output_path must not be empty")
+        return validated
+
+
+class RasterCalculatorParams(BaseModel):
+    """Validation for raster_calculator parameters."""
+
+    expression: str = Field(min_length=1, description="Raster calculator expression")
+    output_path: str = Field(min_length=1, description="Local output GeoTIFF path")
+    reference_layer: str | None = Field(
+        default=None, description="Optional reference raster layer ID or name"
+    )
+    timeout: int | None = Field(
+        default=None, ge=1, le=600, description="Seconds before cancellation (1-600)"
+    )
+
+    @field_validator("output_path")
+    @classmethod
+    def output_path_valid(cls, v: str) -> str:
+        validated = _validate_local_output_path(v, "Raster calculator output_path")
+        if validated is None:
+            raise ValueError("Raster calculator output_path must not be empty")
+        return validated
+
+
+class ZonalStatisticsParams(BaseModel):
+    """Validation for zonal_statistics parameters."""
+
+    polygon_layer: str = Field(min_length=1, description="Polygon vector layer ID or name")
+    raster_layer: str = Field(min_length=1, description="Raster layer ID or name")
+    band: int = Field(default=1, ge=1, description="Raster band number")
+    prefix: str = Field(default="_", description="Output column prefix")
+    stats: list[int] | None = Field(default=None, description="Statistic codes")
+    output_path: str | None = Field(
+        default=None, description="Optional local output path (None for in-memory layer)"
+    )
+
+    @field_validator("output_path")
+    @classmethod
+    def output_path_valid(cls, v: str | None) -> str | None:
+        return _validate_local_output_path(v, "Zonal statistics output_path")
+
+
+class SpatialJoinParams(BaseModel):
+    """Validation for spatial_join parameters."""
+
+    target_layer: str = Field(min_length=1, description="Target vector layer ID or name")
+    join_layer: str = Field(min_length=1, description="Join vector layer ID or name")
+    predicates: list[int] | None = Field(default=None, description="Spatial predicate codes")
+    join_fields: list[str] | None = Field(
+        default=None, description="Fields to copy from join layer"
+    )
+    method: int = Field(default=1, description="Join method (0, 1, or 2)")
+    prefix: str = Field(default="", description="Prefix for joined field names")
+    output_path: str | None = Field(
+        default=None, description="Optional local output path (None for in-memory layer)"
+    )
+
+    @field_validator("output_path")
+    @classmethod
+    def output_path_valid(cls, v: str | None) -> str | None:
+        return _validate_local_output_path(v, "Spatial join output_path")
+
+
 COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "add_layout_grid": LayoutGridParams,
     "add_raster_layer": AddRasterLayerParams,
@@ -575,6 +706,7 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "create_postgresql_connection": PostgreSQLConnectionParams,
     "execute_processing": ProcessingParams,
     "execute_processing_batch": ProcessingParams,
+    "export_atlas": ExportAtlasParams,
     "export_layout": LayoutExportParams,
     "field_calculator": FieldCalculatorParams,
     "get_3d_screenshot": Screenshot3DParams,
@@ -582,16 +714,20 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "get_layers": LayerPaginationParams,
     "get_message_log": MessageLogParams,
     "get_setting": SettingKeyParams,
+    "raster_calculator": RasterCalculatorParams,
     "redo_edits": UndoRedoParams,
     "remove_layout_item": RemoveLayoutItemParams,
     "render_map": RenderMapParams,
+    "render_map_base64": RenderMapParams,
     "set_canvas_extent": CanvasExtentParams,
     "set_canvas_scale": CanvasScaleParams,
     "set_layer_style": LayerStyleParams,
     "set_setting": SettingKeyParams,
+    "spatial_join": SpatialJoinParams,
     "transform_coordinates": TransformCoordinatesParams,
     "undo_edits": UndoRedoParams,
     "update_layout_item": UpdateLayoutItemParams,
+    "zonal_statistics": ZonalStatisticsParams,
 }
 
 
