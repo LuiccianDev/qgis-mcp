@@ -2017,3 +2017,30 @@ async def test_batch_commands_enforces_limit_type_safety_and_param_models(mock_c
             await srv.batch_commands(make_ctx(), [bad])
 
     mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        r"\\marker.invalid\share\file",
+        "//marker.invalid/share/file",
+        r"\\?\UNC\marker.invalid\share\file",
+        "http://marker.invalid/file",
+    ],
+)
+async def test_style_and_export_tools_reject_unc_and_uri_paths_before_send(
+    mock_connection, bad_path
+):
+    with pytest.raises(ToolError):
+        await srv.apply_style_qml(make_ctx(), layer_id="L1", path=bad_path)
+    with pytest.raises(ToolError):
+        await srv.save_style_qml(make_ctx(), layer_id="L1", path=bad_path)
+    with pytest.raises(ToolError):
+        await srv.export_layout(make_ctx(), layout_name="Map1", path=bad_path)
+    with pytest.raises(ToolError):
+        await srv.export_atlas(make_ctx(), layout_name="Map1", output_path=bad_path)
+    with pytest.raises(ToolError):
+        await srv.export_layer(make_ctx(), layer_id="L1", output_path=bad_path)
+
+    mock_connection.send_command.assert_not_called()

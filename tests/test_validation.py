@@ -869,3 +869,93 @@ class TestLocalLayerPathValidation:
                 type="add_vector_layer",
                 params={"path": None},
             )
+
+
+class TestLocalFilePathValidation:
+    """Tests for shared local file path validation on style and export models and batch."""
+
+    @pytest.mark.parametrize(
+        "good_path",
+        [
+            "/tmp/style.qml",
+            "styles/map.qml",
+            r"C:\Users\alice\style.qml",
+            "D:/maps/out.pdf",
+        ],
+    )
+    def test_valid_local_file_paths_accepted(self, good_path):
+        from qgis_mcp.validation import (
+            ApplyStyleQmlParams,
+            AtlasExportParams,
+            ExportLayerParams,
+            LayoutExportParams,
+            SaveStyleQmlParams,
+            validate_batch_commands,
+        )
+
+        assert ApplyStyleQmlParams(layer_id="L1", path=good_path).path == good_path
+        assert ApplyStyleQmlParams(layer_id="L1", qml="<qgis/>").path is None
+        assert SaveStyleQmlParams(layer_id="L1", path=good_path).path == good_path
+        assert LayoutExportParams(layout_name="Map1", path=good_path).path == good_path
+        assert AtlasExportParams(layout_name="Map1", output_path=good_path).output_path == good_path
+        assert ExportLayerParams(layer_id="L1", output_path=good_path).output_path == good_path
+
+        batch = [
+            {"type": "apply_style_qml", "params": {"layer_id": "L1", "path": good_path}},
+            {"type": "save_style_qml", "params": {"layer_id": "L1", "path": good_path}},
+            {"type": "export_layout", "params": {"layout_name": "Map1", "path": good_path}},
+            {"type": "export_atlas", "params": {"layout_name": "Map1", "output_path": good_path}},
+            {"type": "export_layer", "params": {"layer_id": "L1", "output_path": good_path}},
+        ]
+        assert validate_batch_commands(batch) == batch
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "",
+            "   ",
+            "/tmp/bad\x00.qml",
+            "/tmp/bad\n.qml",
+            "/tmp/bad\r.qml",
+            r"\\marker.invalid\share\file",
+            "//marker.invalid/share/file",
+            r"\\?\UNC\marker.invalid\share\file",
+            r"\\.\pipe\test",
+            r"\/marker.invalid\share\file",
+            r"/\marker.invalid\share\file",
+            r"  \\marker.invalid\share\file",
+            "http://marker.invalid/file",
+            "https://marker.invalid/file",
+            "file:///etc/passwd",
+        ],
+    )
+    def test_unc_uri_and_invalid_file_paths_rejected(self, bad_path):
+        from qgis_mcp.validation import (
+            ApplyStyleQmlParams,
+            AtlasExportParams,
+            ExportLayerParams,
+            LayoutExportParams,
+            SaveStyleQmlParams,
+            validate_batch_commands,
+        )
+
+        with pytest.raises(ValidationError):
+            ApplyStyleQmlParams(layer_id="L1", path=bad_path)
+        with pytest.raises(ValidationError):
+            SaveStyleQmlParams(layer_id="L1", path=bad_path)
+        with pytest.raises(ValidationError):
+            LayoutExportParams(layout_name="Map1", path=bad_path)
+        with pytest.raises(ValidationError):
+            AtlasExportParams(layout_name="Map1", output_path=bad_path)
+        with pytest.raises(ValidationError):
+            ExportLayerParams(layer_id="L1", output_path=bad_path)
+
+        for cmd in (
+            {"type": "apply_style_qml", "params": {"layer_id": "L1", "path": bad_path}},
+            {"type": "save_style_qml", "params": {"layer_id": "L1", "path": bad_path}},
+            {"type": "export_layout", "params": {"layout_name": "Map1", "path": bad_path}},
+            {"type": "export_atlas", "params": {"layout_name": "Map1", "output_path": bad_path}},
+            {"type": "export_layer", "params": {"layer_id": "L1", "output_path": bad_path}},
+        ):
+            with pytest.raises(ToolError):
+                validate_batch_commands([cmd])

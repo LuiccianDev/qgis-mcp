@@ -1,7 +1,7 @@
 """Symbology tools."""
 
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import LayerStyleParams
+from qgis_mcp.validation import ApplyStyleQmlParams, LayerStyleParams, SaveStyleQmlParams
 
 
 class SymbologyToolset(BaseToolset):
@@ -139,11 +139,12 @@ class SymbologyToolset(BaseToolset):
             qml: str | None = None,
             instance: str | None = None,
         ) -> dict:
-            params = {"layer_id": layer_id}
-            if path is not None:
-                params["path"] = path
-            if qml is not None:
-                params["qml"] = qml
+            validated = self.validate(ApplyStyleQmlParams, layer_id=layer_id, path=path, qml=qml)
+            params = {"layer_id": validated.layer_id}
+            if validated.path is not None:
+                params["path"] = validated.path
+            if validated.qml is not None:
+                params["qml"] = validated.qml
             return await _send("apply_style_qml", params, instance=instance)
 
         @mcp.tool(
@@ -156,8 +157,11 @@ class SymbologyToolset(BaseToolset):
             path: str,
             instance: str | None = None,
         ) -> dict:
+            validated = self.validate(SaveStyleQmlParams, layer_id=layer_id, path=path)
             return await _send(
-                "save_style_qml", {"layer_id": layer_id, "path": path}, instance=instance
+                "save_style_qml",
+                {"layer_id": validated.layer_id, "path": validated.path},
+                instance=instance,
             )
 
     def register(self) -> None:
