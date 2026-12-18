@@ -321,15 +321,9 @@ class FeatureHandlers:
                 f.setAttribute(idx, value)
             wkt = feat_data.get("geometry_wkt")
             if wkt is not None:
-                if not isinstance(wkt, str):
-                    raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
-                if wkt:
-                    geom = QgsGeometry.fromWkt(wkt)
-                    if geom.isNull():
-                        raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
-                    warnings.extend(self._geometry_warnings(i, geom, layer))
-                    if to_layer is not None:
-                        geom.transform(to_layer)
+                geom, geom_warnings = self._parse_feature_geometry(i, wkt, layer, crs, to_layer)
+                if geom is not None:
+                    warnings.extend(geom_warnings)
                     f.setGeometry(geom)
             qgs_features.append(f)
 
@@ -350,6 +344,27 @@ class FeatureHandlers:
         if warnings:
             response["warnings"] = warnings
         return response
+
+    @classmethod
+    def _parse_feature_geometry(cls, i, wkt, layer, crs, to_layer):
+        """Parse, validate, and optionally transform *wkt* for feature *i*."""
+        if not isinstance(wkt, str):
+            raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
+        if not wkt:
+            return None, []
+        geom = QgsGeometry.fromWkt(wkt)
+        if geom.isNull():
+            raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
+        geom_warnings = cls._geometry_warnings(i, geom, layer)
+        if to_layer is not None:
+            try:
+                geom.transform(to_layer)
+            except QgsCsException as exc:
+                raise CommandError(
+                    f"Feature {i}: failed to transform geometry from {crs} to "
+                    f"{layer.crs().authid()}: {exc}"
+                ) from exc
+        return geom, geom_warnings
 
     @staticmethod
     def _attributes_dict(item, label):
@@ -384,9 +399,10 @@ class FeatureHandlers:
             warnings.append(f"Feature {i}: 2D geometry on a layer with Z; Z is not set")
         return warnings
 
-    @staticmethod
-    def _fetch_existing_fids(layer, fids):
+    @classmethod
+    def _fetch_existing_fids(cls, layer, fids):
         """Return the subset of *fids* present in *layer* using one batched query."""
+        fids = cls._require_int_list(fids, "fids")
         unique_fids = list(dict.fromkeys(fids))
         if not unique_fids:
             return set()
@@ -461,7 +477,7 @@ class FeatureHandlers:
             # fids used to win silently, deleting a set the caller did not filter.
             raise CommandError("Pass fids or expression, not both")
         if fids is not None:
-            target_fids = fids
+            target_fids = self._require_int_list(fids, "fids")
         elif expression:
             self._check_filter_expression(layer, expression)
             request = QgsFeatureRequest().setFilterExpression(expression)
@@ -631,6 +647,7 @@ class FeatureHandlers:
         layer = self._get_vector_layer(layer_id)
 
         if fids is not None:
+            fids = self._require_int_list(fids, "fids")
             layer.selectByIds(fids)
         elif expression:
             self._check_filter_expression(layer, expression)
@@ -657,6 +674,8 @@ class FeatureHandlers:
     @command
     def add_field(self, layer_id, field_name, field_type, length=None, precision=None, **kwargs):
         """Add a field to a vector layer."""
+        self._require_str(field_name, "field_name")
+        self._require_str(field_type, "field_type")
         layer = self._get_vector_layer(layer_id)
 
         # An unknown type used to become a string field without a word.
@@ -893,6 +912,7 @@ class FeatureHandlers:
 
     @command
     def validate_expression(self, expression, layer_id=None, **kwargs):
+        self._require_str(expression, "expression")
         expr = QgsExpression(expression)
         result = {
             "valid": not expr.hasParserError(),
@@ -916,6 +936,7 @@ class FeatureHandlers:
     @command
     def evaluate_expression(self, expression, layer_id=None, **kwargs):
         """Evaluate a standalone QGIS expression to a scalar value."""
+        self._require_str(expression, "expression")
         exp = QgsExpression(expression)
         context = QgsExpressionContext()
         context.appendScope(QgsExpressionContextUtils.globalScope())
@@ -934,6 +955,8 @@ class FeatureHandlers:
         """Build a virtual layer definition and the list of source layer names."""
         from qgis.core import QgsVirtualLayerDefinition
 
+        if layers is not None and not isinstance(layers, list):
+            raise CommandError(f"layers must be a list, got {type(layers).__name__}")
         definition = QgsVirtualLayerDefinition()
         explicit = bool(layers)
         src_ids = layers or list(project.mapLayers().keys())

@@ -55,9 +55,10 @@ class LayoutHandlers:
     @command
     def export_layout(self, layout_name, path, format="pdf", dpi=300, **kwargs):
         dpi = validate_dpi(dpi)
+        self._require_str(format, "format")
+        settings_name, method = self._pick(self._LAYOUT_EXPORTS, format.lower(), "format")
         layout = self._get_layout(layout_name)
         exporter = QgsLayoutExporter(layout)
-        settings_name, method = self._pick(self._LAYOUT_EXPORTS, format.lower(), "format")
         settings = getattr(QgsLayoutExporter, settings_name)()
         settings.dpi = dpi
         result = getattr(exporter, method)(path, settings)
@@ -77,6 +78,7 @@ class LayoutHandlers:
     @command
     def create_layout(self, name, page_size="A4", orientation="landscape", **kwargs):
         """Create a new print layout."""
+        self._require_str(orientation, "orientation")
         orient_attr = self._pick(self._ORIENTATIONS, orientation.lower(), "orientation")
         orient_enum = getattr(QgsLayoutItemPage, "Orientation", QgsLayoutItemPage)
         orient = getattr(orient_enum, orient_attr)
@@ -141,6 +143,7 @@ class LayoutHandlers:
 
     def _get_layout(self, layout_name):
         """Get a print layout by name or raise."""
+        self._require_str(layout_name, "layout_name")
         layout = QgsProject.instance().layoutManager().layoutByName(layout_name)
         if not layout:
             raise CommandError(f"Layout not found: {layout_name}")
@@ -356,6 +359,15 @@ class LayoutHandlers:
         """Configure the atlas of a print layout (coverage layer, filter, sort)."""
         layer = self._get_vector_layer(coverage_layer)
         layout = self._get_layout(layout_name)
+        for expr_name, expr_val in (
+            ("page_name_expression", page_name_expression),
+            ("filter_expression", filter_expression),
+            ("sort_expression", sort_expression),
+        ):
+            if expr_val is not None:
+                self._require_str(expr_val, expr_name)
+                if expr_val:
+                    self._check_filter_expression(layer, expr_val)
         atlas = layout.atlas()
         atlas.setEnabled(bool(enabled))
         atlas.setCoverageLayer(layer)
@@ -382,6 +394,8 @@ class LayoutHandlers:
     def export_atlas(self, layout_name, output_path, format="pdf", dpi=300, timeout=None, **kwargs):
         """Export an atlas: single multi-page PDF, or one image file per feature."""
         dpi = validate_dpi(dpi)
+        self._require_str(format, "format")
+        fmt = format.lower()
         layout = self._get_layout(layout_name)
         atlas = layout.atlas()
         if not atlas.enabled():
@@ -395,7 +409,6 @@ class LayoutHandlers:
             )
         budget = self._ATLAS_TIMEOUT if timeout is None else float(timeout)
         feedback = ResponsiveFeedback(budget)
-        fmt = format.lower()
         if fmt == "pdf":
             settings = QgsLayoutExporter.PdfExportSettings()
             settings.dpi = dpi

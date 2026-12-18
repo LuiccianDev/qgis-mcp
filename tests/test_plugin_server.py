@@ -1853,3 +1853,101 @@ def test_dispatch_returns_non_internal_error_for_provider_connection_exception(
     assert resp2["status"] == "error"
     assert "internal" not in resp2
     assert "auth expired" in resp2["message"]
+
+
+@pytest.mark.parametrize("bad_val", [123, None, ["a"], {"a": 1}, True])
+def test_base_helpers_guard_types_and_unhashable_keys(server, server_module, bad_val):
+    CommandError = server_module.CommandError
+
+    with pytest.raises(CommandError, match="layer_id must be a string"):
+        server._layer(bad_val)
+
+    with pytest.raises(CommandError, match="CRS must be a string"):
+        server._parse_crs(bad_val)
+
+    with pytest.raises(CommandError, match="expression must be a string"):
+        server._check_filter_expression(object(), bad_val)
+
+    with pytest.raises(CommandError, match="Unknown mode"):
+        server._pick({"a": 1}, bad_val, "mode")
+
+
+@pytest.mark.parametrize(
+    "bad_fields",
+    [
+        "not-a-list",
+        123,
+        ["not-a-dict"],
+        [{"name": "only_name"}],
+        [{"type": "string"}],
+        [{"name": 123, "type": "string"}],
+        [{"name": "col", "type": 123}],
+    ],
+)
+def test_create_memory_layer_rejects_malformed_fields_without_adding_layer(
+    server, plugin_handlers, monkeypatch, bad_fields
+):
+    from unittest.mock import MagicMock
+
+    project = MagicMock()
+    qgs_project = MagicMock(**{"instance.return_value": project})
+    monkeypatch.setattr(plugin_handlers.layers, "QgsProject", qgs_project)
+
+    resp = server._dispatch(
+        {
+            "type": "create_memory_layer",
+            "params": {"name": "tmp", "geometry_type": "Point", "fields": bad_fields},
+        }
+    )
+    assert resp["status"] == "error"
+    assert "internal" not in resp
+    project.addMapLayer.assert_not_called()
+
+
+def test_create_memory_layer_validates_crs_via_parse_crs(server, plugin_handlers, monkeypatch):
+    from unittest.mock import MagicMock
+
+    bad_crs = MagicMock()
+    bad_crs.isValid.return_value = False
+    monkeypatch.setattr(plugin_handlers.base, "QgsCoordinateReferenceSystem", lambda _c: bad_crs)
+
+    resp1 = server._dispatch(
+        {
+            "type": "create_memory_layer",
+            "params": {"name": "tmp", "geometry_type": "Point", "crs": "EPSG:999999"},
+        }
+    )
+    assert resp1["status"] == "error"
+    assert "internal" not in resp1
+    assert "Invalid CRS" in resp1["message"]
+
+    resp2 = server._dispatch(
+        {
+            "type": "create_memory_layer",
+            "params": {"name": "tmp", "geometry_type": "Point", "crs": 4326},
+        }
+    )
+    assert resp2["status"] == "error"
+    assert "internal" not in resp2
+    assert "CRS must be a string" in resp2["message"]
+
+
+@pytest.mark.parametrize(
+    "cmd,params",
+    [
+        ("find_layer", {"name_pattern": 123}),
+        ("add_web_layer", {"url": "https://example.com/{z}/{x}/{y}.png", "service": 123}),
+        ("get_message_log", {"level": 123}),
+        ("get_message_log", {"level": ["warning"]}),
+    ],
+)
+def test_dispatch_returns_non_internal_error_for_malformed_string_args(server, cmd, params):
+    resp = server._dispatch({"type": cmd, "params": params})
+    assert resp["status"] == "error"
+    assert "internal" not in resp
+
+
+def test_get_message_log_allows_none_level(server):
+    resp = server._dispatch({"type": "get_message_log", "params": {"level": None}})
+    assert resp["status"] == "success"
+    assert resp["result"]["count"] == 0

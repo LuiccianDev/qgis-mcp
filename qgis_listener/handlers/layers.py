@@ -375,6 +375,7 @@ class LayerHandlers:
 
     @command
     def find_layer(self, name_pattern, **kwargs):
+        self._require_str(name_pattern, "name_pattern")
         project = QgsProject.instance()
         matches = []
         pattern_lower = name_pattern.lower()
@@ -392,9 +393,20 @@ class LayerHandlers:
 
     @command
     def create_memory_layer(self, name, geometry_type, crs="EPSG:4326", fields=None, **kwargs):
+        self._require_str(name, "name")
+        self._require_str(geometry_type, "geometry_type")
+        self._parse_crs(crs)
         field_parts = []
-        if fields:
-            for f in fields:
+        if fields is not None:
+            if not isinstance(fields, list):
+                raise CommandError(f"fields must be a list, got {type(fields).__name__}")
+            for i, f in enumerate(fields):
+                if not isinstance(f, dict):
+                    raise CommandError(f"Field {i} must be an object, got {type(f).__name__}")
+                if "name" not in f or "type" not in f:
+                    raise CommandError(f"Field {i} must include 'name' and 'type'")
+                self._require_str(f["name"], f"Field {i} 'name'")
+                self._require_str(f["type"], f"Field {i} 'type'")
                 field_parts.append(f"field={f['name']}:{f['type']}")
 
         uri = f"{geometry_type}?crs={crs}"
@@ -774,6 +786,7 @@ class LayerHandlers:
         WMS serves natively - which is why the old ``EPSG:3857`` default could
         not have been applied even in principle.
         """
+        self._require_str(service, "service")
         service = service.lower()
         layer_class, provider, default_name, prefix = self._pick(
             self._WEB_SERVICES, service, "web service"

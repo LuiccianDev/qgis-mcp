@@ -115,3 +115,70 @@ def test_export_atlas_image_cancels_on_timeout(atlas_env, plugin_handlers, monke
 
     with pytest.raises(plugin_handlers.layout.CommandError, match="cancelled after 1s"):
         server.export_atlas("Map1", str(tmp_path / "img"), format="png", timeout=1)
+
+
+@pytest.mark.parametrize(
+    "expr_kwarg,bad_value",
+    [
+        ("page_name_expression", '"bad" = = 1'),
+        ("filter_expression", '"bad" = = 1'),
+        ("sort_expression", '"bad" = = 1'),
+        ("page_name_expression", 123),
+        ("filter_expression", ["a"]),
+        ("sort_expression", False),
+    ],
+)
+def test_configure_atlas_validates_expressions_before_mutating_atlas(
+    atlas_env, plugin_handlers, monkeypatch, expr_kwarg, bad_value
+):
+    server, atlas, _ = atlas_env
+    layer = MagicMock()
+    layer.type.return_value = plugin_handlers.base.LAYER_VECTOR
+    monkeypatch.setattr(server, "_get_vector_layer", lambda lid: layer)
+
+    bad_expr = MagicMock()
+    bad_expr.hasParserError.return_value = True
+    bad_expr.parserErrorString.return_value = "syntax error"
+    monkeypatch.setattr(plugin_handlers.base, "QgsExpression", lambda _text: bad_expr)
+
+    with pytest.raises(plugin_handlers.layout.CommandError):
+        server.configure_atlas("Map1", "cov_layer", **{expr_kwarg: bad_value})
+
+    atlas.setEnabled.assert_not_called()
+    atlas.setCoverageLayer.assert_not_called()
+    atlas.setPageNameExpression.assert_not_called()
+    atlas.setFilterFeatures.assert_not_called()
+    atlas.setFilterExpression.assert_not_called()
+    atlas.setSortFeatures.assert_not_called()
+    atlas.setSortExpression.assert_not_called()
+    atlas.updateFeatures.assert_not_called()
+
+
+def test_configure_atlas_allows_none_expressions(atlas_env, plugin_handlers, monkeypatch):
+    server, atlas, _ = atlas_env
+    layer = MagicMock()
+    layer.name.return_value = "districts"
+    monkeypatch.setattr(server, "_get_vector_layer", lambda lid: layer)
+
+    res = server.configure_atlas("Map1", "cov_layer")
+
+    assert res == {"ok": True, "coverage_layer": "districts", "enabled": True, "count": 5}
+    atlas.setEnabled.assert_called_once_with(True)
+    atlas.setCoverageLayer.assert_called_once_with(layer)
+
+
+@pytest.mark.parametrize("bad_value", [123, None, ["pdf"], {"fmt": "pdf"}])
+def test_layout_handlers_reject_non_string_format_and_orientation(
+    atlas_env, plugin_handlers, bad_value
+):
+    server, _, _ = atlas_env
+    CommandError = plugin_handlers.layout.CommandError
+
+    with pytest.raises(CommandError, match="format must be a string"):
+        server.export_layout("Map1", "/tmp/out.pdf", format=bad_value)
+
+    with pytest.raises(CommandError, match="orientation must be a string"):
+        server.create_layout("NewLayout", orientation=bad_value)
+
+    with pytest.raises(CommandError, match="format must be a string"):
+        server.export_atlas("Map1", "/tmp/atlas.pdf", format=bad_value)

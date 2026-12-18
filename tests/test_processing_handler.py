@@ -839,3 +839,65 @@ def test_run_model_rejects_model3_file_embedding_high_risk_child_algorithm(
     ):
         server.run_model("model:outer", {})
     assert calls["runner"] is None
+
+
+@pytest.mark.parametrize("bad_method", ["bad", None, True, False, 1.5, [1], {"m": 1}])
+def test_spatial_join_rejects_invalid_method_before_running_or_registering(
+    plugin_handlers, monkeypatch, bad_method
+):
+    layer = MagicMock()
+    layer.type.return_value = plugin_handlers.base.LAYER_VECTOR
+    qgs_project = MagicMock()
+    qgs_project.instance.return_value.mapLayer.return_value = layer
+    monkeypatch.setattr(plugin_handlers.base, "QgsProject", qgs_project)
+    monkeypatch.setattr(plugin_handlers.processing, "QgsProject", qgs_project)
+
+    ran = []
+
+    class Server(plugin_handlers.processing.ProcessingHandlers, plugin_handlers.base.HandlerBase):
+        LOG_TAG = "test"
+
+        def _run_alg_with_warnings(self, *args, **kwargs):
+            ran.append(args)
+            return {"OUTPUT": MagicMock()}, {}
+
+    with pytest.raises(plugin_handlers.processing.CommandError, match="method must be an integer"):
+        Server().spatial_join("t", "j", method=bad_method)
+
+    assert ran == []
+    qgs_project.instance.return_value.addMapLayer.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_list", ["not-a-list", 123, {"a": 1}, None, True])
+def test_execute_processing_batch_rejects_non_list_parameters_list(
+    processing, plugin_handlers, bad_list
+):
+    server, calls = processing
+    with pytest.raises(
+        plugin_handlers.processing.CommandError, match="parameters_list must be a list"
+    ):
+        server.execute_processing_batch("native:buffer", bad_list)
+    assert calls["runner"] is None
+
+
+@pytest.mark.parametrize("bad_val", [123, ["WGS84"], {"e": "WGS84"}, True])
+def test_processing_string_guards_reject_non_strings(processing, plugin_handlers, bad_val):
+    server, _ = processing
+    CommandError = plugin_handlers.processing.CommandError
+
+    with pytest.raises(CommandError, match="ellipsoid must be a string"):
+        server._check_ellipsoid(bad_val)
+
+    with pytest.raises(CommandError, match="search must be a string"):
+        server.list_processing_algorithms(search=bad_val)
+
+    with pytest.raises(CommandError, match="expression must be a string"):
+        server._raster_calc_entries(MagicMock(), bad_val)
+
+
+def test_list_processing_algorithms_allows_none_search(processing, plugin_handlers):
+    server, _ = processing
+    registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
+    with patch.object(registry, "algorithms", return_value=[]):
+        res = server.list_processing_algorithms(search=None)
+    assert res == {"algorithms": [], "count": 0}
