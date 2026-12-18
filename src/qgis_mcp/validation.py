@@ -7,7 +7,7 @@ catching invalid inputs early with clear ToolError messages.
 import html
 import re
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -280,6 +280,66 @@ def _validate_local_layer_path(v: str | None) -> str | None:
             break
         current = decoded
     return v
+
+
+def _validate_local_project_path(v: str) -> str:
+    """Validate a local project file path, rejecting empty, control-char, UNC, and URI values."""
+    if re.search(r"[\x00-\x1f]", v):
+        raise ValueError("Project path must not contain control characters")
+    if not v.strip():
+        raise ValueError("Project path must not be empty")
+    current = v
+    for _ in range(6):
+        if re.search(r"[\x00-\x1f]", current):
+            raise ValueError("Project path must not contain control characters")
+        cand_stripped = current.strip()
+        normalized = cand_stripped.replace("\\", "/")
+        if normalized.startswith("//"):
+            raise ValueError("UNC or network share paths are not allowed for project files")
+        parsed = urlsplit(normalized)
+        # Single-letter schemes without netloc are Windows drive prefixes (e.g. C:\projects\map.qgz).
+        if len(parsed.scheme) > 1 or parsed.netloc:
+            raise ValueError("Project path must be a local file path, not a remote URL or URI")
+        decoded = html.unescape(unquote(current))
+        if decoded == current:
+            break
+        current = decoded
+    return v
+
+
+class LoadProjectParams(BaseModel):
+    """Validation for load_project parameters."""
+
+    path: str = Field(min_length=1, description="Local QGIS project file path")
+
+    @field_validator("path")
+    @classmethod
+    def path_valid(cls, v: str) -> str:
+        return _validate_local_project_path(v)
+
+
+class CreateNewProjectParams(BaseModel):
+    """Validation for create_new_project parameters."""
+
+    path: str = Field(min_length=1, description="Local QGIS project file path")
+
+    @field_validator("path")
+    @classmethod
+    def path_valid(cls, v: str) -> str:
+        return _validate_local_project_path(v)
+
+
+class SaveProjectParams(BaseModel):
+    """Validation for save_project parameters."""
+
+    path: str | None = Field(default=None, description="Optional local QGIS project file path")
+
+    @field_validator("path")
+    @classmethod
+    def path_valid(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_local_project_path(v)
 
 
 class AddVectorLayerParams(BaseModel):
@@ -572,6 +632,7 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "add_raster_layer": AddRasterLayerParams,
     "add_vector_layer": AddVectorLayerParams,
     "create_memory_layer": MemoryLayerParams,
+    "create_new_project": CreateNewProjectParams,
     "create_postgresql_connection": PostgreSQLConnectionParams,
     "execute_processing": ProcessingParams,
     "execute_processing_batch": ProcessingParams,
@@ -582,9 +643,11 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "get_layers": LayerPaginationParams,
     "get_message_log": MessageLogParams,
     "get_setting": SettingKeyParams,
+    "load_project": LoadProjectParams,
     "redo_edits": UndoRedoParams,
     "remove_layout_item": RemoveLayoutItemParams,
     "render_map": RenderMapParams,
+    "save_project": SaveProjectParams,
     "set_canvas_extent": CanvasExtentParams,
     "set_canvas_scale": CanvasScaleParams,
     "set_layer_style": LayerStyleParams,

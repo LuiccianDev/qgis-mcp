@@ -201,7 +201,7 @@ def test_overflow_boundary_is_inclusive():
 def test_plugin_and_client_batch_blocklists_match():
     """Both sides must refuse the same commands, or the guard is only advisory."""
     assert BATCH_BLOCKED_COMMANDS == CLIENT_BLOCKED
-    assert {"run_model", "create_processing_model"} <= BATCH_BLOCKED_COMMANDS
+    assert {"run_model", "create_processing_model", "save_project"} <= BATCH_BLOCKED_COMMANDS
 
 
 def test_plugin_and_client_payload_caps_match():

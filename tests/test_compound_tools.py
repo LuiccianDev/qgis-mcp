@@ -740,3 +740,37 @@ async def test_compound_raster_exact_stats_forwarding():
     )
     assert send.call_args[0][0] == "set_raster_style"
     assert send.call_args[0][1]["exact_stats"] is True
+
+
+@pytest.mark.asyncio
+async def test_compound_project_actions_confirm_and_validate_paths(monkeypatch):
+    from qgis_mcp.server import _confirm_destructive
+
+    monkeypatch.setenv("QGIS_MCP_AUTO_CONFIRM", "0")
+    send = AsyncMock(return_value={"ok": True})
+    mcp = FastMCP("compound-project-security-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=_confirm_destructive)
+    project_fn = mcp._tool_manager.get_tool("project").fn
+
+    declining_ctx = make_ctx(elicitation="decline")
+    for action, params in (
+        ("load", {"path": "/tmp/existing.qgz"}),
+        ("create", {"path": "/tmp/new.qgz"}),
+        ("save", {"path": "/tmp/out.qgz"}),
+        ("save", {}),
+    ):
+        res = await project_fn(ctx=declining_ctx, action=action, params=params)
+        assert res == {"ok": False, "message": "Cancelled by user"}, f"project.{action}"
+    assert declining_ctx.elicit.await_count == 4
+    send.assert_not_called()
+
+    accepting_ctx = make_ctx(elicitation="accept")
+    for bad_path in (
+        r"\\127.0.0.1\share\canary.qgz",
+        "//127.0.0.1/share/canary.qgz",
+        "http://127.0.0.1/canary.qgz",
+    ):
+        for action in ("load", "create", "save"):
+            with pytest.raises(ToolError):
+                await project_fn(ctx=accepting_ctx, action=action, params={"path": bad_path})
+    send.assert_not_called()

@@ -1692,6 +1692,63 @@ def test_load_project_uses_canvas_guard_when_iface_is_none(plugin_handlers, proj
         server.load_project("/tmp/p.qgz")
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        r"\\127.0.0.1\share\canary.qgz",
+        "//127.0.0.1/share/canary.qgz",
+        "http://127.0.0.1/canary.qgz",
+        "https://example.com/canary.qgz",
+        "smb://127.0.0.1/share/canary.qgz",
+        "file:///tmp/canary.qgz",
+        "%5C%5C127.0.0.1%5Cshare%5Ccanary.qgz",
+        "&#47;&#47;127.0.0.1/share/canary.qgz",
+    ],
+)
+def test_project_handlers_reject_unc_and_remote_uris_before_fs_or_qgis_calls(
+    plugin_handlers, project_server, monkeypatch, bad_path
+):
+    server, project = project_server
+    isdir_called = []
+    access_called = []
+    monkeypatch.setattr(
+        plugin_handlers.project.os.path,
+        "isdir",
+        lambda p: isdir_called.append(p) or False,
+    )
+    monkeypatch.setattr(
+        plugin_handlers.project.os,
+        "access",
+        lambda p, m: access_called.append((p, m)) or False,
+    )
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="local file path"):
+        server.create_new_project(bad_path)
+    with pytest.raises(plugin_handlers.base.CommandError, match="local file path"):
+        server.load_project(bad_path)
+    with pytest.raises(plugin_handlers.base.CommandError, match="local file path"):
+        server.save_project(bad_path)
+
+    assert isdir_called == []
+    assert access_called == []
+    server.iface.newProject.assert_not_called()
+    project.read.assert_not_called()
+    project.write.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "good_path",
+    [
+        r"C:\projects\map.qgz",
+        "C:/projects/map.qgz",
+        "/tmp/map.qgz",
+        "relative/map.qgz",
+    ],
+)
+def test_project_path_validator_preserves_windows_drive_and_posix_paths(plugin_handlers, good_path):
+    plugin_handlers.project._validate_local_project_path(good_path)
+
+
 def test_field_calculator_creates_new_field_and_batches_writes(calculator):
     server, layer = calculator
     layer.fields.return_value.indexOf.side_effect = [-1, 3]

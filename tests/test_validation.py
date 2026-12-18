@@ -869,3 +869,76 @@ class TestLocalLayerPathValidation:
                 type="add_vector_layer",
                 params={"path": None},
             )
+
+
+class TestProjectPathValidation:
+    """Tests for local project path validation and batch blocking of save_project."""
+
+    @pytest.mark.parametrize(
+        "good_path",
+        [
+            "/tmp/project.qgz",
+            "/var/data/map.qgs",
+            "relative/project.qgz",
+            "project.qgz",
+            r"C:\projects\map.qgz",
+            "C:/projects/map.qgz",
+        ],
+    )
+    def test_valid_local_project_paths_accepted(self, good_path):
+        from qgis_mcp.validation import (
+            COMMAND_PARAM_MODELS,
+            CreateNewProjectParams,
+            LoadProjectParams,
+            SaveProjectParams,
+        )
+
+        assert LoadProjectParams(path=good_path).path == good_path
+        assert CreateNewProjectParams(path=good_path).path == good_path
+        assert SaveProjectParams(path=good_path).path == good_path
+        assert SaveProjectParams().path is None
+        assert COMMAND_PARAM_MODELS["load_project"] is LoadProjectParams
+        assert COMMAND_PARAM_MODELS["create_new_project"] is CreateNewProjectParams
+        assert COMMAND_PARAM_MODELS["save_project"] is SaveProjectParams
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "",
+            "   ",
+            "/tmp/bad\x00.qgz",
+            "/tmp/bad\n.qgz",
+            "/tmp/bad\r.qgz",
+            "/tmp/bad\x1f.qgz",
+            r"\\127.0.0.1\share\canary.qgz",
+            "//127.0.0.1/share/canary.qgz",
+            r"/\127.0.0.1/share/canary.qgz",
+            r"\/127.0.0.1/share/canary.qgz",
+            "&#47;&#47;127.0.0.1/share/canary.qgz",
+            "%5C%5C127.0.0.1%5Cshare%5Ccanary.qgz",
+            "http://127.0.0.1/canary.qgz",
+            "https://example.com/canary.qgz",
+            "smb://127.0.0.1/share/canary.qgz",
+            "file:///tmp/canary.qgz",
+            "http%3A%2F%2F127.0.0.1%2Fcanary.qgz",
+            "c://127.0.0.1/share/canary.qgz",
+        ],
+    )
+    def test_invalid_unc_and_remote_project_paths_rejected(self, bad_path):
+        from qgis_mcp.validation import (
+            CreateNewProjectParams,
+            LoadProjectParams,
+            SaveProjectParams,
+        )
+
+        for model_cls in (LoadProjectParams, CreateNewProjectParams, SaveProjectParams):
+            with pytest.raises(ValidationError):
+                model_cls(path=bad_path)
+            with pytest.raises(ToolError):
+                validate_params(model_cls, path=bad_path)
+
+    def test_validate_batch_commands_blocks_save_project(self):
+        from qgis_mcp.validation import validate_batch_commands
+
+        with pytest.raises(ToolError, match="save_project"):
+            validate_batch_commands([{"type": "save_project", "params": {"path": "/tmp/a.qgz"}}])
