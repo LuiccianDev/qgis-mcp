@@ -1289,6 +1289,14 @@ def test_diagnose_excludes_trailing_backslash_and_cmd_metacharacter_fixes(
         "qgis/plugins/my_plugin/pwd",
         "qgis/plugins/my_plugin/passwd",
         "qgis/plugins/my_plugin/credential",
+        "qgis/connections-wms/corp/http-header/authorization",
+        "qgis/connections-xyz/tiles/http-header/cookie",
+        "qgis/connections-wfs/corp/http-header/proxy-authorization",
+        "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+        "qgis/connections-wms/corp/http-header/x-custom-auth",
+        "qgis/connections-wms/corp/http-headers/x-custom-header",
+        "qgis/connections-wms/corp/HTTP-Header/Authorization",
+        r"qgis\connections-wms\corp\HTTP-Header\X-Custom-Auth",
         "",
         "   ",
         "///",
@@ -1344,6 +1352,7 @@ def test_sensitive_or_invalid_setting_keys_are_blocked_without_touching_qgs_sett
         "qgis/sketching/sketching_enabled",
         "locale/userLocale",
         "layout/author_name",
+        "qgis/connections-wms/corp/referer",
     ],
 )
 def test_benign_setting_keys_work_in_get_set_and_batch(server, monkeypatch, benign_key):
@@ -1383,6 +1392,17 @@ def test_benign_setting_keys_work_in_get_set_and_batch(server, monkeypatch, beni
     assert batch_resp["status"] == "success"
     assert batch_resp["result"][0]["status"] == "success"
     assert batch_resp["result"][0]["result"]["value"] == "false"
+
+
+def test_setting_key_blocklists_match_between_server_and_plugin():
+    """MCP server validation and QGIS plugin handler share identical setting blocklists."""
+    import qgis_listener.handlers.system as sys_mod
+
+    import qgis_mcp.validation as val_mod
+
+    assert sys_mod._SENSITIVE_SETTING_SUBSTRINGS == val_mod._SENSITIVE_SETTING_SUBSTRINGS
+    assert sys_mod._SENSITIVE_SETTING_SEGMENTS == val_mod._SENSITIVE_SETTING_SEGMENTS
+    assert sys_mod._CONNECTION_CREDENTIAL_SEGMENTS == val_mod._CONNECTION_CREDENTIAL_SEGMENTS
 
 
 def test_read_frames_accepts_exact_max_message_size_and_rejects_one_byte_over(

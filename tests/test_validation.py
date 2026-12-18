@@ -511,6 +511,7 @@ class TestSettingKeyParams:
             "locale/userLocale",
             "layout/author_name",
             "qgis/digitizing/default_snap_mode",
+            "qgis/connections-wms/corp/referer",
         ],
     )
     def test_benign_keys_accepted(self, key):
@@ -526,6 +527,14 @@ class TestSettingKeyParams:
             r"PostgreSQL\connections\demo\password",
             "qgis/connections-wms/demo/password",
             "qgis/connections-wms/demo/username",
+            "qgis/connections-wms/corp/http-header/authorization",
+            "qgis/connections-xyz/tiles/http-header/cookie",
+            "qgis/connections-wfs/corp/http-header/proxy-authorization",
+            "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+            "qgis/connections-wms/corp/http-header/x-custom-auth",
+            "qgis/connections-wms/corp/http-headers/x-custom-header",
+            "qgis/connections-wms/corp/HTTP-Header/Authorization",
+            r"qgis\connections-wms\corp\HTTP-Header\X-Custom-Auth",
             "proxy/proxyPassword",
             "/proxy/proxyPassword",
             "proxy/proxyUser",
@@ -553,11 +562,19 @@ class TestSettingKeyParams:
             validate_params(SettingKeyParams, key=key)
 
     def test_batch_command_item_rejects_sensitive_setting_key(self):
-        with pytest.raises(ValidationError):
-            BatchCommandItem(
-                type="get_setting",
-                params={"key": "proxy/proxyPassword"},
-            )
+        for key in (
+            "proxy/proxyPassword",
+            "qgis/connections-wms/corp/http-header/authorization",
+            "qgis/connections-xyz/tiles/http-header/cookie",
+            "qgis/connections-wfs/corp/http-header/proxy-authorization",
+            "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+            "qgis/connections-wms/corp/http-header/x-custom-auth",
+        ):
+            with pytest.raises(ValidationError):
+                BatchCommandItem(
+                    type="get_setting",
+                    params={"key": key},
+                )
         ok = BatchCommandItem(
             type="get_setting",
             params={"key": "qgis/sketching/sketching_enabled"},
