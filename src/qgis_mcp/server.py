@@ -373,6 +373,9 @@ def _probe_instance(instance: str, host: str, port: int, timeout: float = 1.0) -
 # ---------------------------------------------------------------------------
 
 
+_SHUTDOWN_DISCONNECT_TIMEOUT = 2.0
+
+
 def _invalidate_connection(instance: str = DEFAULT_INSTANCE) -> None:
     """Force-close the cached connection for *instance* so the next call reconnects."""
     conn = _qgis_connections.pop(instance, None)
@@ -381,9 +384,34 @@ def _invalidate_connection(instance: str = DEFAULT_INSTANCE) -> None:
             conn.disconnect()
 
 
-def _invalidate_connection_locked(instance: str = DEFAULT_INSTANCE) -> None:
-    """Acquire the instance socket lock before invalidating its cached connection."""
-    with _get_instance_lock(instance):
+def _invalidate_connection_locked(
+    instance: str = DEFAULT_INSTANCE,
+    timeout: float | None = None,
+) -> None:
+    """Acquire the instance socket lock before invalidating its cached connection.
+
+    When *timeout* is provided and the lock cannot be acquired in time (e.g. a
+    stalled worker thread is blocked on socket I/O), force-close the cached
+    socket anyway so shutdown stays bounded and the blocked worker unblocks.
+    """
+    lock = _get_instance_lock(instance)
+    if timeout is None:
+        with lock:
+            _invalidate_connection(instance)
+        return
+
+    acquired = lock.acquire(timeout=max(0.0, timeout))
+    if acquired:
+        try:
+            _invalidate_connection(instance)
+        finally:
+            lock.release()
+    else:
+        logger.warning(
+            "Timed out waiting %.2fs for socket lock on QGIS instance %r; force-closing connection",
+            timeout,
+            instance,
+        )
         _invalidate_connection(instance)
 
 
@@ -907,6 +935,35 @@ async def _confirm_destructive(ctx: Context, message: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+async def _disconnect_instance_on_shutdown(name: str, timeout: float) -> None:
+    """Disconnect cached instance *name* within *timeout*, force-closing if stalled."""
+    logger.info("Disconnecting from QGIS instance %r on shutdown", name)
+    budget = max(0.0, timeout)
+    deadline = time.monotonic() + budget
+    async_lock = _get_async_instance_lock(name)
+    acquired = False
+    try:
+        async with asyncio.timeout(budget):
+            await async_lock.acquire()
+            acquired = True
+    except TimeoutError:
+        if not acquired:
+            logger.warning(
+                "Timed out waiting %.2fs for async lock on QGIS instance %r; "
+                "force-closing connection",
+                timeout,
+                name,
+            )
+            await asyncio.to_thread(_invalidate_connection, name)
+            return
+
+    try:
+        remaining = max(0.0, deadline - time.monotonic())
+        await asyncio.to_thread(_invalidate_connection_locked, name, remaining)
+    finally:
+        async_lock.release()
+
+
 @asynccontextmanager
 async def server_lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     """Manage server startup and shutdown lifecycle.
@@ -925,11 +982,25 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     try:
         yield {}
     finally:
-        for name in list(_qgis_connections):
-            logger.info(f"Disconnecting from QGIS instance {name!r} on shutdown")
-            async with _get_async_instance_lock(name):
-                await asyncio.to_thread(_invalidate_connection_locked, name)
-        _shutdown_instance_executors()
+        names = list(_qgis_connections)
+        try:
+            if names:
+                results = await asyncio.gather(
+                    *(
+                        _disconnect_instance_on_shutdown(name, _SHUTDOWN_DISCONNECT_TIMEOUT)
+                        for name in names
+                    ),
+                    return_exceptions=True,
+                )
+                for name, result in zip(names, results, strict=True):
+                    if isinstance(result, BaseException):
+                        logger.warning(
+                            "Failed to disconnect QGIS instance %r on shutdown: %s",
+                            name,
+                            result,
+                        )
+        finally:
+            _shutdown_instance_executors()
         logger.info("QgisMCPServer shut down")
 
 
