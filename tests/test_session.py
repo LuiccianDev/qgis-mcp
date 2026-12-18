@@ -19,7 +19,9 @@ import pytest
 def server(plugin_handlers):
     import qgis_listener.server as mod
 
-    return mod.QgisMCPServer()
+    srv = mod.QgisMCPServer()
+    yield srv
+    srv.stop()
 
 
 def _commands(server):
@@ -350,6 +352,198 @@ def test_a_cancelled_job_says_so(server, algorithm, monkeypatch):
 
     assert server.get_processing_job(job_id)["state"] == "cancelled"
     assert server.get_processing_job()["count"] == 1
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled", "stopped"])
+def test_finish_job_cleans_up_heavy_objects_and_temp_layers_across_states(
+    server, algorithm, monkeypatch, outcome
+):
+    import qgis_listener.credentials as creds_mod
+
+    monkeypatch.setattr(server, "_missing_outputs", lambda alg, params: [])
+    job_id = server.start_processing_job("native:buffer", {"OUTPUT": "/tmp/o.gpkg"})["id"]
+    job = server._jobs[job_id]
+    context = job["context"]
+    assert {"task", "context", "feedback", "existing", "_cred_lease"} <= set(job)
+
+    if outcome == "succeeded":
+        server._finish_job(job, True, {"OUTPUT": "/tmp/o.gpkg"})
+        expected_state = "succeeded"
+    elif outcome == "failed":
+        monkeypatch.setattr(job["feedback"], "isCanceled", lambda: False, raising=False)
+        server._finish_job(job, False, {})
+        expected_state = "failed"
+    elif outcome == "cancelled":
+        monkeypatch.setattr(job["feedback"], "isCanceled", lambda: True, raising=False)
+        server._finish_job(job, False, {})
+        expected_state = "cancelled"
+    else:
+        server.stop()
+        server._finish_job(job, True, {"OUTPUT": "/tmp/o.gpkg"})
+        expected_state = "cancelled"
+
+    assert job["state"] == expected_state
+    for key in ("task", "context", "feedback", "existing", "_cred_lease"):
+        assert key not in job
+    context.temporaryLayerStore.return_value.removeAllMapLayers.assert_called_once_with()
+    assert server.get_processing_job(job_id)["state"] == expected_state
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+def test_background_job_credential_lease_spans_execution_and_concurrent_dispatch(
+    server, algorithm, plugin_handlers, monkeypatch
+):
+    import qgis_listener.credentials as creds_mod
+
+    monkeypatch.setattr(server, "_missing_outputs", lambda alg, params: [])
+    fake_log = MagicMock()
+    monkeypatch.setattr(creds_mod, "QgsMessageLog", fake_log)
+
+    resp1 = server._dispatch(
+        {
+            "type": "start_processing_job",
+            "params": {"algorithm": "native:buffer", "parameters": {"OUTPUT": "/tmp/o1.gpkg"}},
+        }
+    )
+    assert resp1["status"] == "success"
+    quiet = creds_mod.QgsCredentials.instance()
+    assert isinstance(quiet, creds_mod._QuietCredentials)
+    assert fake_log.logMessage.call_count == 1
+    assert "Background credential suppression active" in fake_log.logMessage.call_args.args[0]
+
+    resp2 = server._dispatch(
+        {
+            "type": "start_processing_job",
+            "params": {"algorithm": "native:buffer", "parameters": {"OUTPUT": "/tmp/o2.gpkg"}},
+        }
+    )
+    assert resp2["status"] == "success"
+    assert creds_mod.QgsCredentials.instance() is quiet
+    # Second overlapping job does not spam the activation log.
+    assert fake_log.logMessage.call_count == 1
+
+    # Concurrent synchronous dispatch shares the active _QuietCredentials and does not restore GUI.
+    seen_sync = []
+
+    def fake_ping(**_kwargs):
+        seen_sync.append(creds_mod.QgsCredentials.instance())
+        return {"pong": True}
+
+    monkeypatch.setattr(server, "ping", fake_ping)
+    server._signatures.pop("ping", None)
+    assert server._dispatch({"type": "ping", "params": {}})["status"] == "success"
+    assert seen_sync == [quiet]
+    assert creds_mod.QgsCredentials.instance() is quiet
+
+    # Finishing only the first job keeps suppression active for the second job.
+    server._finish_job(server._jobs[resp1["result"]["id"]], True, {"OUTPUT": "/tmp/o1.gpkg"})
+    assert creds_mod.QgsCredentials.instance() is quiet
+
+    # Finishing the last job restores the original GUI QgsCredentials instance.
+    server._finish_job(server._jobs[resp2["result"]["id"]], True, {"OUTPUT": "/tmp/o2.gpkg"})
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+def test_start_processing_job_rolls_back_lease_and_mtime_if_add_task_raises(
+    server, algorithm, plugin_handlers, monkeypatch, tmp_path
+):
+    import os
+
+    import qgis_listener.credentials as creds_mod
+
+    out_file = tmp_path / "existing.gpkg"
+    out_file.write_bytes(b"original")
+    orig_ns = os.stat(out_file).st_mtime_ns
+
+    monkeypatch.setattr(server, "_output_paths", lambda alg, params: [str(out_file)])
+    task_mgr = plugin_handlers.processing.QgsApplication.taskManager.return_value
+
+    with (
+        patch.object(task_mgr, "addTask", side_effect=RuntimeError("queue full")),
+        pytest.raises(RuntimeError, match="queue full"),
+    ):
+        server.start_processing_job("native:buffer", {"OUTPUT": str(out_file)})
+
+    assert server._jobs == {}
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+    assert os.stat(out_file).st_mtime_ns == orig_ns
+
+
+def test_background_job_annotates_credential_refusal_during_worker_and_load_outputs(
+    server, algorithm, monkeypatch
+):
+    import qgis_listener.credentials as creds_mod
+
+    # 1. Refusal during worker thread execution.
+    job_id = server.start_processing_job("native:buffer", {"OUTPUT": "/tmp/o.gpkg"})["id"]
+    job = server._jobs[job_id]
+    monkeypatch.setattr(job["feedback"], "isCanceled", lambda: False, raising=False)
+
+    def worker():
+        inst = creds_mod.QgsCredentials.instance()
+        ok1, _, _ = inst.request("postgres", "", "", "Expired password")
+        ok2, _ = inst.requestMasterPassword("")
+        assert ok1 is False and ok2 is False
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+
+    server._finish_job(job, False, {})
+    done = server.get_processing_job(job_id)
+    assert done["state"] == "failed"
+    assert "master password and credential prompts were suppressed" in done["error"]
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+    # 2. Refusal during _load_job_outputs on the main thread.
+    monkeypatch.setattr(server, "_missing_outputs", lambda alg, params: [])
+    job2_id = server.start_processing_job(
+        "native:buffer", {"OUTPUT": "/tmp/o2.gpkg"}, load_results=True
+    )["id"]
+    job2 = server._jobs[job2_id]
+
+    def failing_load(_context, _feedback):
+        inst = creds_mod.QgsCredentials.instance()
+        assert isinstance(inst, creds_mod._QuietCredentials)
+        inst.request("wms", "", "", "Auth required")
+        raise RuntimeError("layer load failed")
+
+    monkeypatch.setattr(server, "_load_job_outputs", failing_load)
+    server._finish_job(job2, True, {"OUTPUT": "/tmp/o2.gpkg"})
+
+    done2 = server.get_processing_job(job2_id)
+    assert done2["state"] == "failed"
+    assert "layer load failed" in done2["error"]
+    assert "credential prompt was suppressed" in done2["error"]
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+def test_quiet_credentials_thread_safety_and_idempotent_lease_release(plugin_handlers):
+    import qgis_listener.credentials as creds_mod
+
+    lease = creds_mod.acquire_credential_lease(background=True)
+    num_threads = 6
+    per_thread = 25
+
+    def hammer():
+        inst = creds_mod.QgsCredentials.instance()
+        for i in range(per_thread):
+            inst.request(f"realm-{i}", "", "")
+            inst.requestMasterPassword("")
+
+    threads = [threading.Thread(target=hammer) for _ in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert lease.credential_requests == num_threads * per_thread
+    assert lease.master_password_requests == num_threads * per_thread
+
+    lease.release()
+    lease.release()  # idempotent
+    assert lease.released is True
+    assert creds_mod.QgsCredentials.instance() == "gui-dialog"
 
 
 def test_exported_script_keeps_code_that_ends_in_a_quote(server):

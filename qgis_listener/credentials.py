@@ -13,8 +13,12 @@ the previous GUI ``QgsCredentials`` instance when the outermost scope exits.
 """
 
 import contextlib
+import threading
 
-from qgis.core import QgsCredentials
+from qgis.core import QgsCredentials, QgsMessageLog
+
+from .compat import MSG_INFO
+from .constants import LOG_TAG
 
 _CREDENTIAL_HINT = (
     "Authentication failed: QGIS credential prompt was suppressed "
@@ -29,6 +33,22 @@ _BOTH_HINT = (
     "(unlock the QGIS authentication database and verify saved credentials in QGIS)."
 )
 
+_LOCK = threading.Lock()
+
+
+class _GuardState:
+    """Process-wide reference-counted state for the active ``_QuietCredentials`` singleton."""
+
+    def __init__(self):
+        self.active_leases = 0
+        self.background_leases = 0
+        self.quiet = None
+        self.previous = None
+        self.installed = False
+
+
+_GUARD = _GuardState()
+
 
 class _QuietCredentials(QgsCredentials):
     """Refuse every credential request instead of opening the Enter Credentials dialog."""
@@ -39,11 +59,13 @@ class _QuietCredentials(QgsCredentials):
         self.master_password_requests = 0
 
     def request(self, realm, username, password, message=""):
-        self.requests.append((realm, message))
+        with _LOCK:
+            self.requests.append((realm, message))
         return False, username, password
 
     def requestMasterPassword(self, password, stored=False):
-        self.master_password_requests += 1
+        with _LOCK:
+            self.master_password_requests += 1
         return False, password
 
 
@@ -57,11 +79,13 @@ class _CredentialScope:
 
     @property
     def credential_requests(self):
-        return len(self._quiet.requests) - self._start_requests
+        with _LOCK:
+            return len(self._quiet.requests) - self._start_requests
 
     @property
     def master_password_requests(self):
-        return self._quiet.master_password_requests - self._start_master
+        with _LOCK:
+            return self._quiet.master_password_requests - self._start_master
 
     @property
     def refused(self):
@@ -91,29 +115,92 @@ class _CredentialScope:
         return f"{message} ({hint})"
 
 
+class _CredentialLease(_CredentialScope):
+    """Idempotent reference-counted lease holding ``_QuietCredentials`` active."""
+
+    def __init__(self, quiet, start_requests, start_master, background=False):
+        super().__init__(quiet, start_requests, start_master)
+        self._background = background
+        self._released = False
+
+    @property
+    def released(self):
+        with _LOCK:
+            return self._released
+
+    def release(self):
+        """Release this lease once, restoring GUI credentials when the last lease ends."""
+        with _LOCK:
+            if self._released:
+                return
+            self._released = True
+            if self._background and _GUARD.background_leases > 0:
+                _GUARD.background_leases -= 1
+            if _GUARD.active_leases > 0:
+                _GUARD.active_leases -= 1
+            if _GUARD.active_leases == 0:
+                quiet = _GUARD.quiet
+                previous = _GUARD.previous
+                installed = _GUARD.installed
+                _GUARD.quiet = None
+                _GUARD.previous = None
+                _GUARD.installed = False
+                if installed and quiet is not None:
+                    quiet.setInstance(previous)
+
+
+def acquire_credential_lease(background=False):
+    """Acquire a reference-counted lease keeping ``_QuietCredentials`` installed.
+
+    Thread-safe and re-entrant: shares the active ``_QuietCredentials`` singleton
+    with concurrent synchronous ``suppress_credentials()`` calls and other
+    background jobs. Restores the original GUI ``QgsCredentials`` instance only
+    when every acquired lease has been released.
+    """
+    log_background_active = False
+    with _LOCK:
+        if _GUARD.active_leases == 0:
+            current = QgsCredentials.instance()
+            if isinstance(current, _QuietCredentials):
+                _GUARD.quiet = current
+                _GUARD.previous = None
+                _GUARD.installed = False
+            else:
+                quiet = _QuietCredentials()
+                quiet.setInstance(quiet)
+                _GUARD.quiet = quiet
+                _GUARD.previous = current
+                _GUARD.installed = True
+        _GUARD.active_leases += 1
+        if background:
+            if _GUARD.background_leases == 0:
+                log_background_active = True
+            _GUARD.background_leases += 1
+        quiet = _GUARD.quiet
+        start_requests = len(quiet.requests)
+        start_master = quiet.master_password_requests
+
+    if log_background_active:
+        QgsMessageLog.logMessage(
+            "Background credential suppression active while MCP processing jobs run; "
+            "interactive credential prompts are deferred until all jobs finish or the server stops.",
+            LOG_TAG,
+            MSG_INFO,
+        )
+    return _CredentialLease(quiet, start_requests, start_master, background=background)
+
+
 @contextlib.contextmanager
 def suppress_credentials():
     """Suppress modal QGIS credential prompts for the duration of a block.
 
     Re-entrant: nested calls reuse the active ``_QuietCredentials`` instance so
     the original GUI ``QgsCredentials`` instance is only restored when the
-    outermost guard exits. Yields a ``_CredentialScope`` tracking only refusals
-    triggered within this block.
+    outermost guard and any active background leases exit. Yields a
+    ``_CredentialScope`` tracking only refusals triggered within this block.
     """
-    current = QgsCredentials.instance()
-    if isinstance(current, _QuietCredentials):
-        quiet = current
-        installed = False
-        previous = None
-    else:
-        previous = current
-        quiet = _QuietCredentials()
-        quiet.setInstance(quiet)
-        installed = True
-
-    scope = _CredentialScope(quiet, len(quiet.requests), quiet.master_password_requests)
+    lease = acquire_credential_lease()
     try:
-        yield scope
+        yield lease
     finally:
-        if installed:
-            quiet.setInstance(previous)
+        lease.release()
