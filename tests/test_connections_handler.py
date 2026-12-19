@@ -379,3 +379,73 @@ def test_probe_connection_adds_auth_hint_when_credentials_refused(handlers, qgis
             name="fresh", connection_mode="service_only", service="s"
         )
     assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+def _make_fake_table(name, schema="public"):
+    tbl = MagicMock()
+    tbl.tableName.return_value = name
+    tbl.schema.return_value = schema
+    tbl.geometryColumn.return_value = "geom"
+    tbl.primaryKeyColumns.return_value = ["id"]
+    tbl.comment.return_value = ""
+    tbl.crsList.return_value = []
+    tbl.flags.return_value = 0
+    return tbl
+
+
+def test_list_connection_tables_returns_truncation_metadata_and_honors_limit(handlers, qgis):
+    conn = MagicMock()
+    conn.capabilities.return_value = 0
+    conn.tables.return_value = [_make_fake_table(f"t{i}") for i in range(4)]
+    qgis.server._connection = lambda *_: conn
+
+    # Bounded limit truncates cleanly
+    res = qgis.server.list_connection_tables(
+        provider="postgres", connection="pg", schema="public", limit=2
+    )
+    assert res["count"] == 2
+    assert res["total_count"] == 4
+    assert res["truncated"] is True
+    assert [t["name"] for t in res["tables"]] == ["t0", "t1"]
+
+    # Zero limit returns empty list with truncated=True when tables exist
+    zero = qgis.server.list_connection_tables(
+        provider="postgres", connection="pg", schema="public", limit=0
+    )
+    assert zero["tables"] == []
+    assert zero["count"] == 0
+    assert zero["total_count"] == 4
+    assert zero["truncated"] is True
+
+    # Default limit returns all 4 tables without truncation
+    all_tables = qgis.server.list_connection_tables(
+        provider="postgres", connection="pg", schema="public"
+    )
+    assert all_tables["count"] == 4
+    assert all_tables["total_count"] == 4
+    assert all_tables["truncated"] is False
+
+
+def test_list_connection_tables_enforces_limit_cap_and_deadline(
+    handlers, plugin_handlers, qgis, monkeypatch
+):
+    from qgis_listener.limits import MAX_CONNECTION_TABLES
+
+    conn = MagicMock()
+    conn.capabilities.return_value = 0
+    conn.tables.return_value = [_make_fake_table(f"t{i}") for i in range(3)]
+    qgis.server._connection = lambda *_: conn
+
+    # Limit above cap rejected before touching connection
+    conn.tables.reset_mock()
+    with pytest.raises(qgis.error, match="limit"):
+        qgis.server.list_connection_tables(
+            provider="postgres", connection="pg", limit=MAX_CONNECTION_TABLES + 1
+        )
+    conn.tables.assert_not_called()
+
+    # CooperativeDeadline expiry raises CommandError
+    ticks = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(qgis.error, match="list_connection_tables timed out"):
+        qgis.server.list_connection_tables(provider="postgres", connection="pg", schema="public")

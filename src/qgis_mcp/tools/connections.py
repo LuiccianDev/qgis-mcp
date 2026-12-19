@@ -91,7 +91,8 @@ class ConnectionsToolset(BaseToolset):
             annotations=ToolAnnotations(readOnlyHint=True),
             description="List tables reachable through a saved connection. On providers with schemas "
             "(PostgreSQL), omit schema to get the schema list first, then pass one. Returns each table's "
-            "geometry column, CRS, primary key and kind.",
+            "geometry column, CRS, primary key and kind. Optional limit caps the number of tables returned "
+            "(defaults to the plugin maximum; pass -1 for the maximum).",
             structured_output=True,
         )
         async def list_connection_tables(
@@ -99,11 +100,19 @@ class ConnectionsToolset(BaseToolset):
             provider: str,
             connection: str,
             schema: str | None = None,
+            limit: int | None = None,
             instance: str | None = None,
         ) -> dict[str, Any]:
+            params: dict[str, Any] = {
+                "provider": provider,
+                "connection": connection,
+                "schema": schema,
+            }
+            if limit is not None:
+                params["limit"] = limit
             return await _send(
                 "list_connection_tables",
-                {"provider": provider, "connection": connection, "schema": schema},
+                params,
                 instance=instance,
             )
 

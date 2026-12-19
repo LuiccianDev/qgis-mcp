@@ -1343,3 +1343,100 @@ def test_add_layout_picture_allows_local_and_windows_paths(server, monkeypatch, 
 
     assert result == {"ok": True, "uuid": "pic-uuid-1"}
     pic.setPicturePath.assert_called_once_with(local_path)
+
+
+def test_checkpoint_skips_oversized_memory_layer_and_combines_notes(
+    server, plugin_handlers, monkeypatch
+):
+    session_mod = plugin_handlers.session
+    monkeypatch.setattr(session_mod, "MAX_CHECKPOINT_MEMORY_FEATURES", 2)
+    monkeypatch.setattr(
+        session_mod, "QgsWkbTypes", MagicMock(**{"displayString.return_value": "Point"})
+    )
+    monkeypatch.setattr(
+        session_mod, "QgsVectorLayer", MagicMock(side_effect=lambda *a: MagicMock())
+    )
+
+    # Memory layer whose reported count is unknown (-1) but yields 3 features (> cap 2).
+    mem_big = MagicMock()
+    mem_big.id.return_value = "mem_big"
+    mem_big.name.return_value = "big_buffer"
+    mem_big.type.return_value = session_mod.LAYER_VECTOR
+    mem_big.providerType.return_value = "memory"
+    mem_big.wkbType.return_value = 1
+    mem_big.crs.return_value.isValid.return_value = True
+    mem_big.crs.return_value.authid.return_value = "EPSG:4326"
+    mem_big.fields.return_value.toList.return_value = []
+    mem_big.featureCount.return_value = -1
+    mem_big.getFeatures.side_effect = lambda *_a, **_kw: iter(["f1", "f2", "f3"])
+
+    dirty_file = MagicMock()
+    dirty_file.id.return_value = "file_1"
+    dirty_file.name.return_value = "roads"
+    dirty_file.type.return_value = session_mod.LAYER_VECTOR
+    dirty_file.providerType.return_value = "ogr"
+    dirty_file.isEditable.return_value = True
+    dirty_file.isModified.return_value = True
+
+    project = MagicMock()
+    project.mapLayers.return_value = {"mem_big": mem_big, "file_1": dirty_file}
+    project.fileName.return_value = ""
+    project.isDirty.return_value = False
+    project.write.return_value = True
+    monkeypatch.setattr(session_mod, "QgsProject", MagicMock(**{"instance.return_value": project}))
+
+    response = server.create_checkpoint(name="mixed")
+
+    assert response["uncommitted_edits"] == ["roads"]
+    assert response["skipped_memory_layers"] == ["big_buffer"]
+    assert "not yet committed" in response["note"]
+    assert "big_buffer" in response["note"]
+    assert server._checkpoints[response["id"]]["memory"] == {}
+    assert server._checkpoints[response["id"]]["memory_feature_count"] == 0
+    server.stop()
+
+
+def test_checkpoint_aggregate_eviction_deletes_oldest_qgz_files(
+    server, plugin_handlers, monkeypatch, tmp_path
+):
+    session_mod = plugin_handlers.session
+    monkeypatch.setattr(session_mod, "MAX_CHECKPOINT_MEMORY_FEATURES", 4)
+    monkeypatch.setattr(session_mod, "MAX_CHECKPOINT_TOTAL_FEATURES", 6)
+    monkeypatch.setattr(
+        session_mod, "QgsWkbTypes", MagicMock(**{"displayString.return_value": "Point"})
+    )
+    monkeypatch.setattr(
+        session_mod, "QgsVectorLayer", MagicMock(side_effect=lambda *a: MagicMock())
+    )
+
+    mem = MagicMock()
+    mem.id.return_value = "m1"
+    mem.name.return_value = "temp_pts"
+    mem.type.return_value = session_mod.LAYER_VECTOR
+    mem.providerType.return_value = "memory"
+    mem.wkbType.return_value = 1
+    mem.crs.return_value.isValid.return_value = True
+    mem.crs.return_value.authid.return_value = "EPSG:4326"
+    mem.fields.return_value.toList.return_value = []
+    mem.featureCount.return_value = 3
+    mem.getFeatures.side_effect = lambda *_a, **_kw: iter(["f1", "f2", "f3"])
+
+    project = MagicMock()
+    project.mapLayers.return_value = {"m1": mem}
+    project.fileName.return_value = ""
+    project.isDirty.return_value = False
+    project.write.side_effect = lambda p: open(p, "w", encoding="utf-8").close() or True
+    monkeypatch.setattr(session_mod, "QgsProject", MagicMock(**{"instance.return_value": project}))
+
+    server._checkpoint_dir = str(tmp_path)
+    cp1 = server.create_checkpoint(name="one")
+    cp2 = server.create_checkpoint(name="two")
+    assert list(server._checkpoints) == [cp1["id"], cp2["id"]]
+    assert (tmp_path / "cp1.qgz").exists() and (tmp_path / "cp2.qgz").exists()
+
+    # Third checkpoint brings total to 9 > 6, evicting cp1 (leaving cp2 + cp3 = 6 <= 6).
+    cp3 = server.create_checkpoint(name="three")
+    assert list(server._checkpoints) == [cp2["id"], cp3["id"]]
+    assert not (tmp_path / "cp1.qgz").exists()
+    assert (tmp_path / "cp2.qgz").exists() and (tmp_path / "cp3.qgz").exists()
+    server.stop()

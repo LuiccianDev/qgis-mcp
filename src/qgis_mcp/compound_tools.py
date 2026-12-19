@@ -780,6 +780,7 @@ class CompoundToolset:
                     "provider": kwargs["provider"],
                     "connection": kwargs["connection"],
                     "schema": kwargs.get("schema"),
+                    **({"limit": kwargs["limit"]} if kwargs.get("limit") is not None else {}),
                 },
             ),
             "add_layer": connection_add_layer,
@@ -806,7 +807,8 @@ class CompoundToolset:
                 "(str, default 'prefer': prefer|disable|allow|require|verify-ca|verify-full). Validates "
                 "the connection before saving\n"
                 "- list_tables: provider (str), connection (str), schema (str, optional - omit on "
-                "schema-aware providers to get the schema list first)\n"
+                "schema-aware providers to get the schema list first), limit (int, optional - max "
+                "tables to return, -1 for plugin maximum)\n"
                 "- add_layer: provider (str), connection (str), table (str) + schema (str, optional), "
                 "OR sql (str) for a database-side query layer; geometry_column (str, optional), "
                 "primary_key (str, optional), name (str, optional)\n"
