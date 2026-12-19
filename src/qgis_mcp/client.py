@@ -40,6 +40,9 @@ logger = logging.getLogger("QgisMCPClient")
 # is minutes for one tool call. A local refusal is immediate either way.
 _CONNECT_TIMEOUT = 3.0
 
+# Sentinel distinguishing "caller omitted auth_token" from "caller resolved None".
+_TOKEN_UNSET = object()
+
 
 class QgisMCPClient:
     def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT):
@@ -142,7 +145,7 @@ class QgisMCPClient:
             self.socket.settimeout(timeout)
             self._current_timeout = timeout
 
-    def _build_command_envelope(self, command_type, params=None):
+    def _build_command_envelope(self, command_type, params=None, auth_token=_TOKEN_UNSET):
         """Build the wire payload with client version metadata and optional auth token."""
         # The plugin reads `client_version` to warn on version drift between the
         # uvx cache and QGIS, and `client_install` to display the right update cmd.
@@ -156,8 +159,9 @@ class QgisMCPClient:
         if install_root:
             command["client_root"] = install_root
 
-        # Read per command so token rotations take effect on the next call.
-        token = get_auth_token()
+        # Read per command so token rotations take effect on the next call,
+        # unless the caller already resolved it for this attempt.
+        token = get_auth_token() if auth_token is _TOKEN_UNSET else auth_token
         if token:
             command["token"] = token
         return command
@@ -220,7 +224,9 @@ class QgisMCPClient:
                 "QGIS may have already executed the command; verify project state."
             ) from err
 
-    def send_command(self, command_type, params=None, timeout=TIMEOUT_DEFAULT):
+    def send_command(
+        self, command_type, params=None, timeout=TIMEOUT_DEFAULT, auth_token=_TOKEN_UNSET
+    ):
         """Send a command over the connected socket and return the parsed JSON response."""
         if not self.socket:
             raise ConnectionError("Not connected to server")
@@ -232,7 +238,7 @@ class QgisMCPClient:
         ):
             raise ValueError(f"timeout must be positive and finite, got {timeout!r}")
 
-        command = self._build_command_envelope(command_type, params)
+        command = self._build_command_envelope(command_type, params, auth_token=auth_token)
         try:
             return self._send_and_recv_frame(command, timeout)
         except ValueError:

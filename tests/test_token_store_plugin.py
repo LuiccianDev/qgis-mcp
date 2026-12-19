@@ -223,3 +223,83 @@ def test_env_token_overrides_invalid_utf8_file(store, monkeypatch):
     assert status["source"] == "env"
     assert status["token"] == "env-wins"
     assert "error" not in status
+
+
+def test_read_token_caches_unchanged_file_and_invalidates_on_changes(store, monkeypatch):
+    import builtins
+
+    target = Path(store.token_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("plugin-initial", encoding="utf-8")
+
+    real_open = builtins.open
+    open_count = 0
+
+    def counting_open(file, *args, **kwargs):
+        nonlocal open_count
+        if str(file) == str(target):
+            open_count += 1
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+
+    for _ in range(5):
+        assert store.read_token() == "plugin-initial"
+    assert open_count == 1
+
+    store.write_token("plugin-rotated")
+    assert store.read_token() == "plugin-rotated"
+    assert open_count == 1
+
+    replacement = target.parent / ".external-replacement"
+    replacement.write_text("plugin-external", encoding="utf-8")
+    os.replace(replacement, target)
+    assert store.read_token() == "plugin-external"
+    assert store.read_token() == "plugin-external"
+    assert open_count == 2
+
+    assert store.revoke_token() is True
+    assert store.read_token() is None
+    assert open_count == 2
+
+
+def test_read_token_caches_invalid_utf8_and_recovers_on_replace_or_delete(store, monkeypatch):
+    import builtins
+
+    target = Path(store.token_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xff\xfeinvalid-utf8")
+
+    real_open = builtins.open
+    open_count = 0
+
+    def counting_open(file, *args, **kwargs):
+        nonlocal open_count
+        if str(file) == str(target):
+            open_count += 1
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+
+    for _ in range(3):
+        with pytest.raises(store.TokenFileError, match="not valid UTF-8") as exc_info:
+            store.read_token()
+        assert str(target) in str(exc_info.value)
+    assert open_count == 1
+
+    replacement = target.parent / ".valid-replacement"
+    replacement.write_text("plugin-recovered", encoding="utf-8")
+    os.replace(replacement, target)
+    assert store.read_token() == "plugin-recovered"
+    assert open_count == 2
+
+    corrupt = target.parent / ".corrupt-replacement"
+    corrupt.write_bytes(b"\x80\x81\x82")
+    os.replace(corrupt, target)
+    with pytest.raises(store.TokenFileError, match="not valid UTF-8"):
+        store.read_token()
+    assert open_count == 3
+
+    target.unlink()
+    assert store.read_token() is None
+    assert open_count == 3
