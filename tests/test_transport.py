@@ -1118,3 +1118,215 @@ def test_streamable_http_fails_closed_on_invalid_utf8_token_file(monkeypatch, tm
 
     with pytest.raises(ToolError, match="not valid UTF-8"):
         _send_sync("ping")
+
+
+# ---------------------------------------------------------------------------
+# Zero-copy framing reads, scatter-gather sendmsg, and cached socket timeouts
+# ---------------------------------------------------------------------------
+
+
+def test_recv_exact_returns_bytearray_and_passes_uncapped_remaining_length():
+    """_recv_exact returns the pre-allocated bytearray directly without capping at 64 KiB."""
+    from qgis_mcp.protocol import RECV_CHUNK_SIZE
+
+    total = RECV_CHUNK_SIZE * 2 + 123
+    payload = bytes(range(256)) * (total // 256) + b"x" * (total % 256)
+    first_chunk = RECV_CHUNK_SIZE + 1000  # larger than 64 KiB cap
+    chunks = [payload[:first_chunk], payload[first_chunk:]]
+    requested_sizes: list[int] = []
+
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+
+    def fake_recv_into(view, n):
+        requested_sizes.append(n)
+        chunk = chunks.pop(0)
+        view[: len(chunk)] = chunk
+        return len(chunk)
+
+    sock.recv_into.side_effect = fake_recv_into
+
+    result = client._recv_exact(total)
+
+    assert type(result) is bytearray
+    assert result == payload
+    assert requested_sizes == [total, total - first_chunk]
+    assert requested_sizes[0] > RECV_CHUNK_SIZE
+
+
+class _PartialSendmsgSocket(socket.socket):
+    """Real socket.socket subclass simulating partial sendmsg writes cross-platform."""
+
+    def __init__(self, write_plan):
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self._write_plan = list(write_plan)
+        self.sent = bytearray()
+        self.sendmsg_calls: list[tuple[bytes, ...]] = []
+        self.sendall_calls: list[bytes] = []
+        self.timeouts: list[float | None] = []
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+
+    def sendmsg(self, buffers, *args, **kwargs):
+        buf_bytes = tuple(bytes(b) for b in buffers)
+        self.sendmsg_calls.append(buf_bytes)
+        joined = b"".join(buf_bytes)
+        step = self._write_plan.pop(0) if self._write_plan else len(joined)
+        if isinstance(step, BaseException):
+            raise step
+        if step <= 0:
+            return step
+        n = min(step, len(joined))
+        self.sent.extend(joined[:n])
+        return n
+
+    def sendall(self, data, *args, **kwargs):
+        self.sendall_calls.append(bytes(data))
+        self.sent.extend(data)
+
+
+@pytest.mark.parametrize(
+    "write_plan",
+    [
+        [],  # single full scatter-gather write
+        [1, 2, 1, 5, 1000],  # splits inside 4-byte header, exact header boundary, and payload
+        [2, 10, 1000],  # splits inside 4-byte header and crosses header-payload boundary
+        [4, 7, 1000],  # exact 4-byte header then partial payload
+        [1, 1, 1, 1, 1, 1000],  # single-byte trickles across header and into payload
+    ],
+)
+def test_send_frame_scatter_gather_handles_partial_sendmsg_writes(write_plan):
+    """_send_frame advances memoryview slices across header and data on partial sendmsg writes."""
+    client = QgisMCPClient()
+    sock = _PartialSendmsgSocket(write_plan)
+    try:
+        client.socket = sock
+        command = {"type": "add_features", "params": {"layer_id": "roads", "count": 42}}
+        expected_body = client._encode_command(command)
+        expected_frame = HEADER_STRUCT.pack(len(expected_body)) + expected_body
+
+        client._send_frame(command, timeout=30)
+
+        assert bytes(sock.sent) == expected_frame
+        assert sock.sendall_calls == []
+        assert len(sock.sendmsg_calls) >= 1
+        # First call must pass header and payload as two separate buffers.
+        assert len(sock.sendmsg_calls[0]) == 2
+        assert sock.sendmsg_calls[0][0] == HEADER_STRUCT.pack(len(expected_body))
+        assert sock.sendmsg_calls[0][1] == expected_body
+    finally:
+        sock.close()
+
+
+def test_send_frame_raises_pre_send_error_when_sendmsg_returns_zero():
+    """A zero-byte sendmsg write raises a pre-send ConnectionError and disconnects."""
+    client = QgisMCPClient()
+    sock = _PartialSendmsgSocket([2, 0])
+    try:
+        client.socket = sock
+        with pytest.raises(ConnectionError, match="Connection closed during send") as exc_info:
+            client.send_command("add_features", {"layer_id": "l1", "features": []})
+
+        assert not isinstance(exc_info.value, PostSendConnectionError)
+        assert client.socket is None
+    finally:
+        sock.close()
+
+
+def test_send_frame_raises_pre_send_error_when_sendmsg_raises_broken_pipe():
+    """A BrokenPipeError from sendmsg propagates as a pre-send error and disconnects."""
+    client = QgisMCPClient()
+    sock = _PartialSendmsgSocket([BrokenPipeError("[Errno 32] Broken pipe")])
+    try:
+        client.socket = sock
+        with pytest.raises(BrokenPipeError) as exc_info:
+            client.send_command("add_features", {"layer_id": "l1", "features": []})
+
+        assert not isinstance(exc_info.value, PostSendConnectionError)
+        assert client.socket is None
+    finally:
+        sock.close()
+
+
+def test_send_frame_falls_back_to_sendall_without_sendmsg():
+    """Sockets lacking sendmsg (e.g. Windows) and non-socket mocks fall back to sendall."""
+
+    class _NoSendmsgSocket(socket.socket):
+        def __init__(self):
+            super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+            self.sendall_calls: list[bytes] = []
+
+        def __getattribute__(self, name):
+            if name == "sendmsg":
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+        def settimeout(self, value):
+            pass
+
+        def sendall(self, data, *args, **kwargs):
+            self.sendall_calls.append(bytes(data))
+
+    client = QgisMCPClient()
+    sock = _NoSendmsgSocket()
+    try:
+        client.socket = sock
+        command = {"type": "ping", "params": {}}
+        expected_body = client._encode_command(command)
+        expected_frame = HEADER_STRUCT.pack(len(expected_body)) + expected_body
+
+        client._send_frame(command, timeout=30)
+
+        assert sock.sendall_calls == [expected_frame]
+    finally:
+        sock.close()
+
+    # Non-socket MagicMock also falls back to sendall even though hasattr(mock, "sendmsg") is True.
+    mock_client = QgisMCPClient()
+    mock_sock = MagicMock()
+    mock_client.socket = mock_sock
+    mock_client._send_frame(command, timeout=30)
+    mock_sock.sendall.assert_called_once_with(expected_frame)
+    mock_sock.sendmsg.assert_not_called()
+
+
+def test_consecutive_rpcs_cache_socket_timeout_and_update_on_change():
+    """_recv_frame keeps timeout armed so repeated RPCs with the same timeout call settimeout once."""
+    client = QgisMCPClient()
+    sock = MagicMock()
+    client.socket = sock
+
+    resp_bytes = json.dumps({"status": "success", "result": {"pong": True}}).encode("utf-8")
+    resp_header = HEADER_STRUCT.pack(len(resp_bytes))
+
+    def make_frames(count):
+        out = []
+        for _ in range(count):
+            out.append(resp_header)
+            out.append(resp_bytes)
+        return out
+
+    chunks = make_frames(5)
+
+    def fake_recv_into(view, n):
+        chunk = chunks.pop(0)
+        view[: len(chunk)] = chunk
+        return len(chunk)
+
+    sock.recv_into.side_effect = fake_recv_into
+
+    for _ in range(3):
+        res = client.send_command("ping", timeout=30)
+        assert res == {"status": "success", "result": {"pong": True}}
+
+    # Only the first RPC should have called settimeout(30); _recv_frame must not reset to None.
+    assert [call.args for call in sock.settimeout.call_args_list] == [(30,)]
+    assert client._current_timeout == 30
+
+    # Changing timeout triggers a new settimeout call, then stays cached.
+    client.send_command("ping", timeout=60)
+    client.send_command("ping", timeout=60)
+    assert [call.args for call in sock.settimeout.call_args_list] == [(30,), (60,)]
+    assert client._current_timeout == 60

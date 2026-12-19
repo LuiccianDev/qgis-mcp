@@ -19,7 +19,6 @@ from qgis_mcp.protocol import (
     HEADER_STRUCT,
     MAX_MESSAGE_SIZE,
     MAX_RESPONSE_SIZE,
-    RECV_CHUNK_SIZE,
     TIMEOUT_DEFAULT,
     CommandTimeout,
     FramingError,
@@ -111,12 +110,11 @@ class QgisMCPClient:
     _MAX_RESPONSE_SIZE = MAX_RESPONSE_SIZE
 
     def _recv_exact(self, n):
-        """Read exactly n bytes from the socket.
+        """Read exactly n bytes from the socket into a pre-allocated bytearray.
 
-        Uses a pre-allocated buffer with recv_into() to avoid intermediate
-        copies from bytearray.extend(). The benefit is reduced p99 latency
-        variance for large payloads (5MB+), though median throughput is
-        similar to the extend approach on loopback.
+        Returns the ``bytearray`` directly (zero-copy) and passes the full
+        remaining buffer slice ``n - pos`` to ``recv_into()`` to avoid
+        extra copies and redundant syscalls on large payloads.
         """
         if n > self._MAX_RESPONSE_SIZE:
             raise PayloadTooLargeError(
@@ -127,14 +125,14 @@ class QgisMCPClient:
         if sock is None:
             raise ConnectionError("Not connected to server")
         buf = bytearray(n)
-        view = memoryview(buf)
-        pos = 0
-        while pos < n:
-            nbytes = sock.recv_into(view[pos:], min(n - pos, RECV_CHUNK_SIZE))
-            if nbytes == 0:
-                raise ConnectionError("Connection closed")
-            pos += nbytes
-        return bytes(buf)
+        with memoryview(buf) as view:
+            pos = 0
+            while pos < n:
+                nbytes = sock.recv_into(view[pos:], n - pos)
+                if nbytes == 0:
+                    raise ConnectionError("Connection closed")
+                pos += nbytes
+        return buf
 
     def _set_timeout(self, timeout):
         """Set socket timeout only when the value actually changes."""
@@ -178,13 +176,34 @@ class QgisMCPClient:
             )
         return data
 
+    @staticmethod
+    def _send_scatter(sock, header, data):
+        """Write header and payload via scatter-gather sendmsg without copying data."""
+        header_len = len(header)
+        total = header_len + len(data)
+        sent = 0
+        with memoryview(header) as hdr_view, memoryview(data) as data_view:
+            while sent < total:
+                if sent < header_len:
+                    buffers = (hdr_view[sent:], data_view)
+                else:
+                    buffers = (data_view[sent - header_len :],)
+                nbytes = sock.sendmsg(buffers)
+                if nbytes <= 0:
+                    raise ConnectionError("Connection closed during send")
+                sent += nbytes
+
     def _send_frame(self, command, timeout):
         """Serialize and write a single length-prefixed JSON command frame."""
         data = self._encode_command(command)
-        frame = HEADER_STRUCT.pack(len(data)) + data
-        # Arm the timeout before sends as well as reads so a stalled sendall raises TimeoutError.
+        header = HEADER_STRUCT.pack(len(data))
+        # Arm the timeout before sends as well as reads so a stalled send raises TimeoutError.
         self._set_timeout(timeout)
-        self.socket.sendall(frame)
+        sock = self.socket
+        if isinstance(sock, socket.socket) and hasattr(sock, "sendmsg"):
+            self._send_scatter(sock, header, data)
+        else:
+            sock.sendall(header + data)
 
     def _recv_frame(self):
         """Read and decode a single length-prefixed JSON response frame."""
@@ -192,7 +211,6 @@ class QgisMCPClient:
         resp_len = HEADER_STRUCT.unpack(resp_header)[0]
         resp_data = self._recv_exact(resp_len)
 
-        self._set_timeout(None)
         try:
             return json.loads(resp_data)
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as err:
