@@ -330,24 +330,31 @@ class FeatureHandlers:
             if src != layer.crs():
                 to_layer = QgsCoordinateTransform(src, layer.crs(), QgsProject.instance())
         deadline = self._make_deadline("add_features")
+        fields = layer.fields()
+        field_indices = {}
+        layer_geom_type = layer.geometryType()
+        layer_wkb_type = layer.wkbType()
         warnings = []
         qgs_features = []
         for i, feat_data in enumerate(features):
             deadline.check()
             self._check_item_keys(feat_data, ("attributes", "geometry_wkt"), label=f"Feature {i}")
-            f = QgsFeature(layer.fields())
+            f = QgsFeature(fields)
             attrs = self._attributes_dict(feat_data, f"Feature {i}")
             for field_name, value in attrs.items():
-                idx = layer.fields().indexOf(field_name)
-                if idx < 0:
-                    names = [fld.name() for fld in layer.fields()]
-                    raise CommandError(
-                        f"Feature {i}: no field '{field_name}' in layer (fields: {names})"
-                    )
+                idx = self._resolve_field_index(fields, field_indices, field_name, f"Feature {i}")
                 f.setAttribute(idx, value)
             wkt = feat_data.get("geometry_wkt")
             if wkt is not None:
-                geom, geom_warnings = self._parse_feature_geometry(i, wkt, layer, crs, to_layer)
+                geom, geom_warnings = self._parse_feature_geometry(
+                    i,
+                    wkt,
+                    layer,
+                    crs,
+                    to_layer,
+                    layer_geom_type=layer_geom_type,
+                    layer_wkb_type=layer_wkb_type,
+                )
                 if geom is not None:
                     warnings.extend(geom_warnings)
                     f.setGeometry(geom)
@@ -372,7 +379,9 @@ class FeatureHandlers:
         return response
 
     @classmethod
-    def _parse_feature_geometry(cls, i, wkt, layer, crs, to_layer):
+    def _parse_feature_geometry(
+        cls, i, wkt, layer, crs, to_layer, layer_geom_type=None, layer_wkb_type=None
+    ):
         """Parse, validate, and optionally transform *wkt* for feature *i*."""
         if not isinstance(wkt, str):
             raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
@@ -381,7 +390,13 @@ class FeatureHandlers:
         geom = QgsGeometry.fromWkt(wkt)
         if geom.isNull():
             raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
-        geom_warnings = cls._geometry_warnings(i, geom, layer)
+        geom_warnings = cls._geometry_warnings(
+            i,
+            geom,
+            layer,
+            layer_geom_type=layer_geom_type,
+            layer_wkb_type=layer_wkb_type,
+        )
         if to_layer is not None:
             try:
                 geom.transform(to_layer)
@@ -403,17 +418,19 @@ class FeatureHandlers:
         return attrs
 
     @staticmethod
-    def _geometry_warnings(i, geom, layer):
+    def _geometry_warnings(i, geom, layer, layer_geom_type=None, layer_wkb_type=None):
         """Refuse a geometry type the layer cannot hold; list what else is off.
 
         The WKT used to be stored as given: a bowtie polygon (whose area is then
         0) or 2D coordinates on a Z layer went in without a word.
         """
+        if layer_geom_type is None:
+            layer_geom_type = layer.geometryType()
         # A generic GEOMETRY column (or GeometryCollection layer) holds any type.
-        if layer.geometryType() not in (GEOM_UNKNOWN, geom.type()):
+        if layer_geom_type not in (GEOM_UNKNOWN, geom.type()):
             raise CommandError(
                 f"Feature {i}: {QgsWkbTypes.geometryDisplayString(geom.type())} geometry "
-                f"on a {QgsWkbTypes.geometryDisplayString(layer.geometryType())} layer"
+                f"on a {QgsWkbTypes.geometryDisplayString(layer_geom_type)} layer"
             )
         warnings = []
         if not geom.isGeosValid():
@@ -421,7 +438,9 @@ class FeatureHandlers:
                 f"Feature {i}: invalid geometry (e.g. self-intersecting); areas and "
                 "overlays computed on it are unreliable"
             )
-        if QgsWkbTypes.hasZ(layer.wkbType()) and not QgsWkbTypes.hasZ(geom.wkbType()):
+        if layer_wkb_type is None:
+            layer_wkb_type = layer.wkbType()
+        if QgsWkbTypes.hasZ(layer_wkb_type) and not QgsWkbTypes.hasZ(geom.wkbType()):
             warnings.append(f"Feature {i}: 2D geometry on a layer with Z; Z is not set")
         return warnings
 
