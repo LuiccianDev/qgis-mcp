@@ -166,32 +166,35 @@ class FeatureHandlers:
             expr = self._check_filter_expression(layer, expression)
             needs_geometry = bool(expr.needsGeometry())
             request.setFilterExpression(expression)
+            if limit == 0:
+                request.setNoAttributes()
             # featureCount() is the whole layer. Report what the expression
             # selects too, since that is what limit and offset page through.
-            counter = QgsFeatureRequest().setFilterExpression(expression)
-            counter.setNoAttributes()
-            if not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
-                counter.setFlags(FEATURE_REQ_NO_GEOMETRY)
             matched = 0
-            for _ in layer.getFeatures(counter):
-                deadline.check()
-                matched += 1
+        else:
+            request.setLimit(offset + limit)
 
-        if not include_geometry and not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
+        if (
+            (not include_geometry or limit == 0)
+            and not needs_geometry
+            and FEATURE_REQ_NO_GEOMETRY is not None
+        ):
             request.setFlags(FEATURE_REQ_NO_GEOMETRY)
-        request.setLimit(offset + limit)
 
         # Decimals for point WKT: 3 is a millimetre in metres but ~55 m in
         # degrees, so geographic coordinates keep 7 (~1 cm).
         precision = 7 if layer.crs().isGeographic() else 3
         features = []
-        skipped = 0
-        for feature in layer.getFeatures(request):
+        page_end = offset + limit
+        for idx, feature in enumerate(layer.getFeatures(request)):
             deadline.check()
-            if skipped < offset:
-                skipped += 1
+            if expression:
+                matched += 1
+                if not (offset <= idx < page_end):
+                    continue
+            elif idx < offset:
                 continue
-            if len(features) >= limit:
+            elif idx >= page_end:
                 break
 
             # Phase 1C: Flatten to {"_fid": id, ...attrs} instead of nested "attributes"
