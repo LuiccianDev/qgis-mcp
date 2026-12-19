@@ -242,6 +242,13 @@ class LayerPaginationParams(BaseModel):
     )
 
 
+class AlgorithmPaginationParams(BaseModel):
+    """Validation for paginated processing algorithm and model listing parameters."""
+
+    limit: int = Field(default=50, ge=1, le=500, description="Max items to return (1-500)")
+    offset: int = Field(default=0, ge=0, le=100_000, description="Number of items to skip")
+
+
 LOCAL_VECTOR_PROVIDERS: frozenset[str] = frozenset(
     {"ogr", "delimitedtext", "memory", "gpx", "spatialite"}
 )
@@ -582,6 +589,8 @@ COMMAND_PARAM_MODELS: dict[str, type[BaseModel]] = {
     "get_layers": LayerPaginationParams,
     "get_message_log": MessageLogParams,
     "get_setting": SettingKeyParams,
+    "list_processing_algorithms": AlgorithmPaginationParams,
+    "list_processing_models": AlgorithmPaginationParams,
     "redo_edits": UndoRedoParams,
     "remove_layout_item": RemoveLayoutItemParams,
     "render_map": RenderMapParams,

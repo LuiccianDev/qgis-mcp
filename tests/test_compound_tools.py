@@ -740,3 +740,38 @@ async def test_compound_raster_exact_stats_forwarding():
     )
     assert send.call_args[0][0] == "set_raster_style"
     assert send.call_args[0][1]["exact_stats"] is True
+
+
+@pytest.mark.asyncio
+async def test_compound_processing_list_pagination():
+    """processing:list_algorithms and list_models forward and validate limit/offset."""
+    send = AsyncMock(return_value={"algorithms": [], "count": 0, "total_count": 0})
+    mcp = FastMCP("compound-processing-pagination-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+
+    await mcp.call_tool(
+        "processing",
+        {
+            "action": "list_algorithms",
+            "params": {"provider": "model", "limit": 20, "offset": 5},
+        },
+    )
+    assert send.call_args[0][:2] == (
+        "list_processing_algorithms",
+        {"provider": "model", "limit": 20, "offset": 5},
+    )
+
+    await mcp.call_tool("processing", {"action": "list_models", "params": {"limit": 10}})
+    assert send.call_args[0][:2] == (
+        "list_processing_models",
+        {"limit": 10, "offset": 0},
+    )
+
+    send.reset_mock()
+    async with connect(mcp) as client:
+        res = await client.call_tool(
+            "processing",
+            {"action": "list_algorithms", "params": {"limit": 501}},
+        )
+        assert res.isError
+    send.assert_not_called()

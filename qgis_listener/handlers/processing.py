@@ -53,8 +53,13 @@ from ..credentials import acquire_credential_lease
 from ..errors import CommandError
 from ..handlers.base import ResponsiveFeedback, _ResponsiveMixin
 from ..limits import (
+    DEFAULT_ALGORITHM_LIMIT,
+    MAX_ALGORITHM_LIMIT,
+    MAX_ALGORITHM_OFFSET,
     MAX_POINTS_BATCH,
+    MIN_ALGORITHM_LIMIT,
     _coerce_int,
+    validate_int_range,
     validate_list_length,
     validate_raster_pixels,
 )
@@ -606,32 +611,79 @@ class ProcessingHandlers:
         return self._job_summary(job)
 
     @command
-    def list_processing_algorithms(self, search=None, provider=None, **kwargs):
+    def list_processing_algorithms(
+        self, search=None, provider=None, limit=DEFAULT_ALGORITHM_LIMIT, offset=0, **kwargs
+    ):
         if search is not None:
             self._require_str(search, "search")
         if provider is not None:
             self._require_str(provider, "provider")
+        limit = validate_int_range(limit, "limit", MIN_ALGORITHM_LIMIT, MAX_ALGORITHM_LIMIT)
+        offset = validate_int_range(offset, "offset", 0, MAX_ALGORITHM_OFFSET)
         search_lower = search.lower() if search else None
         registry = QgsApplication.processingRegistry()
-        algorithms = []
 
-        for alg in registry.algorithms():
-            if provider and alg.provider().id() != provider:
-                continue
-            if search_lower:
-                in_id = search_lower in alg.id().lower()
-                in_name = search_lower in alg.displayName().lower()
-                if not in_id and not in_name:
-                    continue
-            algorithms.append(
-                {
-                    "id": alg.id(),
-                    "name": alg.displayName(),
-                    "provider": alg.provider().id(),
+        if provider:
+            prov = registry.providerById(provider)
+            if prov is None:
+                return {
+                    "algorithms": [],
+                    "count": 0,
+                    "total_count": 0,
+                    "offset": offset,
+                    "limit": limit,
                 }
-            )
+            source_algs = prov.algorithms()
+        else:
+            source_algs = registry.algorithms()
 
-        return {"algorithms": algorithms, "count": len(algorithms)}
+        deadline = self._make_deadline("list_processing_algorithms")
+        algorithms = []
+        page_end = offset + limit
+
+        if search_lower:
+            total_count = 0
+            for alg in source_algs:
+                deadline.check()
+                alg_id = alg.id()
+                alg_name = None
+                if search_lower not in alg_id.lower():
+                    alg_name = alg.displayName()
+                    if search_lower not in alg_name.lower():
+                        continue
+                if offset <= total_count < page_end:
+                    if alg_name is None:
+                        alg_name = alg.displayName()
+                    provider_id = provider if provider else alg.provider().id()
+                    algorithms.append(
+                        {
+                            "id": alg_id,
+                            "name": alg_name,
+                            "provider": provider_id,
+                        }
+                    )
+                total_count += 1
+        else:
+            all_algs = list(source_algs)
+            total_count = len(all_algs)
+            for alg in all_algs[offset:page_end]:
+                deadline.check()
+                provider_id = provider if provider else alg.provider().id()
+                algorithms.append(
+                    {
+                        "id": alg.id(),
+                        "name": alg.displayName(),
+                        "provider": provider_id,
+                    }
+                )
+
+        return {
+            "algorithms": algorithms,
+            "count": len(algorithms),
+            "total_count": total_count,
+            "offset": offset,
+            "limit": limit,
+        }
 
     @command
     def get_algorithm_help(self, algorithm_id, **kwargs):
@@ -1211,14 +1263,34 @@ class ProcessingHandlers:
         }
 
     @command
-    def list_processing_models(self, **kwargs):
+    def list_processing_models(self, limit=DEFAULT_ALGORITHM_LIMIT, offset=0, **kwargs):
         """List registered Processing models (provider 'model')."""
+        limit = validate_int_range(limit, "limit", MIN_ALGORITHM_LIMIT, MAX_ALGORITHM_LIMIT)
+        offset = validate_int_range(offset, "offset", 0, MAX_ALGORITHM_OFFSET)
         registry = QgsApplication.processingRegistry()
+        prov = registry.providerById("model")
+        if prov is None:
+            return {
+                "models": [],
+                "count": 0,
+                "total_count": 0,
+                "offset": offset,
+                "limit": limit,
+            }
+        all_models = list(prov.algorithms())
+        total_count = len(all_models)
+        deadline = self._make_deadline("list_processing_models")
         models = []
-        for alg in registry.algorithms():
-            if alg.provider().id() == "model":
-                models.append({"id": alg.id(), "name": alg.displayName(), "group": alg.group()})
-        return {"models": models, "count": len(models)}
+        for alg in all_models[offset : offset + limit]:
+            deadline.check()
+            models.append({"id": alg.id(), "name": alg.displayName(), "group": alg.group()})
+        return {
+            "models": models,
+            "count": len(models),
+            "total_count": total_count,
+            "offset": offset,
+            "limit": limit,
+        }
 
     @command
     def run_model(self, model, parameters=None, ellipsoid=None, **kwargs):
