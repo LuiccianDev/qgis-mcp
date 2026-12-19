@@ -63,6 +63,14 @@ MAX_RASTER_CLASSES = MAX_STYLE_CLASSES
 # Point list batch cap (sample_raster_values, transform_coordinates)
 MAX_POINTS_BATCH = 10_000
 
+# Checkpoint memory-layer snapshot caps (create_checkpoint, restore_checkpoint)
+MAX_CHECKPOINT_MEMORY_FEATURES = 100_000
+MAX_CHECKPOINT_TOTAL_FEATURES = 500_000
+CHECKPOINT_FEATURE_CHUNK_SIZE = 1000
+
+# Connection table listing cap (list_connection_tables)
+MAX_CONNECTION_TABLES = 500
+
 # Cooperative main-thread loop budgets (seconds)
 DEFAULT_LOOP_TIMEOUT = 25.0  # below the 30s default client socket timeout
 LONG_LOOP_TIMEOUT = 55.0  # below the 60s TIMEOUT_LONG client socket timeout

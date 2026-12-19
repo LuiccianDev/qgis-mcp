@@ -39,7 +39,13 @@ from ..compat import (
 from ..credentials import _QuietCredentials as _QuietCredentials
 from ..credentials import suppress_credentials
 from ..errors import CommandError
-from ..limits import LONG_LOOP_TIMEOUT, MAX_SQL_ROWS, resolve_row_limit
+from ..limits import (
+    DEFAULT_LOOP_TIMEOUT,
+    LONG_LOOP_TIMEOUT,
+    MAX_CONNECTION_TABLES,
+    MAX_SQL_ROWS,
+    resolve_row_limit,
+)
 from ..registry import command
 
 
@@ -259,8 +265,13 @@ class ConnectionHandlers:
         }
 
     @command
-    def list_connection_tables(self, provider, connection, schema=None, **kwargs):
+    def list_connection_tables(self, provider, connection, schema=None, limit=None, **kwargs):
         """List schemas and tables reachable through a saved connection."""
+        resolved_limit = (
+            MAX_CONNECTION_TABLES
+            if limit is None
+            else resolve_row_limit(limit, MAX_CONNECTION_TABLES, "limit")
+        )
         conn = self._connection(provider, connection)
         schemas = []
         if conn.capabilities() & CONN_CAP_SCHEMAS:
@@ -279,7 +290,17 @@ class ConnectionHandlers:
             raw_tables = conn.tables(schema or "")
         except QgsProviderConnectionException as exc:
             raise CommandError(f"Failed to list tables from {connection!r}: {exc}") from exc
+
+        deadline = self._make_deadline("list_connection_tables", timeout=DEFAULT_LOOP_TIMEOUT)
+        total_count = len(raw_tables) if hasattr(raw_tables, "__len__") else None
+        truncated = False
+        seen = 0
         for table in raw_tables:
+            deadline.check()
+            if len(tables) >= resolved_limit:
+                truncated = True
+                break
+            seen += 1
             flags = table.flags()
             crs_list = []
             with contextlib.suppress(Exception):
@@ -295,6 +316,8 @@ class ConnectionHandlers:
                     "kinds": [name for name, flag in self._CONN_TABLE_FLAG_NAMES if flags & flag],
                 }
             )
+        if total_count is None:
+            total_count = seen
         return {
             "provider": provider,
             "connection": connection,
@@ -302,6 +325,8 @@ class ConnectionHandlers:
             "schemas": schemas,
             "tables": tables,
             "count": len(tables),
+            "total_count": total_count,
+            "truncated": truncated,
         }
 
     @command

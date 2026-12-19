@@ -1110,3 +1110,273 @@ def test_set_raster_style_pseudocolor_rejects_out_of_range_classes(plugin_handle
             )
 
     shader_cls.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Session: checkpoint feature caps, chunking, eviction, and deadlines
+# ---------------------------------------------------------------------------
+
+
+def _make_memory_layer(layer_id, name, features, *, reported_count=None):
+    lyr = MagicMock()
+    lyr.id.return_value = layer_id
+    lyr.name.return_value = name
+    lyr.providerType.return_value = "memory"
+    lyr.wkbType.return_value = 1
+    lyr.crs.return_value.isValid.return_value = True
+    lyr.crs.return_value.authid.return_value = "EPSG:4326"
+    lyr.fields.return_value.toList.return_value = []
+    lyr.featureCount.return_value = len(features) if reported_count is None else reported_count
+    lyr.getFeatures.side_effect = lambda *_a, **_kw: iter(features)
+    return lyr
+
+
+def test_checkpoint_and_table_limit_constants_are_defined(plugin_handlers):
+    from qgis_listener import limits
+
+    assert isinstance(limits.MAX_CHECKPOINT_MEMORY_FEATURES, int)
+    assert isinstance(limits.MAX_CHECKPOINT_TOTAL_FEATURES, int)
+    assert isinstance(limits.CHECKPOINT_FEATURE_CHUNK_SIZE, int)
+    assert isinstance(limits.MAX_CONNECTION_TABLES, int)
+    assert 0 < limits.CHECKPOINT_FEATURE_CHUNK_SIZE <= limits.MAX_CHECKPOINT_MEMORY_FEATURES
+    assert limits.MAX_CHECKPOINT_MEMORY_FEATURES <= limits.MAX_CHECKPOINT_TOTAL_FEATURES
+    assert limits.MAX_CONNECTION_TABLES > 0
+
+
+def test_create_checkpoint_chunks_pumps_and_enforces_deadline(plugin_handlers, monkeypatch):
+    import itertools
+
+    session_mod = plugin_handlers.session
+    base_mod = plugin_handlers.base
+
+    monkeypatch.setattr(session_mod, "CHECKPOINT_FEATURE_CHUNK_SIZE", 2)
+    monkeypatch.setattr(session_mod, "MAX_CHECKPOINT_MEMORY_FEATURES", 10)
+    monkeypatch.setattr(
+        session_mod, "QgsWkbTypes", MagicMock(**{"displayString.return_value": "Point"})
+    )
+
+    added_batches = []
+    snapshot_layer = MagicMock()
+    snapshot_layer.dataProvider.return_value.addFeatures.side_effect = lambda b: (
+        added_batches.append(list(b))
+    )
+    monkeypatch.setattr(session_mod, "QgsVectorLayer", MagicMock(return_value=snapshot_layer))
+
+    mem_layer = _make_memory_layer("m1", "points", ["f1", "f2", "f3", "f4", "f5"])
+    mem_layer.type.return_value = session_mod.LAYER_VECTOR
+
+    project = MagicMock()
+    project.mapLayers.return_value = {"m1": mem_layer}
+    project.fileName.return_value = ""
+    project.isDirty.return_value = False
+    project.write.return_value = True
+    monkeypatch.setattr(session_mod, "QgsProject", MagicMock(**{"instance.return_value": project}))
+
+    fake_qcore = MagicMock()
+    monkeypatch.setattr(base_mod, "QCoreApplication", fake_qcore)
+    # Advance clock by 0.06s per call so CooperativeDeadline pumps Qt events.
+    clock = iter([i * 0.06 for i in range(50)])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(clock))
+
+    class Server(session_mod.SessionHandlers, base_mod.HandlerBase):
+        LOG_TAG = "test"
+
+        def __init__(self):
+            self._checkpoints = {}
+            self._checkpoint_ids = itertools.count(1)
+            self._checkpoint_dir = None
+            self._journal = []
+
+    srv = Server()
+    res = srv.create_checkpoint(name="chunked")
+    assert res["name"] == "chunked"
+    assert [len(b) for b in added_batches] == [2, 2, 1]
+    assert fake_qcore.processEvents.call_count > 0
+    assert srv._checkpoints[res["id"]]["memory_feature_count"] == 5
+
+    # Expired deadline raises CommandError before writing project
+    project.write.reset_mock()
+    timeout_ticks = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(timeout_ticks))
+    with pytest.raises(base_mod.CommandError, match="create_checkpoint timed out"):
+        srv.create_checkpoint(name="too_slow")
+    project.write.assert_not_called()
+
+
+def test_create_checkpoint_skips_oversized_memory_layer_and_evicts_by_aggregate_budget(
+    plugin_handlers, monkeypatch, tmp_path
+):
+    import itertools
+
+    session_mod = plugin_handlers.session
+    base_mod = plugin_handlers.base
+
+    monkeypatch.setattr(session_mod, "MAX_CHECKPOINT_MEMORY_FEATURES", 3)
+    monkeypatch.setattr(session_mod, "MAX_CHECKPOINT_TOTAL_FEATURES", 5)
+    monkeypatch.setattr(session_mod, "CHECKPOINT_FEATURE_CHUNK_SIZE", 2)
+    monkeypatch.setattr(
+        session_mod, "QgsWkbTypes", MagicMock(**{"displayString.return_value": "Point"})
+    )
+    monkeypatch.setattr(
+        session_mod, "QgsVectorLayer", MagicMock(side_effect=lambda *a: MagicMock())
+    )
+
+    small = _make_memory_layer("m_small", "small_mem", ["a", "b", "c"])
+    small.type.return_value = session_mod.LAYER_VECTOR
+    huge = _make_memory_layer("m_huge", "huge_mem", ["x", "y", "z", "w"])
+    huge.type.return_value = session_mod.LAYER_VECTOR
+
+    project = MagicMock()
+    project.mapLayers.return_value = {"m_small": small, "m_huge": huge}
+    project.fileName.return_value = ""
+    project.isDirty.return_value = False
+
+    def fake_write(path):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("qgz")
+        return True
+
+    project.write.side_effect = fake_write
+    monkeypatch.setattr(session_mod, "QgsProject", MagicMock(**{"instance.return_value": project}))
+
+    class Server(session_mod.SessionHandlers, base_mod.HandlerBase):
+        LOG_TAG = "test"
+
+        def __init__(self):
+            self._checkpoints = {}
+            self._checkpoint_ids = itertools.count(1)
+            self._checkpoint_dir = str(tmp_path)
+            self._journal = []
+
+    srv = Server()
+    cp1 = srv.create_checkpoint(name="first")
+    assert cp1["skipped_memory_layers"] == ["huge_mem"]
+    assert "huge_mem" in cp1["note"]
+    assert list(srv._checkpoints[cp1["id"]]["memory"]) == ["m_small"]
+    assert srv._checkpoints[cp1["id"]]["memory_feature_count"] == 3
+    cp1_path = srv._checkpoints[cp1["id"]]["path"]
+
+    # Second checkpoint adds 3 more features (total 6 > MAX_CHECKPOINT_TOTAL_FEATURES=5),
+    # evicting cp1 and deleting its .qgz file.
+    cp2 = srv.create_checkpoint(name="second")
+    assert list(srv._checkpoints) == [cp2["id"]]
+    assert not (tmp_path / "cp1.qgz").exists()
+    assert cp1_path == str(tmp_path / "cp1.qgz")
+    assert (tmp_path / "cp2.qgz").exists()
+
+
+def test_restore_checkpoint_chunks_and_enforces_deadline(plugin_handlers, monkeypatch):
+    session_mod = plugin_handlers.session
+    base_mod = plugin_handlers.base
+
+    monkeypatch.setattr(session_mod, "CHECKPOINT_FEATURE_CHUNK_SIZE", 2)
+
+    restored_batches = []
+    target_provider = MagicMock()
+    target_provider.addFeatures.side_effect = lambda b: restored_batches.append(list(b))
+    target_layer = MagicMock()
+    target_layer.dataProvider.return_value = target_provider
+
+    project = MagicMock()
+    project.fileName.return_value = "/work/p.qgz"
+    project.mapLayer.return_value = target_layer
+    monkeypatch.setattr(session_mod, "QgsProject", MagicMock(**{"instance.return_value": project}))
+
+    snapshot = MagicMock()
+    snapshot.getFeatures.side_effect = lambda: iter(["f1", "f2", "f3", "f4", "f5"])
+
+    class Server(session_mod.SessionHandlers, base_mod.HandlerBase):
+        LOG_TAG = "test"
+        iface = MagicMock()
+
+        def __init__(self):
+            self._checkpoints = {
+                "cp1": {
+                    "id": "cp1",
+                    "name": "cp1",
+                    "created": "2026-01-01T00:00:00",
+                    "layer_count": 1,
+                    "path": "/tmp/cp1.qgz",
+                    "memory": {"m1": snapshot},
+                    "memory_feature_count": 5,
+                    "seq": 0,
+                }
+            }
+            self._journal = []
+            self._journal_bytes = 0
+
+        @staticmethod
+        def _read_project(_path):
+            return True, []
+
+    srv = Server()
+    res = srv.restore_checkpoint("cp1")
+    assert res["restored"] == "cp1"
+    assert [len(b) for b in restored_batches] == [2, 2, 1]
+    target_provider.truncate.assert_called_once()
+    target_layer.updateExtents.assert_called_once()
+
+    # Deadline expiry raises CommandError
+    ticks = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(base_mod.CommandError, match="restore_checkpoint timed out"):
+        srv.restore_checkpoint("cp1")
+
+
+# ---------------------------------------------------------------------------
+# Connections: list_connection_tables limit cap, truncation, and deadline
+# ---------------------------------------------------------------------------
+
+
+def test_list_connection_tables_validates_limit_caps_and_enforces_deadline(
+    plugin_handlers, monkeypatch
+):
+    from qgis_listener.limits import MAX_CONNECTION_TABLES
+
+    conn_mod = plugin_handlers.connections
+    base_mod = plugin_handlers.base
+
+    def make_table(idx):
+        t = MagicMock()
+        t.tableName.return_value = f"tbl_{idx}"
+        t.schema.return_value = "public"
+        t.geometryColumn.return_value = "geom"
+        t.primaryKeyColumns.return_value = ["id"]
+        t.comment.return_value = ""
+        t.crsList.return_value = []
+        t.flags.return_value = 0
+        return t
+
+    conn = MagicMock()
+    conn.capabilities.return_value = 0
+    conn.tables.return_value = [make_table(i) for i in range(5)]
+
+    class Server(conn_mod.ConnectionHandlers, base_mod.HandlerBase):
+        def _connection(self, provider, connection):
+            return conn
+
+    srv = Server()
+
+    # Invalid limits rejected via resolve_row_limit
+    for bad_limit in [-2, MAX_CONNECTION_TABLES + 1, True, 1.5, "many"]:
+        with pytest.raises(base_mod.CommandError, match="limit"):
+            srv.list_connection_tables("postgres", "pg", schema="public", limit=bad_limit)
+
+    # Capped limit returns truncated=True and total_count
+    capped = srv.list_connection_tables("postgres", "pg", schema="public", limit=2)
+    assert capped["count"] == 2
+    assert capped["total_count"] == 5
+    assert capped["truncated"] is True
+    assert [t["name"] for t in capped["tables"]] == ["tbl_0", "tbl_1"]
+
+    # -1 resolves to MAX_CONNECTION_TABLES (not truncated here since 5 <= MAX_CONNECTION_TABLES)
+    full = srv.list_connection_tables("postgres", "pg", schema="public", limit=-1)
+    assert full["count"] == 5
+    assert full["total_count"] == 5
+    assert full["truncated"] is False
+
+    # Deadline expiry raises CommandError
+    ticks = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(base_mod.CommandError, match="list_connection_tables timed out"):
+        srv.list_connection_tables("postgres", "pg", schema="public")
