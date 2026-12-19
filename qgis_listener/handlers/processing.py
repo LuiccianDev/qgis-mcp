@@ -53,7 +53,9 @@ from ..credentials import acquire_credential_lease
 from ..errors import CommandError
 from ..handlers.base import ResponsiveFeedback, _ResponsiveMixin
 from ..limits import (
+    MAX_ERROR_LENGTH,
     MAX_POINTS_BATCH,
+    MAX_TRACKED_ERRORS,
     _coerce_int,
     validate_list_length,
     validate_raster_pixels,
@@ -62,8 +64,8 @@ from ..registry import command
 from ..wire import is_high_risk_algorithm
 
 # Reported errors reach the caller, so keep only the informative head of them.
-_MAX_TRACKED_ERRORS = 10
-_MAX_ERROR_LENGTH = 500
+_MAX_TRACKED_ERRORS = MAX_TRACKED_ERRORS
+_MAX_ERROR_LENGTH = MAX_ERROR_LENGTH
 
 
 class _CollectingFeedback(QgsProcessingFeedback):

@@ -449,6 +449,300 @@ def test_export_layer_warp_keeps_a_source_alpha_band(plugin_handlers, exporter, 
     assert "alpha_band_added" not in result
 
 
+class _FakeGeom:
+    def __init__(self, coords, *, null=False, fail_exc=None):
+        self.coords = coords
+        self._null = null
+        self._fail_exc = fail_exc
+        self.transformed_with = None
+
+    def isNull(self):
+        return self._null
+
+    def transform(self, xform):
+        if self._fail_exc is not None:
+            raise self._fail_exc
+        self.transformed_with = xform
+        self.coords = (self.coords[0] + 100, self.coords[1] + 100)
+
+
+class _FakeExportFeature:
+    def __init__(self, fid, geom=None, *, has_geom=True):
+        self._fid = fid
+        self._geom = geom
+        self._has_geom = has_geom
+        self.set_geom_calls = 0
+
+    def id(self):
+        return self._fid
+
+    def hasGeometry(self):
+        return self._has_geom
+
+    def geometry(self):
+        return self._geom
+
+    def setGeometry(self, geom):
+        self._geom = geom
+        self.set_geom_calls += 1
+
+
+class _FakeSaveVectorOptions:
+    def __init__(self):
+        self.driverName = ""
+        self.fileEncoding = ""
+
+
+class _FakeWriter:
+    def __init__(self, error_code=0, error_msg="", fail_add=False):
+        self._error_code = error_code
+        self._error_msg = error_msg
+        self._fail_add = fail_add
+        self.written = []
+
+    def hasError(self):
+        return self._error_code
+
+    def errorMessage(self):
+        return self._error_msg
+
+    def addFeature(self, feature):
+        if self._fail_add:
+            return False
+        self.written.append(feature)
+        return True
+
+
+def _setup_stream_export_mocks(plugin_handlers, monkeypatch, writer, *, driver="GPKG"):
+    layers_mod = plugin_handlers.layers
+    base_mod = plugin_handlers.base
+
+    created = []
+    requests = []
+
+    class _FakeRequest:
+        def __init__(self):
+            self.filter_expr = None
+
+        def setFilterExpression(self, expr):
+            self.filter_expr = expr
+            return self
+
+    def make_request():
+        req = _FakeRequest()
+        requests.append(req)
+        return req
+
+    class _FakeWriterClass:
+        SaveVectorOptions = _FakeSaveVectorOptions
+
+        @staticmethod
+        def driverForExtension(ext):
+            return driver if ext else ""
+
+        @staticmethod
+        def create(path, fields, wkb_type, dst_crs, transform_ctx, options):
+            created.append((path, fields, wkb_type, dst_crs, transform_ctx, options))
+            return writer
+
+    monkeypatch.setattr(layers_mod, "QgsVectorFileWriter", _FakeWriterClass)
+    monkeypatch.setattr(layers_mod, "QgsFeatureRequest", make_request)
+    monkeypatch.setattr(layers_mod, "QgsCoordinateTransform", FakeTransform)
+    monkeypatch.setattr(layers_mod, "WRITER_NO_ERROR", 0)
+    monkeypatch.setattr(layers_mod, "QgsProject", base_mod.QgsProject)
+    return created, requests
+
+
+def test_export_vector_filtered_never_passes_memory_output(plugin_handlers, layer, monkeypatch):
+    recorded = []
+
+    class Server(plugin_handlers.layers.LayerHandlers, plugin_handlers.base.HandlerBase):
+        def _run_alg_with_warnings(self, algorithm, parameters):
+            recorded.append((algorithm, parameters))
+            return {"OUTPUT": parameters["OUTPUT"]}, {}
+
+    server = Server()
+    result = server.export_layer("lid", "/tmp/out.gpkg", filter_expression="pop > 10")
+
+    assert result == {"ok": True, "output": "/tmp/out.gpkg"}
+    assert len(recorded) == 1
+    alg, params = recorded[0]
+    assert alg == "native:extractbyexpression"
+    assert params["OUTPUT"] == "/tmp/out.gpkg"
+    assert all(p.get("OUTPUT") != "memory:" for _, p in recorded)
+
+
+def test_export_vector_filtered_reprojected_streams_and_handles_null_geometries(
+    plugin_handlers, layer, monkeypatch
+):
+    writer = _FakeWriter()
+    created, requests = _setup_stream_export_mocks(plugin_handlers, monkeypatch, writer)
+    monkeypatch.setattr(plugin_handlers.base, "QgsCoordinateReferenceSystem", Crs)
+
+    f1 = _FakeExportFeature(1, _FakeGeom((1.0, 2.0)))
+    f2 = _FakeExportFeature(2, _FakeGeom((0.0, 0.0), null=True))
+    f3 = _FakeExportFeature(3, None, has_geom=False)
+    layer.crs.return_value = Crs("EPSG:4326")
+    layer.getFeatures.return_value = iter([f1, f2, f3])
+
+    alg_calls = []
+
+    class Server(plugin_handlers.layers.LayerHandlers, plugin_handlers.base.HandlerBase):
+        def _run_alg_with_warnings(self, algorithm, parameters):
+            alg_calls.append((algorithm, parameters))
+            return {"OUTPUT": parameters["OUTPUT"]}, {}
+
+    server = Server()
+    result = server.export_layer(
+        "lid",
+        "/tmp/reproj.gpkg",
+        target_crs="EPSG:3857",
+        filter_expression="pop > 10",
+    )
+
+    assert result == {"ok": True, "output": "/tmp/reproj.gpkg"}
+    assert alg_calls == []
+    assert len(requests) == 1 and requests[0].filter_expr == "pop > 10"
+    assert len(created) == 1
+    path, _fields, _wkb, dst_crs, _ctx, opts = created[0]
+    assert path == "/tmp/reproj.gpkg"
+    assert str(dst_crs) == "EPSG:3857"
+    assert opts.driverName == "GPKG"
+    assert opts.fileEncoding == "UTF-8"
+    assert writer.written == [f1, f2, f3]
+    assert f1.geometry().coords == (101.0, 102.0)
+    assert f1.set_geom_calls == 1
+    assert f2.geometry().transformed_with is None
+    assert f2.set_geom_calls == 0
+    assert f3.set_geom_calls == 0
+
+
+def test_export_vector_filtered_reprojected_rejects_invalid_target_crs(
+    plugin_handlers, layer, monkeypatch
+):
+    writer = _FakeWriter()
+    created, _ = _setup_stream_export_mocks(plugin_handlers, monkeypatch, writer)
+
+    class _InvalidCrs:
+        def __init__(self, _crs):
+            pass
+
+        def isValid(self):
+            return False
+
+    monkeypatch.setattr(plugin_handlers.base, "QgsCoordinateReferenceSystem", _InvalidCrs)
+
+    class Server(plugin_handlers.layers.LayerHandlers, plugin_handlers.base.HandlerBase):
+        pass
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Invalid target_crs"):
+        Server().export_layer(
+            "lid", "/tmp/out.gpkg", target_crs="EPSG:999999", filter_expression="id > 0"
+        )
+
+    assert created == []
+
+
+@pytest.mark.parametrize("output_path", ["/tmp/out.unknownext", "/tmp/no_extension"])
+def test_export_vector_filtered_reprojected_rejects_unknown_extension(
+    plugin_handlers, layer, monkeypatch, output_path
+):
+    writer = _FakeWriter()
+    created, _ = _setup_stream_export_mocks(plugin_handlers, monkeypatch, writer, driver="")
+    monkeypatch.setattr(plugin_handlers.base, "QgsCoordinateReferenceSystem", Crs)
+
+    class Server(plugin_handlers.layers.LayerHandlers, plugin_handlers.base.HandlerBase):
+        pass
+
+    with pytest.raises(
+        plugin_handlers.base.CommandError, match="Unsupported output file extension"
+    ):
+        Server().export_layer(
+            "lid", output_path, target_crs="EPSG:3857", filter_expression="id > 0"
+        )
+
+    assert created == []
+
+
+def test_export_vector_filtered_reprojected_raises_on_writer_error(
+    plugin_handlers, layer, monkeypatch
+):
+    writer = _FakeWriter(error_code=1, error_msg="Permission denied")
+    _setup_stream_export_mocks(plugin_handlers, monkeypatch, writer)
+    monkeypatch.setattr(plugin_handlers.base, "QgsCoordinateReferenceSystem", Crs)
+
+    class Server(plugin_handlers.layers.LayerHandlers, plugin_handlers.base.HandlerBase):
+        pass
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Permission denied"):
+        Server().export_layer(
+            "lid", "/tmp/out.gpkg", target_crs="EPSG:3857", filter_expression="id > 0"
+        )
+
+
+def test_export_vector_filtered_reprojected_captures_cs_exceptions_with_caps(
+    plugin_handlers, layer, monkeypatch
+):
+    writer = _FakeWriter()
+    _setup_stream_export_mocks(plugin_handlers, monkeypatch, writer)
+    monkeypatch.setattr(plugin_handlers.base, "QgsCoordinateReferenceSystem", Crs)
+    cs_exc_cls = plugin_handlers.layers.QgsCsException
+
+    long_msg = "x" * 700
+    bad_features = [
+        _FakeExportFeature(i, _FakeGeom((0.0, 0.0), fail_exc=cs_exc_cls(long_msg)))
+        for i in range(12)
+    ]
+    good_feature = _FakeExportFeature(99, _FakeGeom((1.0, 2.0)))
+    layer.crs.return_value = Crs("EPSG:4326")
+    layer.getFeatures.return_value = iter([*bad_features, good_feature])
+
+    class Server(plugin_handlers.layers.LayerHandlers, plugin_handlers.base.HandlerBase):
+        pass
+
+    result = Server().export_layer(
+        "lid", "/tmp/out.gpkg", target_crs="EPSG:3857", filter_expression="id >= 0"
+    )
+
+    assert result["ok"] is True
+    assert result["warning_count"] == 12
+    assert len(result["warnings"]) == plugin_handlers.layers.MAX_TRACKED_ERRORS
+    assert all(len(w) <= plugin_handlers.layers.MAX_ERROR_LENGTH for w in result["warnings"])
+    assert writer.written == [good_feature]
+
+
+def test_export_vector_filtered_reprojected_enforces_deadline(plugin_handlers, layer, monkeypatch):
+    writer = _FakeWriter()
+    _setup_stream_export_mocks(plugin_handlers, monkeypatch, writer)
+    monkeypatch.setattr(plugin_handlers.base, "QgsCoordinateReferenceSystem", Crs)
+
+    layer.crs.return_value = Crs("EPSG:4326")
+    layer.getFeatures.return_value = iter([_FakeExportFeature(1, _FakeGeom((1.0, 2.0)))])
+
+    class _ExpiredDeadline:
+        def check(self):
+            raise plugin_handlers.base.CommandError("export_layer timed out after 55s")
+
+    class Server(plugin_handlers.layers.LayerHandlers, plugin_handlers.base.HandlerBase):
+        _PROCESSING_TIMEOUT = 55
+
+    server = Server()
+    recorded_timeouts = []
+
+    def fake_deadline(operation, timeout=None):
+        recorded_timeouts.append((operation, timeout))
+        return _ExpiredDeadline()
+
+    monkeypatch.setattr(server, "_make_deadline", fake_deadline)
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="timed out"):
+        server.export_layer(
+            "lid", "/tmp/out.gpkg", target_crs="EPSG:3857", filter_expression="id > 0"
+        )
+
+    assert recorded_timeouts == [("export_layer", 55)]
+
+
 class Crs(str):
     """A CRS that compares by authid, like QgsCoordinateReferenceSystem."""
 
