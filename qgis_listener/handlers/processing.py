@@ -386,6 +386,8 @@ class ProcessingHandlers:
             QgsProcessingParameterVectorDestination,
             QgsProcessingParameterRasterDestination,
         )
+        if not isinstance(parameters, dict):
+            raise CommandError(f"parameters must be a dict, got {type(parameters).__name__}")
         run_parameters = dict(parameters)
         for param in alg.destinationParameterDefinitions():
             value = run_parameters.get(param.name())
@@ -417,6 +419,8 @@ class ProcessingHandlers:
         this socket keeps answering while it does. Outputs are verified, and
         loaded if asked, on the main thread when it finishes (_finish_job).
         """
+        self._require_str(algorithm, "algorithm")
+        self._require_dict(parameters, "parameters")
         from processing.tools import dataobjects
         from qgis.core import QgsProcessingAlgRunnerTask
 
@@ -862,7 +866,12 @@ class ProcessingHandlers:
 
     def _make_input_definition(self, spec):
         """Build a QgsProcessingParameterDefinition from a JSON spec dict."""
-        raw_type = (spec.get("type") or "string").lower()
+        spec_type = spec.get("type")
+        if spec_type is None:
+            raw_type = "string"
+        else:
+            self._require_str(spec_type, "input 'type'")
+            raw_type = (spec_type or "string").lower()
         type_name = self._INPUT_ALIASES.get(raw_type, raw_type)
         name = spec["name"]
         description = spec.get("description", name)
@@ -1223,11 +1232,14 @@ class ProcessingHandlers:
     @command
     def run_model(self, model, parameters=None, ellipsoid=None, **kwargs):
         """Run a Processing model by registered id or by .model3 file path."""
+        self._require_str(model, "model")
+        if parameters is not None:
+            self._require_dict(parameters, "parameters")
         from qgis.core import QgsProcessingDestinationParameter
 
         parameters = dict(parameters or {})
         registry = QgsApplication.processingRegistry()
-        if isinstance(model, str) and model.lower().endswith(".model3"):
+        if model.lower().endswith(".model3"):
             alg = QgsProcessingModelAlgorithm()
             if not alg.fromFile(model):
                 raise CommandError(f"Failed to load model file: {model}")
@@ -1237,7 +1249,7 @@ class ProcessingHandlers:
             alg = registry.algorithmById(model)
             # Registered model ids carry a "model:" prefix, but callers see the
             # bare name in create_processing_model's response - accept both.
-            if alg is None and isinstance(model, str) and not model.startswith("model:"):
+            if alg is None and not model.startswith("model:"):
                 prefixed = f"model:{model}"
                 alg = registry.algorithmById(prefixed)
                 if alg is not None:

@@ -173,10 +173,12 @@ class SessionHandlers:
         saves it. The journal is rewound too, so export_session replays the
         restored state rather than the steps that were undone.
         """
+        self._require_str(checkpoint_id, "checkpoint_id")
         checkpoint = self._checkpoints.get(checkpoint_id)
         if checkpoint is None:
             known = ", ".join(self._checkpoints) or "none"
             raise CommandError(f"No checkpoint {checkpoint_id!r}. Known checkpoints: {known}")
+        canvas = self._canvas()
         project = QgsProject.instance()
         file_name = project.fileName()
         ok, unavailable = self._read_project(checkpoint["path"])
@@ -193,7 +195,7 @@ class SessionHandlers:
             provider.addFeatures(list(snapshot.getFeatures()))
             layer.updateExtents()
         project.setDirty(True)
-        self.iface.mapCanvas().refresh()
+        canvas.refresh()
         while self._journal and self._journal[-1]["seq"] > checkpoint["seq"]:
             evicted = self._journal.pop()
             self._journal_bytes = max(0, self._journal_bytes - evicted.get("bytes", 0))
@@ -211,6 +213,8 @@ class SessionHandlers:
         Returns the script, or writes it to *path* and returns only the path.
         Every client connected to this QGIS shares one journal.
         """
+        if path is not None:
+            self._require_str(path, "path")
         entries = list(self._journal)
         script = _SCRIPT_HEADER.format(created=time.strftime("%Y-%m-%d %H:%M"))
         script += "".join(f"{_replay_line(entry)}\n" for entry in entries)
@@ -226,8 +230,11 @@ class SessionHandlers:
                 f"{self.MAX_JOURNAL} commands and {size_cap}."
             )
         if path:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(script)
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(script)
+            except OSError as exc:
+                raise CommandError(f"Failed to write session script to {path}: {exc}") from exc
             response["path"] = path
         else:
             response["script"] = script
