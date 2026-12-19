@@ -379,3 +379,193 @@ def test_probe_connection_adds_auth_hint_when_credentials_refused(handlers, qgis
             name="fresh", connection_mode="service_only", service="s"
         )
     assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+def test_import_layer_to_connection_passes_responsive_feedback_and_pumps_events(
+    handlers, qgis, plugin_handlers, monkeypatch
+):
+    from qgis_listener.limits import LONG_LOOP_TIMEOUT
+
+    layer = MagicMock()
+    layer.isSpatial.return_value = True
+    layer.featureCount.return_value = 250
+    qgis.server._get_vector_layer = lambda _lid: layer
+
+    conn = MagicMock()
+    conn.providerKey.return_value = "postgres"
+    conn.tableExists.return_value = False
+    conn.uri.return_value = "dbname='gis'"
+    qgis.server._connection = lambda *_: conn
+
+    now = [100.0]
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: now[0])
+    process_events = plugin_handlers.base.QCoreApplication.processEvents
+    process_events.reset_mock()
+
+    captured = {}
+
+    def fake_export(lyr, uri, pkey, crs, only_selected, options, feedback=None):
+        captured["feedback"] = feedback
+        # Simulate feature export progress ticks across 50ms pump intervals.
+        feedback.setProgress(10)
+        now[0] += 0.02  # within 50ms throttle window -> no pump
+        feedback.setProgress(25)
+        now[0] += 0.05  # past 50ms window -> pumps again
+        feedback.setProgress(60)
+        now[0] += 0.06  # past 50ms window -> pumps again
+        feedback.setProgress(100)
+        return handlers.EXPORT_SUCCESS, ""
+
+    monkeypatch.setattr(handlers.QgsVectorLayerExporter, "exportLayer", fake_export, raising=False)
+
+    result = qgis.server.import_layer_to_connection(
+        layer_id="vec1", provider="postgres", connection="pg", table="roads"
+    )
+
+    assert result == {
+        "ok": True,
+        "provider": "postgres",
+        "connection": "pg",
+        "schema": None,
+        "table": "roads",
+        "features": 250,
+    }
+    fb = captured["feedback"]
+    assert isinstance(fb, plugin_handlers.base.ResponsiveFeedback)
+    assert fb.budget == LONG_LOOP_TIMEOUT
+    assert process_events.call_count == 3
+
+
+def test_import_layer_to_connection_cancels_and_raises_on_timeout(
+    handlers, qgis, plugin_handlers, monkeypatch
+):
+    layer = MagicMock()
+    layer.isSpatial.return_value = True
+    qgis.server._get_vector_layer = lambda _lid: layer
+
+    conn = MagicMock()
+    conn.providerKey.return_value = "ogr"
+    conn.tableExists.return_value = False
+    conn.uri.return_value = "/tmp/data.gpkg"
+    qgis.server._connection = lambda *_: conn
+
+    now = [50.0]
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: now[0])
+    cancelled = []
+
+    def slow_export(lyr, uri, pkey, crs, only_selected, options, feedback=None):
+        monkeypatch.setattr(feedback, "cancel", lambda: cancelled.append(True))
+        now[0] += 2.0
+        feedback.setProgress(50)
+        return 99, "Canceled"
+
+    monkeypatch.setattr(handlers.QgsVectorLayerExporter, "exportLayer", slow_export, raising=False)
+
+    with pytest.raises(qgis.error, match=r"Import cancelled after 1\.5s \(timeout\).*timeout"):
+        qgis.server.import_layer_to_connection(
+            layer_id="vec1", provider="ogr", connection="gpkg", table="roads", timeout=1.5
+        )
+    assert cancelled == [True]
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -1, 601, True, float("nan"), float("inf")])
+def test_connection_commands_reject_invalid_timeout(qgis, bad_timeout):
+    with pytest.raises(qgis.error, match="timeout"):
+        qgis.server.import_layer_to_connection(
+            layer_id="vec1", provider="postgres", connection="pg", table="t", timeout=bad_timeout
+        )
+    with pytest.raises(qgis.error, match="timeout"):
+        qgis.server.execute_connection_sql(
+            provider="postgres", connection="pg", sql="SELECT 1", timeout=bad_timeout
+        )
+
+
+def test_execute_connection_sql_passes_feedback_and_shares_one_budget(
+    handlers, qgis, plugin_handlers, monkeypatch
+):
+    now = [10.0]
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: now[0])
+
+    conn = MagicMock()
+    conn.capabilities.return_value = handlers.CONN_CAP_EXECUTE_SQL
+    captured = {}
+
+    class SlowResult:
+        def __init__(self):
+            self._rows = [[1], [2], [3]]
+
+        def columns(self):
+            return ["id"]
+
+        def hasNextRow(self):
+            return bool(self._rows)
+
+        def nextRow(self):
+            now[0] += 3.0
+            return self._rows.pop(0)
+
+    def exec_sql(sql, feedback):
+        captured["feedback"] = feedback
+        # Consume 8s out of a 10s total budget during query execution.
+        now[0] += 8.0
+        return SlowResult()
+
+    conn.execSql.side_effect = exec_sql
+    qgis.server._connection = lambda *_: conn
+
+    # Row 1 starts at t=18 (within 10s budget ending at t=20), advances to t=21,
+    # so Row 2 hits the combined deadline at t=21 > t=20.
+    with pytest.raises(qgis.error, match="execute_connection_sql timed out"):
+        qgis.server.execute_connection_sql("postgres", "pg", "SELECT id FROM t", timeout=10)
+
+    assert isinstance(captured["feedback"], plugin_handlers.base.ResponsiveFeedback)
+    assert captured["feedback"].budget == 10.0
+
+
+def test_execute_connection_sql_falls_back_when_provider_omits_feedback_param(handlers, qgis):
+    conn = MagicMock()
+    conn.capabilities.return_value = handlers.CONN_CAP_EXECUTE_SQL
+
+    result_obj = MagicMock()
+    result_obj.columns.return_value = ["x"]
+    result_obj.hasNextRow.side_effect = [True, False]
+    result_obj.nextRow.return_value = [42]
+
+    calls = []
+
+    def one_arg_exec_sql(sql):
+        calls.append(sql)
+        return result_obj
+
+    conn.execSql = one_arg_exec_sql
+    qgis.server._connection = lambda *_: conn
+
+    res = qgis.server.execute_connection_sql("postgres", "pg", "SELECT 42", timeout=15)
+    assert res == {"columns": ["x"], "rows": [[42]], "count": 1, "truncated": False}
+    assert calls == ["SELECT 42"]
+
+
+def test_execute_connection_sql_reports_timeout_when_feedback_cancels_exec_sql(
+    handlers, qgis, plugin_handlers, monkeypatch
+):
+    now = [20.0]
+    monkeypatch.setattr(plugin_handlers.base.time, "monotonic", lambda: now[0])
+
+    class ConnError(Exception):
+        pass
+
+    monkeypatch.setattr(handlers, "QgsProviderConnectionException", ConnError)
+
+    conn = MagicMock()
+    conn.capabilities.return_value = handlers.CONN_CAP_EXECUTE_SQL
+
+    def cancelled_exec_sql(sql, feedback):
+        now[0] += 5.0
+        feedback.setProgress(50)
+        raise ConnError("canceling statement due to user request")
+
+    conn.execSql.side_effect = cancelled_exec_sql
+    qgis.server._connection = lambda *_: conn
+
+    with pytest.raises(qgis.error, match=r"execute_connection_sql timed out after 2s"):
+        qgis.server.execute_connection_sql("postgres", "pg", "SELECT pg_sleep(10)", timeout=2)

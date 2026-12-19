@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from mcp.types import ToolAnnotations
 
+from qgis_mcp.helpers import checked_timeout
 from qgis_mcp.tools.base import BaseToolset, Context
 from qgis_mcp.validation import PostgreSQLConnectionParams
 
@@ -12,6 +13,14 @@ class ConnectionsToolset(BaseToolset):
     """MCP toolset for Browser-panel database and OGR connections."""
 
     domain = "connections"
+
+    @staticmethod
+    def _with_timeout(params: dict[str, Any], timeout: int | None, default_socket: float) -> float:
+        if timeout is None:
+            return default_socket
+        validated = checked_timeout(timeout)
+        params["timeout"] = validated
+        return validated + 5
 
     def _register_connection_discovery_tools(self) -> None:
         mcp = self.mcp
@@ -158,7 +167,8 @@ class ConnectionsToolset(BaseToolset):
             title="Import Layer to Connection",
             annotations=ToolAnnotations(destructiveHint=True),
             description="Write a loaded vector layer into a saved connection as a new table "
-            "(PostgreSQL, GeoPackage, ...). Fails if the table exists unless overwrite=true.",
+            "(PostgreSQL, GeoPackage, ...). Fails if the table exists unless overwrite=true. "
+            "timeout: seconds before the import is cancelled (default 55).",
         )
         async def import_layer_to_connection(
             ctx: Context,
@@ -168,6 +178,7 @@ class ConnectionsToolset(BaseToolset):
             table: str,
             schema: str | None = None,
             overwrite: bool = False,
+            timeout: int | None = None,
             instance: str | None = None,
         ) -> dict:
             if overwrite and not await _confirm_destructive(
@@ -175,27 +186,36 @@ class ConnectionsToolset(BaseToolset):
                 f"Overwrite table '{table}' in connection '{connection}'? This cannot be undone.",
             ):
                 return {"ok": False, "message": "Cancelled by user"}
+            params: dict[str, Any] = {
+                "layer_id": layer_id,
+                "provider": provider,
+                "connection": connection,
+                "table": table,
+                "schema": schema,
+                "overwrite": overwrite,
+            }
+            socket_timeout = self._with_timeout(params, timeout, timeout_long)
             await ctx.info(f"Importing layer {layer_id} into {connection}.{table}")
             return await _send(
                 "import_layer_to_connection",
-                {
-                    "layer_id": layer_id,
-                    "provider": provider,
-                    "connection": connection,
-                    "table": table,
-                    "schema": schema,
-                    "overwrite": overwrite,
-                },
-                timeout=timeout_long,
+                params,
+                timeout=socket_timeout,
                 instance=instance,
             )
+
+    def _register_connection_sql_tools(self) -> None:
+        mcp = self.mcp
+        _send = self._send
+        _confirm_destructive = self._confirm_destructive
+        timeout_long = self.context.timeout_long
 
         @mcp.tool(
             title="Execute Connection SQL",
             annotations=ToolAnnotations(destructiveHint=True),
             description="Run SQL directly on the database behind a saved connection (server-side, not a "
             "virtual layer - use execute_sql for that). Can modify the database: DDL/DML run as issued. "
-            "limit caps returned rows (-1 for all).",
+            "limit caps returned rows (-1 for all). "
+            "timeout: seconds before the query is cancelled (default 55).",
         )
         async def execute_connection_sql(
             ctx: Context,
@@ -203,19 +223,28 @@ class ConnectionsToolset(BaseToolset):
             connection: str,
             sql: str,
             limit: int = 100,
+            timeout: int | None = None,
             instance: str | None = None,
         ) -> dict[str, Any]:
             if not await _confirm_destructive(
                 ctx, f"Run SQL on connection '{connection}'?\n\n{sql}"
             ):
                 return {"ok": False, "message": "Cancelled by user"}
+            params: dict[str, Any] = {
+                "provider": provider,
+                "connection": connection,
+                "sql": sql,
+                "limit": limit,
+            }
+            socket_timeout = self._with_timeout(params, timeout, timeout_long)
             return await _send(
                 "execute_connection_sql",
-                {"provider": provider, "connection": connection, "sql": sql, "limit": limit},
-                timeout=timeout_long,
+                params,
+                timeout=socket_timeout,
                 instance=instance,
             )
 
     def register(self) -> None:
         self._register_connection_discovery_tools()
         self._register_connection_layer_and_sql_tools()
+        self._register_connection_sql_tools()

@@ -200,6 +200,12 @@ def _with_timeout(payload: dict[str, Any], kwargs: dict[str, Any]) -> int:
     return payload["timeout"] + 5
 
 
+def _socket_timeout(kwargs: dict[str, Any]) -> int:
+    """Return TIMEOUT_LONG or caller timeout + 5s grace without mutating payload."""
+    raw = kwargs.get("timeout")
+    return TIMEOUT_LONG if raw is None else checked_timeout(raw) + 5
+
+
 class CompoundToolset:
     """Registers the 27 action-grouped compound tools on a FastMCP server."""
 
@@ -713,18 +719,16 @@ class CompoundToolset:
                 "This cannot be undone.",
             ):
                 return {"ok": False, "message": "Cancelled by user"}
-            return await self._send(
-                "import_layer_to_connection",
-                {
-                    "layer_id": kwargs["layer_id"],
-                    "provider": kwargs["provider"],
-                    "connection": kwargs["connection"],
-                    "table": table,
-                    "schema": kwargs.get("schema"),
-                    "overwrite": overwrite,
-                },
-                timeout=TIMEOUT_LONG,
-            )
+            payload: dict[str, Any] = {
+                "layer_id": kwargs["layer_id"],
+                "provider": kwargs["provider"],
+                "connection": kwargs["connection"],
+                "table": table,
+                "schema": kwargs.get("schema"),
+                "overwrite": overwrite,
+            }
+            socket_timeout = _with_timeout(payload, kwargs)
+            return await self._send("import_layer_to_connection", payload, timeout=socket_timeout)
 
         async def connection_execute_sql(ctx, kwargs):
             sql = kwargs["sql"]
@@ -732,16 +736,14 @@ class CompoundToolset:
                 ctx, f"Run SQL on connection '{kwargs['connection']}'?\n\n{sql}"
             ):
                 return {"ok": False, "message": "Cancelled by user"}
-            return await self._send(
-                "execute_connection_sql",
-                {
-                    "provider": kwargs["provider"],
-                    "connection": kwargs["connection"],
-                    "sql": sql,
-                    "limit": kwargs.get("limit", 100),
-                },
-                timeout=TIMEOUT_LONG,
-            )
+            payload: dict[str, Any] = {
+                "provider": kwargs["provider"],
+                "connection": kwargs["connection"],
+                "sql": sql,
+                "limit": kwargs.get("limit", 100),
+            }
+            socket_timeout = _with_timeout(payload, kwargs)
+            return await self._send("execute_connection_sql", payload, timeout=socket_timeout)
 
         async def connection_create(ctx, kwargs):
             v = validate_params(
@@ -811,9 +813,11 @@ class CompoundToolset:
                 "OR sql (str) for a database-side query layer; geometry_column (str, optional), "
                 "primary_key (str, optional), name (str, optional)\n"
                 "- import_layer: layer_id (str), provider (str), connection (str), table (str), "
-                "schema (str, optional), overwrite (bool, default false) - destructive\n"
+                "schema (str, optional), overwrite (bool, default false), "
+                "timeout (int, optional - default 55) - destructive\n"
                 "- execute_sql: provider (str), connection (str), sql (str), limit (int, default 100, "
-                "-1 for all) - runs server-side, can modify the database, requires confirmation"
+                "-1 for all), timeout (int, optional - default 55) - runs server-side, "
+                "can modify the database, requires confirmation"
                 f"{_PARAMS_NOTE}"
             ),
             annotations=ToolAnnotations(destructiveHint=True),
@@ -898,7 +902,9 @@ class CompoundToolset:
                 for key in ("view_index", "dpi", "pitch", "distance", "heading")
                 if key in kwargs
             }
-            return make_image_response(await self._send("get_3d_screenshot", payload))
+            return make_image_response(
+                await self._send("get_3d_screenshot", payload, timeout=_socket_timeout(kwargs))
+            )
 
         canvas_actions: dict[str, _Action] = {
             "get_extent": lambda ctx, kwargs: self._send("get_canvas_extent"),
@@ -925,7 +931,7 @@ class CompoundToolset:
                 "- screenshot: no params - returns inline image\n"
                 "- screenshot_3d: view_index (int, optional), dpi (int, optional), "
                 "pitch (float, optional: 0=top-down, 90=edge-on), distance (float, optional), "
-                "heading (float, optional) - capture an open 3D map view as an inline image\n"
+                "heading (float, optional), timeout (int, optional) - capture an open 3D map view as an inline image\n"
                 "- get_scale: no params\n"
                 "- set_scale: scale (float, optional), rotation (float, optional)"
                 f"{_PARAMS_NOTE}"
@@ -970,6 +976,15 @@ class CompoundToolset:
                 "remove_layout_item", {"layout_name": layout_name, "item_id": item_id}
             )
 
+        async def render_export_layout(ctx, kwargs):
+            payload: dict[str, Any] = {
+                "layout_name": kwargs["layout_name"],
+                "path": kwargs["path"],
+                "format": kwargs.get("format", "pdf"),
+                "dpi": kwargs.get("dpi", 300),
+            }
+            return await self._send("export_layout", payload, timeout=_socket_timeout(kwargs))
+
         async def render_export_atlas(ctx, kwargs):
             await ctx.info(f"Exporting atlas '{kwargs['layout_name']}'")
             payload: dict[str, Any] = {
@@ -996,15 +1011,7 @@ class CompoundToolset:
                 "get_layout_info", {"layout_name": kwargs["layout_name"]}
             ),
             "remove_layout": render_remove_layout,
-            "export_layout": lambda ctx, kwargs: self._send(
-                "export_layout",
-                {
-                    "layout_name": kwargs["layout_name"],
-                    "path": kwargs["path"],
-                    "format": kwargs.get("format", "pdf"),
-                    "dpi": kwargs.get("dpi", 300),
-                },
-            ),
+            "export_layout": render_export_layout,
             "export_atlas": render_export_atlas,
             **{
                 item_action: (
@@ -1041,7 +1048,8 @@ class CompoundToolset:
                 "- remove_item: layout_name (str), item_id (str)\n"
                 "- configure_atlas: layout_name (str), coverage_layer (str), enabled (bool), "
                 "page_name_expression/filter_expression/sort_expression (str, optional)\n"
-                "- export_layout: layout_name (str), path (str), format (str, default 'pdf'), dpi (int, default 300)\n"
+                "- export_layout: layout_name (str), path (str), format (str, default 'pdf'), "
+                "dpi (int, default 300), timeout (int, optional)\n"
                 "- export_atlas: layout_name (str), output_path (str), format (str, default 'pdf'), "
                 "dpi (int, default 300), timeout (int, optional - default 55)"
                 f"{_PARAMS_NOTE}"

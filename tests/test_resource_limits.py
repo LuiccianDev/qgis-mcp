@@ -1110,3 +1110,87 @@ def test_set_raster_style_pseudocolor_rejects_out_of_range_classes(plugin_handle
             )
 
     shader_cls.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Layout & 3D export pixel bounds
+# ---------------------------------------------------------------------------
+
+
+def test_validate_layout_export_pixels_accepts_valid_and_rejects_oversized(plugin_handlers):
+    from qgis_listener.errors import CommandError
+    from qgis_listener.limits import MAX_LAYOUT_EXPORT_PIXELS, validate_layout_export_pixels
+
+    # A4 landscape @ 300 DPI (~8.7 MP) is well within cap.
+    w_px, h_px = validate_layout_export_pixels(297.0, 210.0, 300)
+    assert w_px * h_px <= MAX_LAYOUT_EXPORT_PIXELS
+
+    # A4 landscape @ 3000 DPI (~870 MP) exceeds cap.
+    with pytest.raises(CommandError, match="exceeds maximum allowed"):
+        validate_layout_export_pixels(297.0, 210.0, 3000)
+
+    # Non-positive / non-finite dimensions or DPI fail cleanly.
+    for w_mm, h_mm, dpi in [
+        (0, 210, 300),
+        (297, -5, 300),
+        (math.nan, 210, 300),
+        (297, 210, 0),
+        (297, 210, math.inf),
+    ]:
+        with pytest.raises(CommandError):
+            validate_layout_export_pixels(w_mm, h_mm, dpi)
+
+
+def test_export_layout_rejects_oversized_raster_before_exporter(plugin_handlers, monkeypatch):
+    layout_mod = plugin_handlers.layout
+    base_mod = plugin_handlers.base
+
+    exporter_cls = MagicMock()
+    monkeypatch.setattr(layout_mod, "QgsLayoutExporter", exporter_cls)
+
+    page = MagicMock()
+    page.pageSize.return_value.width.return_value = 297.0
+    page.pageSize.return_value.height.return_value = 210.0
+    pages = MagicMock()
+    pages.pageCount.return_value = 1
+    pages.page.return_value = page
+    layout = MagicMock()
+    layout.pageCollection.return_value = pages
+    layout.renderContext = None
+
+    class Server(layout_mod.LayoutHandlers, base_mod.HandlerBase):
+        def _get_layout(self, _name):
+            return layout
+
+    # A4 @ 3000 DPI PNG exceeds MAX_LAYOUT_EXPORT_PIXELS and must fail before QgsLayoutExporter.
+    with pytest.raises(base_mod.CommandError, match="exceeds maximum allowed"):
+        Server().export_layout("L", "/tmp/out.png", format="png", dpi=3000)
+    exporter_cls.assert_not_called()
+
+    # Multi-page layout whose individual pages fit (A3 @ 600 DPI ~69.6 MP) but 2 pages exceed cap.
+    page.pageSize.return_value.width.return_value = 420.0
+    page.pageSize.return_value.height.return_value = 297.0
+    pages.pageCount.return_value = 2
+    with pytest.raises(base_mod.CommandError, match="total pixel count"):
+        Server().export_layout("L", "/tmp/out.png", format="png", dpi=600)
+    exporter_cls.assert_not_called()
+
+
+def test_export_3d_layout_png_rejects_oversized_render_before_exporter(
+    plugin_handlers, monkeypatch
+):
+    canvas_mod = plugin_handlers.canvas
+    base_mod = plugin_handlers.base
+
+    exporter_cls = MagicMock()
+    layout_cls = MagicMock()
+    monkeypatch.setattr(canvas_mod, "QgsLayoutExporter", exporter_cls)
+    monkeypatch.setattr(canvas_mod, "QgsPrintLayout", layout_cls)
+
+    # 200mm x 10000mm @ 600 DPI (~1.1B px) must fail before creating layout or exporter.
+    with pytest.raises(base_mod.CommandError, match="exceeds maximum allowed"):
+        canvas_mod.CanvasHandlers._export_3d_layout_png(
+            MagicMock(), MagicMock(), 200.0, 10000.0, 600
+        )
+    layout_cls.assert_not_called()
+    exporter_cls.assert_not_called()

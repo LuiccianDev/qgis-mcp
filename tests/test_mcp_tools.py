@@ -630,7 +630,7 @@ async def test_get_3d_screenshot_camera_params(mock_connection):
     mock_connection.send_command.assert_called_once_with(
         "get_3d_screenshot",
         {"view_index": 1, "dpi": 120, "pitch": 45, "distance": 2000, "heading": 30},
-        timeout=30,
+        timeout=60,
     )
 
 
@@ -2016,4 +2016,110 @@ async def test_batch_commands_enforces_limit_type_safety_and_param_models(mock_c
         with pytest.raises(ToolError):
             await srv.batch_commands(make_ctx(), [bad])
 
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_connection_tools_timeout_propagation_and_validation(mock_connection):
+    mock_connection.returns({"ok": True})
+    ctx = make_ctx()
+
+    # Default socket timeout is TIMEOUT_LONG (60s) and timeout is omitted from params.
+    await srv.import_layer_to_connection(
+        ctx, layer_id="l1", provider="postgres", connection="pg", table="t"
+    )
+    mock_connection.send_command.assert_called_with(
+        "import_layer_to_connection",
+        {
+            "layer_id": "l1",
+            "provider": "postgres",
+            "connection": "pg",
+            "table": "t",
+            "schema": None,
+            "overwrite": False,
+        },
+        timeout=60,
+    )
+
+    # Explicit timeout forwards validated timeout and adds +5s socket grace.
+    await srv.import_layer_to_connection(
+        ctx, layer_id="l1", provider="postgres", connection="pg", table="t", timeout=120
+    )
+    mock_connection.send_command.assert_called_with(
+        "import_layer_to_connection",
+        {
+            "layer_id": "l1",
+            "provider": "postgres",
+            "connection": "pg",
+            "table": "t",
+            "schema": None,
+            "overwrite": False,
+            "timeout": 120,
+        },
+        timeout=125,
+    )
+
+    await srv.execute_connection_sql(
+        ctx, provider="postgres", connection="pg", sql="SELECT 1", timeout=90
+    )
+    mock_connection.send_command.assert_called_with(
+        "execute_connection_sql",
+        {
+            "provider": "postgres",
+            "connection": "pg",
+            "sql": "SELECT 1",
+            "limit": 100,
+            "timeout": 90,
+        },
+        timeout=95,
+    )
+
+    mock_connection.send_command.reset_mock()
+    for bad in (0, -5, 601, True):
+        with pytest.raises(ToolError, match="timeout"):
+            await srv.import_layer_to_connection(
+                ctx, layer_id="l1", provider="postgres", connection="pg", table="t", timeout=bad
+            )
+        with pytest.raises(ToolError, match="timeout"):
+            await srv.execute_connection_sql(
+                ctx, provider="postgres", connection="pg", sql="SELECT 1", timeout=bad
+            )
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_export_layout_and_3d_screenshot_use_long_or_custom_socket_timeout(mock_connection):
+    ctx = make_ctx()
+
+    mock_connection.returns({"ok": True, "path": "/tmp/out.png"})
+    await srv.export_layout(ctx, layout_name="Map1", path="/tmp/out.png", format="png", dpi=300)
+    mock_connection.send_command.assert_called_with(
+        "export_layout",
+        {"layout_name": "Map1", "path": "/tmp/out.png", "format": "png", "dpi": 300},
+        timeout=60,
+    )
+
+    await srv.export_layout(
+        ctx, layout_name="Map1", path="/tmp/out.png", format="png", dpi=300, timeout=180
+    )
+    mock_connection.send_command.assert_called_with(
+        "export_layout",
+        {"layout_name": "Map1", "path": "/tmp/out.png", "format": "png", "dpi": 300},
+        timeout=185,
+    )
+
+    mock_connection.returns({"base64_data": "iVBOR==", "mime_type": "image/png"})
+    await srv.get_3d_screenshot(ctx, view_index=0, dpi=150, timeout=120)
+    mock_connection.send_command.assert_called_with(
+        "get_3d_screenshot",
+        {"view_index": 0, "dpi": 150},
+        timeout=125,
+    )
+
+    mock_connection.send_command.reset_mock()
+    for bad in (0, -1, 601, False):
+        with pytest.raises(ToolError, match="timeout"):
+            await srv.export_layout(ctx, layout_name="Map1", path="/tmp/out.png", timeout=bad)
+        with pytest.raises(ToolError, match="timeout"):
+            await srv.get_3d_screenshot(ctx, view_index=0, dpi=96, timeout=bad)
     mock_connection.send_command.assert_not_called()

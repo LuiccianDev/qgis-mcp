@@ -19,6 +19,7 @@ MAX_RENDER_PIXELS = 16_777_216  # 4096 x 4096
 # Print layout / atlas / grid bounds (export_layout, export_atlas, add_layout_grid, add_layout_*)
 MIN_LAYOUT_DPI = 10
 MAX_LAYOUT_DPI = 3000
+MAX_LAYOUT_EXPORT_PIXELS = 100_000_000  # 10,000 x 10,000
 MAX_ATLAS_PAGES = 200
 MIN_LAYOUT_COORD = -100_000.0
 MAX_LAYOUT_COORD = 100_000.0
@@ -218,3 +219,24 @@ def validate_raster_pixels(width, height):
             f"({MAX_RASTER_CALC_PIXELS:,} pixels)"
         )
     return w, h
+
+
+def validate_layout_export_pixels(
+    width_mm,
+    height_mm,
+    dpi,
+    max_pixels=MAX_LAYOUT_EXPORT_PIXELS,
+):
+    """Ensure a layout raster export's output pixel count stays within *max_pixels*."""
+    w_mm = validate_positive_finite(width_mm, "page width")
+    h_mm = validate_positive_finite(height_mm, "page height")
+    resolved_dpi = validate_positive_finite(dpi, "dpi")
+    width_px = math.ceil(w_mm / 25.4 * resolved_dpi)
+    height_px = math.ceil(h_mm / 25.4 * resolved_dpi)
+    pixels = width_px * height_px
+    if pixels > max_pixels:
+        raise CommandError(
+            f"Layout export size {width_px}x{height_px} ({pixels:,} pixels) exceeds maximum "
+            f"allowed ({max_pixels:,} pixels). Lower 'dpi' or reduce page size."
+        )
+    return width_px, height_px
