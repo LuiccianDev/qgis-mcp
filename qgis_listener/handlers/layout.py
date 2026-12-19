@@ -154,9 +154,7 @@ class LayoutHandlers:
         map_item.attemptMove(QgsLayoutPoint(x, y))
         map_item.attemptResize(QgsLayoutSize(width, height))
         target_extent = (
-            QgsRectangle(xmin, ymin, xmax, ymax)
-            if extent is not None
-            else self.iface.mapCanvas().extent()
+            QgsRectangle(xmin, ymin, xmax, ymax) if extent is not None else self._canvas().extent()
         )
         map_item.zoomToExtent(target_extent)
         if scale is not None:
@@ -290,7 +288,14 @@ class LayoutHandlers:
     ):
         """Add a legend to a print layout, linked to a map item."""
         x, y, width, height = self._parse_layout_geometry(x, y, width, height)
-        layers = [self._layer(lid) for lid in layer_ids] if layer_ids is not None else None
+        if layer_ids is not None:
+            if not isinstance(layer_ids, list):
+                raise CommandError(
+                    f"layer_ids must be a list of layer IDs, got {type(layer_ids).__name__}"
+                )
+            layers = [self._layer(lid) for lid in layer_ids]
+        else:
+            layers = None
         layout = self._get_layout(layout_name)
         legend = QgsLayoutItemLegend(layout)
         legend.setTitle(title)
@@ -431,6 +436,7 @@ class LayoutHandlers:
     def export_atlas(self, layout_name, output_path, format="pdf", dpi=300, timeout=None, **kwargs):
         """Export an atlas: single multi-page PDF, or one image file per feature."""
         dpi = validate_dpi(dpi)
+        self._require_str(output_path, "output_path")
         self._require_str(format, "format")
         fmt = format.lower()
         budget = self._parse_timeout(timeout, self._ATLAS_TIMEOUT)
@@ -452,7 +458,12 @@ class LayoutHandlers:
             result, error = QgsLayoutExporter.exportToPdf(atlas, output_path, settings, feedback)
         elif fmt in ("png", "jpg", "jpeg", "tif", "tiff"):
             self._check_safe_filename(layout_name, "Atlas layout_name")
-            os.makedirs(output_path, exist_ok=True)
+            try:
+                os.makedirs(output_path, exist_ok=True)
+            except OSError as exc:
+                raise CommandError(
+                    f"Failed to create atlas output directory {output_path}: {exc}"
+                ) from exc
             settings = QgsLayoutExporter.ImageExportSettings()
             settings.dpi = dpi
             base = os.path.join(output_path, layout_name)

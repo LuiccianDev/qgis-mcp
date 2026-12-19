@@ -574,6 +574,362 @@ def test_sample_raster_values_rejects_invalid_band(plugin_handlers, monkeypatch,
 
 
 # ---------------------------------------------------------------------------
+# Base helper: _require_dict
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_value", [None, 123, "abc", [], True, False])
+def test_require_dict_rejects_non_dicts(plugin_handlers, bad_value):
+    base = plugin_handlers.base
+    with pytest.raises(base.CommandError, match="parameters must be a dict"):
+        base.HandlerBase._require_dict(bad_value, "parameters")
+
+
+def test_require_dict_accepts_dicts(plugin_handlers):
+    base = plugin_handlers.base
+    assert base.HandlerBase._require_dict({}, "parameters") == {}
+    assert base.HandlerBase._require_dict({"a": 1}, "parameters") == {"a": 1}
+
+
+# ---------------------------------------------------------------------------
+# Processing handler: start_processing_job, _prepare_job_parameters,
+# _make_input_definition, run_model
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_algorithm", [None, 123, [], {}, True])
+def test_start_processing_job_rejects_non_string_algorithm(plugin_handlers, bad_algorithm):
+    proc_mod = plugin_handlers.processing
+    base_mod = plugin_handlers.base
+
+    class Server(proc_mod.ProcessingHandlers, base_mod.HandlerBase):
+        pass
+
+    with pytest.raises(base_mod.CommandError, match="algorithm must be a string"):
+        Server().start_processing_job(bad_algorithm, {})
+
+
+@pytest.mark.parametrize("bad_params", [None, 123, "bad", [], True, False])
+def test_start_processing_job_rejects_non_dict_parameters(plugin_handlers, bad_params):
+    proc_mod = plugin_handlers.processing
+    base_mod = plugin_handlers.base
+
+    class Server(proc_mod.ProcessingHandlers, base_mod.HandlerBase):
+        pass
+
+    with pytest.raises(base_mod.CommandError, match="parameters must be a dict"):
+        Server().start_processing_job("native:buffer", bad_params)
+
+
+@pytest.mark.parametrize("bad_params", [None, 123, "bad", [], True])
+def test_prepare_job_parameters_rejects_non_dict(plugin_handlers, bad_params):
+    proc_mod = plugin_handlers.processing
+    base_mod = plugin_handlers.base
+
+    with pytest.raises(base_mod.CommandError, match="parameters must be a dict"):
+        proc_mod.ProcessingHandlers._prepare_job_parameters(
+            MagicMock(), bad_params, False, MagicMock()
+        )
+
+
+@pytest.mark.parametrize("bad_type", [123, [], {}, True, False, 0])
+def test_make_input_definition_rejects_non_string_type(plugin_handlers, bad_type):
+    proc_mod = plugin_handlers.processing
+    base_mod = plugin_handlers.base
+
+    class Server(proc_mod.ProcessingHandlers, base_mod.HandlerBase):
+        pass
+
+    with pytest.raises(base_mod.CommandError, match="input 'type' must be a string"):
+        Server()._make_input_definition({"name": "inp", "type": bad_type})
+
+
+@pytest.mark.parametrize("bad_model", [None, 123, [], {}, True])
+def test_run_model_rejects_non_string_model(plugin_handlers, bad_model):
+    proc_mod = plugin_handlers.processing
+    base_mod = plugin_handlers.base
+
+    class Server(proc_mod.ProcessingHandlers, base_mod.HandlerBase):
+        pass
+
+    with pytest.raises(base_mod.CommandError, match="model must be a string"):
+        Server().run_model(bad_model)
+
+
+@pytest.mark.parametrize("bad_params", [[], "", 0, False, 123, "bad"])
+def test_run_model_rejects_non_dict_parameters(plugin_handlers, bad_params):
+    proc_mod = plugin_handlers.processing
+    base_mod = plugin_handlers.base
+
+    class Server(proc_mod.ProcessingHandlers, base_mod.HandlerBase):
+        pass
+
+    with pytest.raises(base_mod.CommandError, match="parameters must be a dict"):
+        Server().run_model("model:test", parameters=bad_params)
+
+
+# ---------------------------------------------------------------------------
+# Connections handler: _connection & execute_connection_sql
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_provider", [None, 123, [], {}, True])
+def test_connection_rejects_non_string_provider(plugin_handlers, bad_provider):
+    conn_mod = plugin_handlers.connections
+    base_mod = plugin_handlers.base
+
+    class Server(conn_mod.ConnectionHandlers, base_mod.HandlerBase):
+        pass
+
+    with pytest.raises(base_mod.CommandError, match="provider must be a string"):
+        Server()._connection(bad_provider, "main")
+
+
+@pytest.mark.parametrize("bad_connection", [None, 123, [], {}, True])
+def test_connection_rejects_non_string_connection(plugin_handlers, bad_connection):
+    conn_mod = plugin_handlers.connections
+    base_mod = plugin_handlers.base
+
+    class Server(conn_mod.ConnectionHandlers, base_mod.HandlerBase):
+        pass
+
+    with pytest.raises(base_mod.CommandError, match="connection must be a string"):
+        Server()._connection("postgres", bad_connection)
+
+
+@pytest.mark.parametrize("bad_sql", [None, 123, [], {}, True])
+def test_execute_connection_sql_rejects_non_string_sql(plugin_handlers, monkeypatch, bad_sql):
+    conn_mod = plugin_handlers.connections
+    base_mod = plugin_handlers.base
+
+    class Server(conn_mod.ConnectionHandlers, base_mod.HandlerBase):
+        pass
+
+    server = Server()
+    conn_mock = MagicMock()
+    monkeypatch.setattr(server, "_connection", MagicMock(return_value=conn_mock))
+
+    with pytest.raises(base_mod.CommandError, match="sql must be a string"):
+        server.execute_connection_sql("postgres", "main", bad_sql)
+
+    conn_mock.execSql.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Session handler: restore_checkpoint & export_session
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_id", [None, 123, [], {}, True])
+def test_restore_checkpoint_rejects_non_string_id(plugin_handlers, bad_id):
+    sess_mod = plugin_handlers.session
+    base_mod = plugin_handlers.base
+
+    class Server(sess_mod.SessionHandlers, base_mod.HandlerBase):
+        def __init__(self):
+            self._checkpoints = {}
+            self._journal = []
+            self._journal_bytes = 0
+
+    with pytest.raises(base_mod.CommandError, match="checkpoint_id must be a string"):
+        Server().restore_checkpoint(bad_id)
+
+
+def test_restore_checkpoint_guards_null_canvas_before_reloading(plugin_handlers, monkeypatch):
+    sess_mod = plugin_handlers.session
+    base_mod = plugin_handlers.base
+
+    iface = MagicMock()
+    iface.mapCanvas.return_value = None
+
+    class Server(sess_mod.SessionHandlers, base_mod.HandlerBase):
+        def __init__(self):
+            self.iface = iface
+            self._checkpoints = {
+                "cp1": {
+                    "id": "cp1",
+                    "name": "before",
+                    "created": "2026-01-01",
+                    "layer_count": 0,
+                    "path": "/tmp/cp1.qgz",
+                    "memory": {},
+                    "seq": 1,
+                }
+            }
+            self._journal = [{"seq": 2, "cmd": "add_layer", "bytes": 10}]
+            self._journal_bytes = 10
+
+    server = Server()
+    read_project = MagicMock(side_effect=AssertionError("_read_project must not be called"))
+    monkeypatch.setattr(server, "_read_project", read_project)
+
+    with pytest.raises(base_mod.CommandError, match="Map canvas is not available"):
+        server.restore_checkpoint("cp1")
+
+    read_project.assert_not_called()
+    assert len(server._journal) == 1
+
+
+@pytest.mark.parametrize("bad_path", [{}, [], 0, False, 123, ["a"]])
+def test_export_session_rejects_non_string_path(plugin_handlers, bad_path):
+    sess_mod = plugin_handlers.session
+    base_mod = plugin_handlers.base
+
+    class Server(sess_mod.SessionHandlers, base_mod.HandlerBase):
+        def __init__(self):
+            self._journal = []
+            self._journal_bytes = 0
+            self._journal_truncated = False
+
+    with pytest.raises(base_mod.CommandError, match="path must be a string"):
+        Server().export_session(path=bad_path)
+
+
+def test_export_session_wraps_oserror_without_clearing_journal(
+    plugin_handlers, monkeypatch, tmp_path
+):
+    sess_mod = plugin_handlers.session
+    base_mod = plugin_handlers.base
+
+    class Server(sess_mod.SessionHandlers, base_mod.HandlerBase):
+        def __init__(self):
+            self._journal = [
+                {"seq": 1, "command": "ping", "params": {}, "creates": [], "bytes": 10}
+            ]
+            self._journal_bytes = 10
+            self._journal_truncated = False
+
+    server = Server()
+    missing_path = str(tmp_path / "no_such_dir" / "session.py")
+
+    with pytest.raises(base_mod.CommandError, match="Failed to write session script"):
+        server.export_session(path=missing_path, clear=True)
+
+    assert len(server._journal) == 1
+
+
+# ---------------------------------------------------------------------------
+# Layout handler: add_layout_map, add_layout_legend, export_atlas
+# ---------------------------------------------------------------------------
+
+
+def test_add_layout_map_guards_null_canvas(plugin_handlers, layout_server):
+    server, layout = layout_server
+    iface = MagicMock()
+    iface.mapCanvas.return_value = None
+    server.iface = iface
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="Map canvas is not available"):
+        server.add_layout_map("L1", 10, 10, 100, 100)
+
+    layout.addLayoutItem.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_layer_ids", ["layer1", 123, {}, True, False, ("l1",)])
+def test_add_layout_legend_rejects_non_list_layer_ids(
+    plugin_handlers, layout_server, bad_layer_ids
+):
+    server, layout = layout_server
+
+    with pytest.raises(plugin_handlers.base.CommandError, match="layer_ids must be a list"):
+        server.add_layout_legend("L1", layer_ids=bad_layer_ids)
+
+    layout.addLayoutItem.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_path", [None, 123, [], {}, True])
+def test_export_atlas_rejects_non_string_output_path(plugin_handlers, monkeypatch, bad_path):
+    layout_mod = plugin_handlers.layout
+    base_mod = plugin_handlers.base
+
+    class Server(layout_mod.LayoutHandlers, base_mod.HandlerBase):
+        pass
+
+    server = Server()
+    get_layout = MagicMock(side_effect=AssertionError("_get_layout must not be called"))
+    monkeypatch.setattr(server, "_get_layout", get_layout)
+
+    with pytest.raises(base_mod.CommandError, match="output_path must be a string"):
+        server.export_atlas("Map1", bad_path)
+
+    get_layout.assert_not_called()
+
+
+def test_export_atlas_wraps_makedirs_oserror(plugin_handlers, monkeypatch):
+    layout_mod = plugin_handlers.layout
+    base_mod = plugin_handlers.base
+
+    atlas = MagicMock()
+    atlas.enabled.return_value = True
+    atlas.count.return_value = 1
+    layout = MagicMock()
+    layout.atlas.return_value = atlas
+
+    class Server(layout_mod.LayoutHandlers, base_mod.HandlerBase):
+        pass
+
+    server = Server()
+    monkeypatch.setattr(server, "_get_layout", MagicMock(return_value=layout))
+    monkeypatch.setattr(
+        layout_mod.os, "makedirs", MagicMock(side_effect=PermissionError("read-only"))
+    )
+
+    with pytest.raises(base_mod.CommandError, match="Failed to create atlas output directory"):
+        server.export_atlas("Map1", "/readonly/atlas", format="png")
+
+
+# ---------------------------------------------------------------------------
+# Project & Layers handlers: pre-mutation null canvas guards
+# ---------------------------------------------------------------------------
+
+
+def test_apply_map_theme_guards_null_canvas_before_applying(plugin_handlers, monkeypatch):
+    proj_mod = plugin_handlers.project
+    base_mod = plugin_handlers.base
+
+    collection = MagicMock()
+    collection.hasMapTheme.return_value = True
+    project = MagicMock()
+    project.mapThemeCollection.return_value = collection
+    qgs_project_cls = MagicMock()
+    qgs_project_cls.instance.return_value = project
+    monkeypatch.setattr(proj_mod, "QgsProject", qgs_project_cls)
+
+    iface = MagicMock()
+    iface.mapCanvas.return_value = None
+
+    class Server(proj_mod.ProjectHandlers, base_mod.HandlerBase):
+        def __init__(self):
+            self.iface = iface
+
+    with pytest.raises(base_mod.CommandError, match="Map canvas is not available"):
+        Server().apply_map_theme("night")
+
+    collection.applyTheme.assert_not_called()
+
+
+def test_set_layer_property_guards_null_canvas_before_mutating(plugin_handlers, monkeypatch):
+    layers_mod = plugin_handlers.layers
+    base_mod = plugin_handlers.base
+
+    layer = MagicMock()
+    iface = MagicMock()
+    iface.mapCanvas.return_value = None
+
+    class Server(layers_mod.LayerHandlers, base_mod.HandlerBase):
+        def __init__(self):
+            self.iface = iface
+
+    server = Server()
+    monkeypatch.setattr(server, "_layer", lambda _lid: layer)
+
+    with pytest.raises(base_mod.CommandError, match="Map canvas is not available"):
+        server.set_layer_property("v1", "opacity", 0.5)
+
+    layer.setOpacity.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # End-to-end _dispatch check: malformed inputs never return internal=True
 # ---------------------------------------------------------------------------
 
@@ -590,13 +946,29 @@ def test_sample_raster_values_rejects_invalid_band(plugin_handlers, monkeypatch,
         ("get_3d_screenshot", {"dpi": "bad"}),
         ("get_3d_screenshot", {"view_index": -1}),
         ("export_atlas", {"layout_name": "L", "output_path": "/tmp/a.pdf", "timeout": "inf"}),
+        ("export_atlas", {"layout_name": "L", "output_path": 123}),
         (
             "raster_calculator",
             {"expression": '"a@1"', "output_path": "/tmp/a.tif", "timeout": "nan"},
         ),
         ("add_layout_label", {"layout_name": "L", "text": "hi", "font_size": "nan"}),
+        ("add_layout_legend", {"layout_name": "L", "layer_ids": "v1"}),
+        ("add_layout_legend", {"layout_name": "L", "layer_ids": 123}),
         ("add_layout_table", {"layout_name": "L", "layer_id": "v1", "max_rows": 0}),
         ("add_bookmark", {"name": "b", "xmin": 10, "ymin": 0, "xmax": 5, "ymax": 10}),
+        ("start_processing_job", {"algorithm": 123, "parameters": {}}),
+        ("start_processing_job", {"algorithm": "native:buffer", "parameters": []}),
+        ("run_model", {"model": 123}),
+        ("run_model", {"model": "model:demo", "parameters": []}),
+        ("list_connection_tables", {"provider": [], "connection": "db"}),
+        ("list_connection_tables", {"provider": "postgres", "connection": []}),
+        (
+            "execute_connection_sql",
+            {"provider": "postgres", "connection": "db", "sql": 123},
+        ),
+        ("restore_checkpoint", {"checkpoint_id": []}),
+        ("export_session", {"path": {}}),
+        ("export_session", {"path": 0}),
     ],
 )
 def test_dispatch_returns_clean_client_error_without_internal_flag(
@@ -609,3 +981,92 @@ def test_dispatch_returns_clean_client_error_without_internal_flag(
     assert resp["status"] == "error"
     assert not resp.get("internal"), f"Unexpected internal error for {cmd_type}: {resp}"
     assert math.isfinite(1.0)  # keep math imported for explicit sanity checks
+
+
+def test_dispatch_null_canvas_and_oserror_return_clean_client_errors(
+    plugin_handlers, monkeypatch, tmp_path
+):
+    import qgis_listener.server as server_mod
+
+    srv = server_mod.QgisMCPServer()
+    iface = MagicMock()
+    iface.mapCanvas.return_value = None
+    srv.iface = iface
+
+    # restore_checkpoint with missing canvas
+    srv._checkpoints["cp1"] = {
+        "id": "cp1",
+        "name": "before",
+        "created": "2026-01-01",
+        "layer_count": 0,
+        "path": "/tmp/cp1.qgz",
+        "memory": {},
+        "seq": 1,
+    }
+    resp = srv._dispatch({"type": "restore_checkpoint", "params": {"checkpoint_id": "cp1"}})
+    assert resp["status"] == "error"
+    assert not resp.get("internal")
+
+    # apply_map_theme with missing canvas
+    collection = MagicMock()
+    collection.hasMapTheme.return_value = True
+    project = MagicMock()
+    project.mapThemeCollection.return_value = collection
+    qgs_project_cls = MagicMock()
+    qgs_project_cls.instance.return_value = project
+    monkeypatch.setattr(plugin_handlers.project, "QgsProject", qgs_project_cls)
+    resp = srv._dispatch({"type": "apply_map_theme", "params": {"name": "night"}})
+    assert resp["status"] == "error"
+    assert not resp.get("internal")
+    collection.applyTheme.assert_not_called()
+
+    # set_layer_property with missing canvas
+    layer = MagicMock()
+    monkeypatch.setattr(srv, "_layer", lambda _lid: layer)
+    resp = srv._dispatch(
+        {
+            "type": "set_layer_property",
+            "params": {"layer_id": "v1", "property": "opacity", "value": 0.5},
+        }
+    )
+    assert resp["status"] == "error"
+    assert not resp.get("internal")
+    layer.setOpacity.assert_not_called()
+
+    # add_layout_map with missing canvas
+    layout = MagicMock()
+    monkeypatch.setattr(srv, "_get_layout", MagicMock(return_value=layout))
+    resp = srv._dispatch(
+        {
+            "type": "add_layout_map",
+            "params": {"layout_name": "L1", "x": 10, "y": 10, "width": 100, "height": 100},
+        }
+    )
+    assert resp["status"] == "error"
+    assert not resp.get("internal")
+    layout.addLayoutItem.assert_not_called()
+
+    # export_session with OSError
+    missing_path = str(tmp_path / "missing_dir" / "session.py")
+    resp = srv._dispatch({"type": "export_session", "params": {"path": missing_path}})
+    assert resp["status"] == "error"
+    assert not resp.get("internal")
+
+    # export_atlas with OSError
+    atlas = MagicMock()
+    atlas.enabled.return_value = True
+    atlas.count.return_value = 1
+    layout.atlas.return_value = atlas
+    monkeypatch.setattr(
+        plugin_handlers.layout.os,
+        "makedirs",
+        MagicMock(side_effect=PermissionError("read-only")),
+    )
+    resp = srv._dispatch(
+        {
+            "type": "export_atlas",
+            "params": {"layout_name": "L1", "output_path": "/readonly/atlas", "format": "png"},
+        }
+    )
+    assert resp["status"] == "error"
+    assert not resp.get("internal")
