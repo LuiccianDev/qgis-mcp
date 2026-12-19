@@ -10,7 +10,7 @@ from qgis_mcp.helpers import (
     is_high_risk_processing_command,
 )
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import ProcessingParams
+from qgis_mcp.validation import AlgorithmPaginationParams, ProcessingParams
 
 
 class ProcessingToolset(BaseToolset):
@@ -143,16 +143,21 @@ class ProcessingToolset(BaseToolset):
             title="List Processing Algorithms",
             annotations=ToolAnnotations(readOnlyHint=True),
             description="Search for processing algorithms by keyword and/or provider. "
-            "Returns id, name, provider for each match.",
+            "Returns id, name, provider for each match. "
+            "Use limit/offset for pagination (default limit 50, max 500). "
+            "Response includes total_count.",
             structured_output=True,
         )
         async def list_processing_algorithms(
             ctx: Context,
             search: str | None = None,
             provider: str | None = None,
+            limit: int = 50,
+            offset: int = 0,
             instance: str | None = None,
         ) -> dict[str, Any]:
-            params = {}
+            v = self.validate(AlgorithmPaginationParams, limit=limit, offset=offset)
+            params: dict[str, Any] = {"limit": v.limit, "offset": v.offset}
             if search:
                 params["search"] = search
             if provider:
@@ -298,17 +303,33 @@ class ProcessingToolset(BaseToolset):
                 "create_processing_model", params, timeout=timeout_long, instance=instance
             )
 
+    def _register_model_execution_tools(self) -> None:
+        mcp = self.mcp
+        _send = self._send
+        _confirm_destructive = self._confirm_destructive
+        timeout_long = self.context.timeout_long
+
         @mcp.tool(
             title="List Processing Models",
             annotations=ToolAnnotations(readOnlyHint=True),
             description="List registered Processing models (the 'model' provider). "
-            "Returns id, name, group for each. Use run_model to execute one.",
+            "Returns id, name, group for each. Use limit/offset for pagination "
+            "(default limit 50, max 500). Response includes total_count. "
+            "Use run_model to execute one.",
             structured_output=True,
         )
         async def list_processing_models(
-            ctx: Context, instance: str | None = None
+            ctx: Context,
+            limit: int = 50,
+            offset: int = 0,
+            instance: str | None = None,
         ) -> dict[str, Any]:
-            return await _send("list_processing_models", instance=instance)
+            v = self.validate(AlgorithmPaginationParams, limit=limit, offset=offset)
+            return await _send(
+                "list_processing_models",
+                {"limit": v.limit, "offset": v.offset},
+                instance=instance,
+            )
 
         @mcp.tool(
             title="Run Model",
@@ -348,3 +369,4 @@ class ProcessingToolset(BaseToolset):
         self._register_sync_tools()
         self._register_discovery_and_batch_tools()
         self._register_model_tools()
+        self._register_model_execution_tools()

@@ -9,6 +9,8 @@ from pydantic import ValidationError
 
 from qgis_mcp.helpers import ToolError
 from qgis_mcp.validation import (
+    COMMAND_PARAM_MODELS,
+    AlgorithmPaginationParams,
     BatchCommandItem,
     CanvasScaleParams,
     CoordinateBbox,
@@ -396,6 +398,21 @@ class TestExtendedValidationModels:
             LayerPaginationParams(limit=0)
         with pytest.raises(ValidationError):
             LayerPaginationParams(offset=-1)
+
+    def test_algorithm_pagination_params(self):
+        defaults = AlgorithmPaginationParams()
+        assert defaults.limit == 50
+        assert defaults.offset == 0
+        assert COMMAND_PARAM_MODELS["list_processing_algorithms"] is AlgorithmPaginationParams
+        assert COMMAND_PARAM_MODELS["list_processing_models"] is AlgorithmPaginationParams
+        with pytest.raises(ValidationError):
+            AlgorithmPaginationParams(limit=0)
+        with pytest.raises(ValidationError):
+            AlgorithmPaginationParams(limit=501)
+        with pytest.raises(ValidationError):
+            AlgorithmPaginationParams(offset=-1)
+        with pytest.raises(ValidationError):
+            AlgorithmPaginationParams(offset=100_001)
 
     def test_layer_style_params(self):
         params = LayerStyleParams(opacity=0.5, classes=7, color="#ff0000", size=4.5)

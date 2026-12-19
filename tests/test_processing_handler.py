@@ -900,4 +900,246 @@ def test_list_processing_algorithms_allows_none_search(processing, plugin_handle
     registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
     with patch.object(registry, "algorithms", return_value=[]):
         res = server.list_processing_algorithms(search=None)
-    assert res == {"algorithms": [], "count": 0}
+    assert res == {"algorithms": [], "count": 0, "total_count": 0, "offset": 0, "limit": 50}
+
+
+class _CountingAlg:
+    """Stub algorithm counting PyQGIS getter calls."""
+
+    def __init__(self, alg_id, display_name, provider_id, group="general"):
+        self._id = alg_id
+        self._name = display_name
+        self._provider = MagicMock()
+        self._provider.id.return_value = provider_id
+        self._group = group
+        self.id_calls = 0
+        self.name_calls = 0
+        self.provider_calls = 0
+
+    def id(self):
+        self.id_calls += 1
+        return self._id
+
+    def displayName(self):
+        self.name_calls += 1
+        return self._name
+
+    def provider(self):
+        self.provider_calls += 1
+        return self._provider
+
+    def group(self):
+        return self._group
+
+
+def test_list_processing_algorithms_default_pagination_and_slicing(processing, plugin_handlers):
+    server, _ = processing
+    algs = [_CountingAlg(f"native:alg{i}", f"Alg {i}", "native") for i in range(120)]
+    registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
+
+    with patch.object(registry, "algorithms", return_value=algs):
+        page1 = server.list_processing_algorithms()
+        assert page1["count"] == 50
+        assert page1["total_count"] == 120
+        assert page1["offset"] == 0
+        assert page1["limit"] == 50
+        assert page1["algorithms"][0] == {
+            "id": "native:alg0",
+            "name": "Alg 0",
+            "provider": "native",
+        }
+        assert page1["algorithms"][-1]["id"] == "native:alg49"
+
+        page2 = server.list_processing_algorithms(limit=30, offset=100)
+        assert page2["count"] == 20
+        assert page2["total_count"] == 120
+        assert page2["offset"] == 100
+        assert page2["limit"] == 30
+        assert page2["algorithms"][0]["id"] == "native:alg100"
+        assert page2["algorithms"][-1]["id"] == "native:alg119"
+
+        past_end = server.list_processing_algorithms(limit=10, offset=200)
+        assert past_end == {
+            "algorithms": [],
+            "count": 0,
+            "total_count": 120,
+            "offset": 200,
+            "limit": 10,
+        }
+
+
+def test_list_processing_algorithms_uses_provider_by_id_without_full_scan(
+    processing, plugin_handlers
+):
+    server, _ = processing
+    model_algs = [_CountingAlg(f"model:m{i}", f"Model {i}", "model") for i in range(5)]
+    prov = MagicMock()
+    prov.algorithms.return_value = model_algs
+    registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
+
+    with (
+        patch.object(registry, "providerById", return_value=prov) as by_id,
+        patch.object(registry, "algorithms", side_effect=AssertionError("full scan forbidden")),
+    ):
+        res = server.list_processing_algorithms(provider="model", limit=3, offset=1)
+
+    by_id.assert_called_once_with("model")
+    assert res["count"] == 3
+    assert res["total_count"] == 5
+    assert res["offset"] == 1
+    assert res["limit"] == 3
+    assert [a["id"] for a in res["algorithms"]] == ["model:m1", "model:m2", "model:m3"]
+    assert all(a["provider"] == "model" for a in res["algorithms"])
+    # provider() getter is never needed when provider was resolved via providerById
+    assert all(a.provider_calls == 0 for a in model_algs)
+
+
+def test_list_processing_algorithms_unknown_provider_returns_empty_page(
+    processing, plugin_handlers
+):
+    server, _ = processing
+    registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
+
+    with (
+        patch.object(registry, "providerById", return_value=None) as by_id,
+        patch.object(registry, "algorithms", side_effect=AssertionError("full scan forbidden")),
+    ):
+        res = server.list_processing_algorithms(provider="does_not_exist", limit=25, offset=5)
+
+    by_id.assert_called_once_with("does_not_exist")
+    assert res == {
+        "algorithms": [],
+        "count": 0,
+        "total_count": 0,
+        "offset": 5,
+        "limit": 25,
+    }
+
+
+def test_list_processing_algorithms_search_short_circuits_and_reads_getters_once(
+    processing, plugin_handlers
+):
+    server, _ = processing
+    algs = [
+        _CountingAlg("native:buffer", "Buffer", "native"),
+        _CountingAlg("native:clip", "Clip Buffer Zone", "native"),
+        _CountingAlg("native:buffer2", "Second Buffer", "native"),
+        _CountingAlg("native:dissolve", "Dissolve", "native"),
+    ]
+    registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
+
+    with patch.object(registry, "algorithms", return_value=algs):
+        res = server.list_processing_algorithms(search="buffer", limit=1, offset=1)
+
+    assert res["total_count"] == 3
+    assert res["count"] == 1
+    assert res["offset"] == 1
+    assert res["limit"] == 1
+    assert res["algorithms"] == [
+        {"id": "native:clip", "name": "Clip Buffer Zone", "provider": "native"}
+    ]
+    # Matched by id outside the returned page: displayName() was short-circuited and never called
+    assert algs[0].id_calls == 1
+    assert algs[0].name_calls == 0
+    assert algs[2].id_calls == 1
+    assert algs[2].name_calls == 0
+    # Matched by displayName inside the returned page: each getter called at most once
+    assert algs[1].id_calls == 1
+    assert algs[1].name_calls == 1
+    assert algs[1].provider_calls == 1
+
+
+def test_list_processing_models_uses_provider_by_id_and_paginates(processing, plugin_handlers):
+    server, _ = processing
+    model_algs = [
+        _CountingAlg(f"model:m{i}", f"Model {i}", "model", group=f"grp{i}") for i in range(6)
+    ]
+    prov = MagicMock()
+    prov.algorithms.return_value = model_algs
+    registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
+
+    with (
+        patch.object(registry, "providerById", return_value=prov) as by_id,
+        patch.object(registry, "algorithms", side_effect=AssertionError("full scan forbidden")),
+    ):
+        res = server.list_processing_models(limit=2, offset=2)
+
+    by_id.assert_called_once_with("model")
+    assert res == {
+        "models": [
+            {"id": "model:m2", "name": "Model 2", "group": "grp2"},
+            {"id": "model:m3", "name": "Model 3", "group": "grp3"},
+        ],
+        "count": 2,
+        "total_count": 6,
+        "offset": 2,
+        "limit": 2,
+    }
+
+
+def test_list_processing_models_missing_provider_returns_empty_page(processing, plugin_handlers):
+    server, _ = processing
+    registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
+
+    with (
+        patch.object(registry, "providerById", return_value=None),
+        patch.object(registry, "algorithms", side_effect=AssertionError("full scan forbidden")),
+    ):
+        res = server.list_processing_models(limit=10, offset=0)
+
+    assert res == {"models": [], "count": 0, "total_count": 0, "offset": 0, "limit": 10}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"limit": 0},
+        {"limit": -1},
+        {"limit": 501},
+        {"limit": True},
+        {"offset": -1},
+        {"offset": 100_001},
+    ],
+)
+def test_list_processing_pagination_rejects_invalid_bounds(processing, plugin_handlers, kwargs):
+    server, _ = processing
+    CommandError = plugin_handlers.processing.CommandError
+
+    with pytest.raises(CommandError):
+        server.list_processing_algorithms(**kwargs)
+
+    with pytest.raises(CommandError):
+        server.list_processing_models(**kwargs)
+
+
+def test_list_processing_algorithms_and_models_check_cooperative_deadline(
+    processing, plugin_handlers
+):
+    server, _ = processing
+    CommandError = plugin_handlers.processing.CommandError
+    algs = [_CountingAlg("model:m0", "Model 0", "model")]
+    prov = MagicMock()
+    prov.algorithms.return_value = algs
+    registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
+
+    expired = MagicMock()
+    expired.check.side_effect = CommandError("list_processing_algorithms timed out after 25s")
+    with (
+        patch.object(registry, "algorithms", return_value=algs),
+        patch.object(server, "_make_deadline", return_value=expired) as make_deadline,
+        pytest.raises(CommandError, match="timed out"),
+    ):
+        server.list_processing_algorithms()
+    make_deadline.assert_called_once_with("list_processing_algorithms")
+    expired.check.assert_called_once()
+
+    expired_models = MagicMock()
+    expired_models.check.side_effect = CommandError("list_processing_models timed out after 25s")
+    with (
+        patch.object(registry, "providerById", return_value=prov),
+        patch.object(server, "_make_deadline", return_value=expired_models) as make_deadline_m,
+        pytest.raises(CommandError, match="timed out"),
+    ):
+        server.list_processing_models()
+    make_deadline_m.assert_called_once_with("list_processing_models")
+    expired_models.check.assert_called_once()

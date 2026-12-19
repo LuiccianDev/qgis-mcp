@@ -35,10 +35,14 @@ MAX_3D_DPI = 600
 # Raster calculator output grid cap (raster_calculator)
 MAX_RASTER_CALC_PIXELS = 100_000_000  # 10,000 x 10,000
 
-# Layer pagination, message log, and undo stack caps
+# Layer pagination, algorithm pagination, message log, and undo stack caps
 MIN_LAYER_LIMIT = 1
 MAX_LAYER_LIMIT = 500
 MAX_LAYER_OFFSET = 100_000
+MIN_ALGORITHM_LIMIT = 1
+MAX_ALGORITHM_LIMIT = 500
+DEFAULT_ALGORITHM_LIMIT = 50
+MAX_ALGORITHM_OFFSET = 100_000
 MIN_MESSAGE_LOG_LIMIT = 1
 MAX_MESSAGE_LOG_LIMIT = 1000
 MIN_UNDO_STEPS = 1
