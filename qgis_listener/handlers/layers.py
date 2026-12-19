@@ -235,8 +235,19 @@ class LayerHandlers:
             return {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
 
         tree_map = self._layer_tree_map(project) if page else {}
+        deadline = self._make_deadline("get_layers")
+        deadline_expired = False
+        counts_truncated = False
         layers = []
         for layer_id, layer in page:
+            if not deadline_expired:
+                try:
+                    deadline.check()
+                except CommandError:
+                    if not include_counts:
+                        raise
+                    deadline_expired = True
+
             layer_info = {
                 "id": layer_id,
                 "name": layer.name(),
@@ -247,13 +258,19 @@ class LayerHandlers:
             if layer.type() == LAYER_VECTOR:
                 layer_info["geometry_type"] = layer.geometryType()
                 if include_counts:
-                    layer_info["feature_count"] = layer.featureCount()
+                    if deadline_expired:
+                        counts_truncated = True
+                    else:
+                        layer_info["feature_count"] = layer.featureCount()
             elif layer.type() == LAYER_RASTER:
                 layer_info.update({"width": layer.width(), "height": layer.height()})
 
             layers.append(layer_info)
 
-        return {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
+        result = {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
+        if counts_truncated:
+            result["counts_truncated"] = True
+        return result
 
     @command
     def remove_layer(self, layer_id, **kwargs):

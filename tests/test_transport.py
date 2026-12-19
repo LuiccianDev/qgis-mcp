@@ -526,6 +526,65 @@ async def test_handle_completion_does_not_retry_unrelated_tool_error(mock_connec
     assert mock_connection.send_command.call_count == 1
 
 
+@pytest.mark.asyncio
+async def test_layers_resource_skips_feature_counts(mock_connection):
+    payload = {
+        "layers": [{"id": "v1", "name": "Roads", "type": "vector_1", "visible": True}],
+        "total_count": 1,
+        "offset": 0,
+        "limit": 50,
+    }
+    mock_connection.returns(payload)
+
+    raw = await srv.layers_resource()
+    assert json.loads(raw) == payload
+    mock_connection.send_command.assert_called_once_with(
+        "get_layers", {"include_counts": False}, timeout=30
+    )
+
+
+@pytest.mark.asyncio
+async def test_layers_resource_falls_back_when_older_plugin_rejects_include_counts(
+    mock_connection,
+):
+    payload = {
+        "layers": [
+            {"id": "v1", "name": "Roads", "type": "vector_1", "visible": True, "feature_count": 5}
+        ],
+        "total_count": 1,
+        "offset": 0,
+        "limit": 50,
+    }
+    mock_connection.send_command.side_effect = [
+        {
+            "status": "error",
+            "message": "get_layers: unexpected parameter(s) include_counts. Accepted: limit, offset",
+        },
+        {"status": "success", "result": payload},
+    ]
+
+    raw = await srv.layers_resource()
+    assert json.loads(raw) == payload
+    assert mock_connection.send_command.call_count == 2
+    assert mock_connection.send_command.call_args_list[0].args == (
+        "get_layers",
+        {"include_counts": False},
+    )
+    assert mock_connection.send_command.call_args_list[1].args == ("get_layers", None)
+
+
+@pytest.mark.asyncio
+async def test_layers_resource_does_not_retry_unrelated_tool_error(mock_connection):
+    mock_connection.send_command.return_value = {
+        "status": "error",
+        "message": "QGIS is busy",
+    }
+
+    with pytest.raises(ToolError, match="QGIS is busy"):
+        await srv.layers_resource()
+    assert mock_connection.send_command.call_count == 1
+
+
 def test_streamable_http_refuses_to_proxy_an_active_shared_token_by_default(monkeypatch):
     monkeypatch.setenv("QGIS_MCP_TRANSPORT", "streamable-http")
     monkeypatch.delenv("QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP", raising=False)
