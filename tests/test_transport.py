@@ -458,8 +458,7 @@ def test_client_rejects_circular_references_without_dropping_socket_or_retrying(
 async def test_handle_completion_ignores_malformed_layer_entries(mock_connection):
     from types import SimpleNamespace
 
-    srv._completion_cache.clear()
-    srv._completion_cache_at = 0.0
+    srv._reset_completion_cache()
     mock_connection.returns(
         {
             "layers": [
@@ -475,7 +474,9 @@ async def test_handle_completion_ignores_malformed_layer_entries(mock_connection
     assert completion is not None
     assert completion.values == ["roads_1"]
     mock_connection.send_command.assert_called_once_with(
-        "get_layers", {"limit": 200, "offset": 0, "ids_only": True}, timeout=30
+        "get_layers",
+        {"limit": 200, "offset": 0, "ids_only": True},
+        timeout=srv._COMPLETION_TIMEOUT,
     )
 
 
@@ -483,8 +484,7 @@ async def test_handle_completion_ignores_malformed_layer_entries(mock_connection
 async def test_handle_completion_falls_back_when_older_plugin_rejects_ids_only(mock_connection):
     from types import SimpleNamespace
 
-    srv._completion_cache.clear()
-    srv._completion_cache_at = 0.0
+    srv._reset_completion_cache()
     mock_connection.send_command.side_effect = [
         {
             "status": "error",
@@ -504,18 +504,23 @@ async def test_handle_completion_falls_back_when_older_plugin_rejects_ids_only(m
         "get_layers",
         {"limit": 200, "offset": 0, "ids_only": True},
     )
+    assert mock_connection.send_command.call_args_list[0].kwargs == {
+        "timeout": srv._COMPLETION_TIMEOUT
+    }
     assert mock_connection.send_command.call_args_list[1].args == (
         "get_layers",
         {"limit": 200, "offset": 0},
     )
+    assert mock_connection.send_command.call_args_list[1].kwargs == {
+        "timeout": srv._COMPLETION_TIMEOUT
+    }
 
 
 @pytest.mark.asyncio
 async def test_handle_completion_does_not_retry_unrelated_tool_error(mock_connection):
     from types import SimpleNamespace
 
-    srv._completion_cache.clear()
-    srv._completion_cache_at = 0.0
+    srv._reset_completion_cache()
     mock_connection.send_command.return_value = {
         "status": "error",
         "message": "QGIS is busy",
@@ -524,6 +529,247 @@ async def test_handle_completion_does_not_retry_unrelated_tool_error(mock_connec
     completion = await srv.handle_completion(None, SimpleNamespace(name="layer_id", value=""))
     assert completion is None
     assert mock_connection.send_command.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_handle_completion_caches_empty_layer_list_for_ttl(mock_connection):
+    from types import SimpleNamespace
+
+    srv._reset_completion_cache()
+    mock_connection.returns({"layers": []})
+    now = 100.0
+
+    with patch("qgis_mcp.server.time.monotonic", side_effect=lambda: now):
+        for _ in range(20):
+            completion = await srv.handle_completion(
+                None, SimpleNamespace(name="layer_id", value="")
+            )
+            assert completion is not None
+            assert completion.values == []
+            now += 0.2
+
+        assert mock_connection.send_command.call_count == 1
+
+        # Advance past TTL and verify a fresh RPC is issued.
+        now += srv._COMPLETION_TTL
+        completion = await srv.handle_completion(None, SimpleNamespace(name="layer_id", value=""))
+        assert completion is not None
+        assert completion.values == []
+        assert mock_connection.send_command.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_handle_completion_coalesces_concurrent_expired_refreshes():
+    import asyncio
+    from types import SimpleNamespace
+
+    srv._reset_completion_cache()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[tuple[str, dict | None, int, int | None]] = []
+
+    async def fake_send(command_type, params=None, timeout=30, instance=None, retries=None):
+        calls.append((command_type, params, timeout, retries))
+        entered.set()
+        await release.wait()
+        return {"layers": [{"id": "roads_1"}, {"id": "roads_2"}, {"id": "parcels_1"}]}
+
+    with patch("qgis_mcp.server._send", side_effect=fake_send):
+        tasks = [
+            asyncio.create_task(
+                srv.handle_completion(None, SimpleNamespace(name="layer_id", value="roads"))
+            )
+            for _ in range(10)
+        ]
+        await entered.wait()
+        release.set()
+        results = await asyncio.gather(*tasks)
+
+    assert len(calls) == 1
+    assert calls[0] == (
+        "get_layers",
+        {"limit": 200, "offset": 0, "ids_only": True},
+        srv._COMPLETION_TIMEOUT,
+        1,
+    )
+    for completion in results:
+        assert completion is not None
+        assert completion.values == ["roads_1", "roads_2"]
+
+
+@pytest.mark.asyncio
+async def test_handle_completion_cold_start_refused_port_fails_fast(cold_start, monkeypatch):
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    srv._reset_completion_cache()
+
+    # Reserve an ephemeral localhost port and close it immediately so TCP connect refuses.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        unused_port = probe.getsockname()[1]
+
+    monkeypatch.setenv("QGIS_MCP_HOST", "127.0.0.1")
+    monkeypatch.setenv("QGIS_MCP_PORT", str(unused_port))
+    monkeypatch.delenv("QGIS_MCP_INSTANCES", raising=False)
+
+    with (
+        patch.object(QgisMCPClient, "connect", wraps=QgisMCPClient.connect, autospec=True) as spy,
+        patch("qgis_mcp.server.time.sleep") as mock_sleep,
+    ):
+        started = time.monotonic()
+        completion = await srv.handle_completion(None, SimpleNamespace(name="layer_id", value=""))
+        elapsed = time.monotonic() - started
+
+    assert completion is None
+    assert spy.call_count == 1
+    mock_sleep.assert_not_called()
+    max_elapsed = 0.05 if sys.platform != "win32" else 5.0
+    assert elapsed < max_elapsed
+
+
+@pytest.mark.asyncio
+async def test_handle_completion_error_backoff_suppresses_probes_until_expiry():
+    import asyncio
+    from types import SimpleNamespace
+
+    srv._reset_completion_cache()
+    now = 50.0
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+    should_fail = True
+
+    async def fake_send(command_type, params=None, timeout=30, instance=None, retries=None):
+        nonlocal calls
+        calls += 1
+        if should_fail:
+            entered.set()
+            await release.wait()
+            raise ConnectionRefusedError("refused")
+        return {"layers": [{"id": "rivers_1"}]}
+
+    with (
+        patch("qgis_mcp.server._send", side_effect=fake_send),
+        patch("qgis_mcp.server.time.monotonic", side_effect=lambda: now),
+    ):
+        # Concurrent callers arriving on a failing refresh coalesce into 1 attempt and
+        # activate the negative-cache backoff window for all waiters.
+        tasks = [
+            asyncio.create_task(
+                srv.handle_completion(None, SimpleNamespace(name="layer_id", value=""))
+            )
+            for _ in range(5)
+        ]
+        await entered.wait()
+        release.set()
+        initial_results = await asyncio.gather(*tasks)
+        assert all(c is None for c in initial_results)
+        assert calls == 1
+
+        # Repeated calls within the backoff window issue 0 probes.
+        now += 1.0
+        for _ in range(5):
+            assert (
+                await srv.handle_completion(None, SimpleNamespace(name="layer_id", value=""))
+                is None
+            )
+        assert calls == 1
+
+        # Once backoff expires, completion probes QGIS again and recovers.
+        now += srv._COMPLETION_ERROR_TTL
+        should_fail = False
+        recovered = await srv.handle_completion(None, SimpleNamespace(name="layer_id", value="riv"))
+        assert recovered is not None
+        assert recovered.values == ["rivers_1"]
+        assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_handle_completion_caches_ids_only_downgrade_across_ttl_cycles(mock_connection):
+    from types import SimpleNamespace
+
+    srv._reset_completion_cache()
+    now = 200.0
+
+    def older_plugin_send(command_type, params=None, timeout=30):
+        if params and "ids_only" in params:
+            return {
+                "status": "error",
+                "message": "get_layers: unexpected parameter(s) ids_only. Accepted: limit, offset",
+            }
+        return {
+            "status": "success",
+            "result": {"layers": [{"id": "parcels_1"}, {"id": "roads_1"}]},
+        }
+
+    mock_connection.send_command.side_effect = older_plugin_send
+
+    with patch("qgis_mcp.server.time.monotonic", side_effect=lambda: now):
+        for cycle in range(5):
+            completion = await srv.handle_completion(
+                None, SimpleNamespace(name="layer_id", value="par")
+            )
+            assert completion is not None
+            assert completion.values == ["parcels_1"]
+            if cycle < 4:
+                now += srv._COMPLETION_TTL + 1.0
+
+    # 2 RPCs on cycle 1 (ids_only probe + fallback) + 1 RPC on each of cycles 2..5 = 6 total.
+    assert mock_connection.send_command.call_count == 6
+    assert mock_connection.send_command.call_args_list[0].args == (
+        "get_layers",
+        {"limit": 200, "offset": 0, "ids_only": True},
+    )
+    for call in mock_connection.send_command.call_args_list[1:]:
+        assert call.args == ("get_layers", {"limit": 200, "offset": 0})
+        assert call.kwargs == {"timeout": srv._COMPLETION_TIMEOUT}
+
+
+@pytest.mark.asyncio
+async def test_handle_completion_records_cache_timestamp_after_rpc_completes():
+    from types import SimpleNamespace
+
+    srv._reset_completion_cache()
+    now = 100.0
+
+    async def slow_send(command_type, params=None, timeout=30, instance=None, retries=None):
+        nonlocal now
+        now += 1.5  # simulate RPC latency
+        return {"layers": [{"id": "buildings_1"}]}
+
+    with (
+        patch("qgis_mcp.server._send", side_effect=slow_send),
+        patch("qgis_mcp.server.time.monotonic", side_effect=lambda: now),
+    ):
+        completion = await srv.handle_completion(
+            None, SimpleNamespace(name="layer_id", value="build")
+        )
+        assert completion is not None
+        assert completion.values == ["buildings_1"]
+        assert srv._completion_cache_at == 101.5
+
+
+def test_handle_completion_works_across_multiple_event_loops(mock_connection):
+    import asyncio
+    from types import SimpleNamespace
+
+    srv._reset_completion_cache()
+    mock_connection.returns({"layers": [{"id": "lakes_1"}]})
+
+    first = asyncio.run(srv.handle_completion(None, SimpleNamespace(name="layer_id", value="lake")))
+    assert first is not None
+    assert first.values == ["lakes_1"]
+
+    # Expire the cache and refresh on a brand-new event loop to ensure no cross-loop lock error.
+    srv._completion_cache_at -= srv._COMPLETION_TTL + 1.0
+    second = asyncio.run(
+        srv.handle_completion(None, SimpleNamespace(name="layer_id", value="lake"))
+    )
+    assert second is not None
+    assert second.values == ["lakes_1"]
+    assert mock_connection.send_command.call_count == 2
 
 
 def test_streamable_http_refuses_to_proxy_an_active_shared_token_by_default(monkeypatch):
