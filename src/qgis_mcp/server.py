@@ -1260,7 +1260,13 @@ async def project_info_resource() -> str:
     description="All layers with IDs, names, types, visibility" + _IMPLICIT,
 )
 async def layers_resource() -> str:
-    return json.dumps(await _send("get_layers"))
+    try:
+        result = await _send("get_layers", {"include_counts": False})
+    except ToolError as exc:
+        if "include_counts" not in str(exc):
+            raise
+        result = await _send("get_layers")
+    return json.dumps(result)
 
 
 @mcp.resource(

@@ -1979,6 +1979,208 @@ def test_get_layers_include_counts_false_skips_vector_feature_counts(layers_serv
     root.findLayer.assert_not_called()
 
 
+def test_get_layers_pumps_events_and_truncates_counts_at_deadline(
+    layers_server, plugin_handlers, monkeypatch
+):
+    server, layers = layers_server
+    base = plugin_handlers.base
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    clock = [0.0]
+    monkeypatch.setattr(base.time, "monotonic", lambda: clock[0])
+    fake_qapp = MagicMock()
+    monkeypatch.setattr(base, "QCoreApplication", fake_qapp)
+
+    deadlines_created = []
+    real_make_deadline = server._make_deadline
+
+    def spy_make_deadline(operation, timeout=None):
+        dl = (
+            real_make_deadline(operation)
+            if timeout is None
+            else real_make_deadline(operation, timeout)
+        )
+        deadlines_created.append((operation, dl))
+        return dl
+
+    monkeypatch.setattr(server, "_make_deadline", spy_make_deadline)
+
+    def make_slow_vector(layer_id, name, count, cost):
+        vec = _make_mock_layer(layer_id, name, layers.LAYER_VECTOR, geometry_type=1)
+
+        def slow_count():
+            clock[0] += cost
+            return count
+
+        vec.featureCount.side_effect = slow_count
+        return vec
+
+    # Default deadline is 25.0s, pump interval is 0.05s:
+    # v1 runs at t=0.0 -> advances to t=10.0
+    # v2 check() at t=10.0 pumps events -> runs -> advances to t=26.0 (past 25.0s deadline)
+    # v3 check() at t=26.0 hits deadline -> skips featureCount(), sets counts_truncated
+    # r1 raster still includes width/height
+    # v4 skips featureCount() as well
+    v1 = make_slow_vector("v1", "Roads", 10, 10.0)
+    v2 = make_slow_vector("v2", "Parcels", 20, 16.0)
+    v3 = make_slow_vector("v3", "Buildings", 30, 10.0)
+    r1 = _make_mock_layer("r1", "DEM", layers.LAYER_RASTER, width=512, height=256)
+    v4 = make_slow_vector("v4", "Rivers", 40, 10.0)
+    project.mapLayers.return_value = {"v1": v1, "v2": v2, "v3": v3, "r1": r1, "v4": v4}
+    root.findLayers.return_value = [
+        _make_tree_node("v1", visible=True),
+        _make_tree_node("v2", visible=True),
+        _make_tree_node("v3", visible=False),
+        _make_tree_node("r1", visible=True),
+        _make_tree_node("v4", visible=True),
+    ]
+
+    result = server.get_layers(limit=50, offset=0, include_counts=True)
+
+    assert len(deadlines_created) == 1
+    assert deadlines_created[0][0] == "get_layers"
+    assert fake_qapp.processEvents.call_count >= 1
+    assert result["counts_truncated"] is True
+    assert result["total_count"] == 5
+    assert result["layers"] == [
+        {
+            "id": "v1",
+            "name": "Roads",
+            "type": "vector_1",
+            "visible": True,
+            "geometry_type": 1,
+            "feature_count": 10,
+        },
+        {
+            "id": "v2",
+            "name": "Parcels",
+            "type": "vector_1",
+            "visible": True,
+            "geometry_type": 1,
+            "feature_count": 20,
+        },
+        {
+            "id": "v3",
+            "name": "Buildings",
+            "type": "vector_1",
+            "visible": False,
+            "geometry_type": 1,
+        },
+        {
+            "id": "r1",
+            "name": "DEM",
+            "type": "raster",
+            "visible": True,
+            "width": 512,
+            "height": 256,
+        },
+        {
+            "id": "v4",
+            "name": "Rivers",
+            "type": "vector_1",
+            "visible": True,
+            "geometry_type": 1,
+        },
+    ]
+    v1.featureCount.assert_called_once_with()
+    v2.featureCount.assert_called_once_with()
+    v3.featureCount.assert_not_called()
+    v4.featureCount.assert_not_called()
+
+
+def test_get_layers_within_budget_omits_counts_truncated_and_ids_only_skips_deadline(
+    layers_server, monkeypatch
+):
+    server, layers = layers_server
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    vec = _make_mock_layer("v1", "Roads", layers.LAYER_VECTOR, geometry_type=1, feature_count=42)
+    project.mapLayers.return_value = {"v1": vec}
+    root.findLayers.return_value = [_make_tree_node("v1", visible=True)]
+
+    deadlines = []
+    real_make_deadline = server._make_deadline
+    monkeypatch.setattr(
+        server,
+        "_make_deadline",
+        lambda op, *a, **kw: (deadlines.append(op), real_make_deadline(op, *a, **kw))[1],
+    )
+
+    ids_result = server.get_layers(ids_only=True)
+    assert ids_result == {"layers": [{"id": "v1"}], "total_count": 1, "offset": 0, "limit": 50}
+    assert deadlines == []
+
+    full_result = server.get_layers(include_counts=True)
+    assert deadlines == ["get_layers"]
+    assert "counts_truncated" not in full_result
+    assert full_result["layers"][0]["feature_count"] == 42
+
+
+def test_get_layers_include_counts_false_raises_when_deadline_expires(
+    layers_server, plugin_handlers, monkeypatch
+):
+    server, layers = layers_server
+    base = plugin_handlers.base
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    clock = [0.0]
+    monkeypatch.setattr(base.time, "monotonic", lambda: clock[0])
+
+    def slow_name():
+        clock[0] += 30.0
+        return "SlowLayer"
+
+    v1 = _make_mock_layer("v1", "L1", layers.LAYER_VECTOR, geometry_type=1)
+    v1.name.side_effect = slow_name
+    v2 = _make_mock_layer("v2", "L2", layers.LAYER_VECTOR, geometry_type=1)
+    project.mapLayers.return_value = {"v1": v1, "v2": v2}
+    root.findLayers.return_value = [
+        _make_tree_node("v1", visible=True),
+        _make_tree_node("v2", visible=True),
+    ]
+
+    with pytest.raises(base.CommandError, match="get_layers timed out"):
+        server.get_layers(include_counts=False)
+
+
+@pytest.mark.asyncio
+async def test_layers_resource_avoids_feature_counts_against_plugin_handler(
+    layers_server, monkeypatch
+):
+    import json
+
+    import qgis_mcp.server as srv
+
+    server, layers = layers_server
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    vec_layers = {
+        f"v{i}": _make_mock_layer(f"v{i}", f"Layer {i}", layers.LAYER_VECTOR, feature_count=i)
+        for i in range(20)
+    }
+    project.mapLayers.return_value = vec_layers
+    root.findLayers.return_value = [_make_tree_node(f"v{i}", visible=True) for i in range(20)]
+
+    async def fake_send(command, params=None, **_kwargs):
+        assert command == "get_layers"
+        return server.get_layers(**(params or {}))
+
+    monkeypatch.setattr(srv, "_send", fake_send)
+
+    payload = json.loads(await srv.layers_resource())
+
+    assert len(payload["layers"]) == 20
+    assert "counts_truncated" not in payload
+    for entry in payload["layers"]:
+        assert "feature_count" not in entry
+    for layer in vec_layers.values():
+        layer.featureCount.assert_not_called()
+
+
 def test_get_project_info_indexes_layer_tree_once(plugin_handlers, monkeypatch):
     base, project_mod = plugin_handlers.base, plugin_handlers.project
     monkeypatch.setattr(base, "QgsProject", MagicMock())
