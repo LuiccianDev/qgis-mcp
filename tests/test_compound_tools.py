@@ -740,3 +740,128 @@ async def test_compound_raster_exact_stats_forwarding():
     )
     assert send.call_args[0][0] == "set_raster_style"
     assert send.call_args[0][1]["exact_stats"] is True
+
+
+@pytest.mark.asyncio
+async def test_compound_connection_layout_and_3d_timeout_propagation():
+    send = AsyncMock(return_value={"ok": True, "base64_data": "iVBOR=="})
+    mcp = FastMCP("compound-timeout-propagation-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=AsyncMock(return_value=True))
+    ctx = make_ctx()
+    conn_fn = mcp._tool_manager.get_tool("connection").fn
+    canvas_fn = mcp._tool_manager.get_tool("canvas").fn
+    render_fn = mcp._tool_manager.get_tool("render").fn
+
+    # connection:import_layer defaults to 60s, forwards explicit timeout + 5s socket grace
+    await conn_fn(
+        ctx=ctx,
+        action="import_layer",
+        params={"layer_id": "l1", "provider": "postgres", "connection": "pg", "table": "t"},
+    )
+    assert send.call_args == (
+        (
+            "import_layer_to_connection",
+            {
+                "layer_id": "l1",
+                "provider": "postgres",
+                "connection": "pg",
+                "table": "t",
+                "schema": None,
+                "overwrite": False,
+            },
+        ),
+        {"timeout": 60},
+    )
+
+    await conn_fn(
+        ctx=ctx,
+        action="import_layer",
+        params={
+            "layer_id": "l1",
+            "provider": "postgres",
+            "connection": "pg",
+            "table": "t",
+            "timeout": 90,
+        },
+    )
+    assert send.call_args[0][1]["timeout"] == 90
+    assert send.call_args[1]["timeout"] == 95
+
+    # connection:execute_sql forwards explicit timeout + 5s socket grace
+    await conn_fn(
+        ctx=ctx,
+        action="execute_sql",
+        params={"provider": "postgres", "connection": "pg", "sql": "SELECT 1", "timeout": 120},
+    )
+    assert send.call_args == (
+        (
+            "execute_connection_sql",
+            {
+                "provider": "postgres",
+                "connection": "pg",
+                "sql": "SELECT 1",
+                "limit": 100,
+                "timeout": 120,
+            },
+        ),
+        {"timeout": 125},
+    )
+
+    # render:export_layout defaults to 60s and uses timeout + 5s without forwarding timeout key
+    await render_fn(
+        ctx=ctx,
+        action="export_layout",
+        params={"layout_name": "Map1", "path": "/tmp/a.png", "format": "png"},
+    )
+    assert send.call_args == (
+        (
+            "export_layout",
+            {"layout_name": "Map1", "path": "/tmp/a.png", "format": "png", "dpi": 300},
+        ),
+        {"timeout": 60},
+    )
+
+    await render_fn(
+        ctx=ctx,
+        action="export_layout",
+        params={"layout_name": "Map1", "path": "/tmp/a.png", "timeout": 150},
+    )
+    assert "timeout" not in send.call_args[0][1]
+    assert send.call_args[1]["timeout"] == 155
+
+    # canvas:screenshot_3d defaults to 60s and uses timeout + 5s without forwarding timeout key
+    await canvas_fn(ctx=ctx, action="screenshot_3d", params={"dpi": 150})
+    assert send.call_args == (("get_3d_screenshot", {"dpi": 150}), {"timeout": 60})
+
+    await canvas_fn(ctx=ctx, action="screenshot_3d", params={"dpi": 150, "timeout": 100})
+    assert send.call_args == (("get_3d_screenshot", {"dpi": 150}), {"timeout": 105})
+
+    # Invalid timeout rejected before send
+    send.reset_mock()
+    for fn, action, params in (
+        (
+            conn_fn,
+            "import_layer",
+            {
+                "layer_id": "l1",
+                "provider": "postgres",
+                "connection": "pg",
+                "table": "t",
+                "timeout": 0,
+            },
+        ),
+        (
+            conn_fn,
+            "execute_sql",
+            {"provider": "postgres", "connection": "pg", "sql": "SELECT 1", "timeout": 601},
+        ),
+        (
+            render_fn,
+            "export_layout",
+            {"layout_name": "Map1", "path": "/tmp/a.png", "timeout": -1},
+        ),
+        (canvas_fn, "screenshot_3d", {"dpi": 96, "timeout": True}),
+    ):
+        with pytest.raises(ToolError, match="timeout"):
+            await fn(ctx=ctx, action=action, params=params)
+    send.assert_not_called()

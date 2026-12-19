@@ -179,6 +179,13 @@ RENDER_UNIT_POINTS = _enum(
     (QgsUnitTypes, "RenderPoints"),
 )
 
+# ── Layout units ─────────────────────────────────────────────────────
+LAYOUT_UNIT_MM = _enum(
+    (Qgis, "LayoutUnit.Millimeters"),
+    (QgsUnitTypes, "LayoutUnit.LayoutMillimeters"),
+    (QgsUnitTypes, "LayoutMillimeters"),
+)
+
 # ── Vector simplification hints ─────────────────────────────────────
 SIMPLIFY_GEOMETRY = _enum(
     (QgsVectorSimplifyMethod, "SimplifyHint.GeometrySimplification"),
