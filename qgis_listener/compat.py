@@ -35,6 +35,7 @@ from qgis.core import (
     QgsRectangle,
     QgsSingleBandGrayRenderer,
     QgsUnitTypes,
+    QgsVectorFileWriter,
     QgsVectorLayerExporter,
     QgsVectorSimplifyMethod,
     QgsWkbTypes,
@@ -325,6 +326,12 @@ REQ_EXACT_INTERSECT = _enum(
 EXPORT_SUCCESS = _enum(
     (Qgis, "VectorExportResult.Success"),
     (QgsVectorLayerExporter, "NoError"),
+)
+
+# ── Vector file writer error ─────────────────────────────────────────
+WRITER_NO_ERROR = _enum(
+    (QgsVectorFileWriter, "WriterError.NoError"),
+    (QgsVectorFileWriter, "NoError"),
 )
 
 # ── Feature request flags ────────────────────────────────────────────
