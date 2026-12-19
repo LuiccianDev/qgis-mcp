@@ -1118,3 +1118,140 @@ def test_streamable_http_fails_closed_on_invalid_utf8_token_file(monkeypatch, tm
 
     with pytest.raises(ToolError, match="not valid UTF-8"):
         _send_sync("ping")
+
+
+def test_streamable_http_send_sync_resolves_token_once_outside_instance_lock(
+    connected, monkeypatch
+):
+    from qgis_mcp import client as client_mod
+
+    monkeypatch.setenv("QGIS_MCP_TRANSPORT", "streamable-http")
+    monkeypatch.setenv("QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP", "1")
+
+    client = QgisMCPClient()
+    sent_payloads: list[dict] = []
+
+    def fake_send_and_recv(command, timeout):
+        sent_payloads.append(command)
+        return {"status": "success", "result": {"pong": True}}
+
+    client.socket = MagicMock()
+    monkeypatch.setattr(client, "_send_and_recv_frame", fake_send_and_recv)
+    connected("default")
+
+    lock = srv._get_instance_lock("default")
+    current_token: dict[str, str | None] = {"value": "http-secret"}
+    call_records: list[tuple[str, bool]] = []
+
+    def make_counter(label):
+        def _resolve():
+            call_records.append((label, lock.locked()))
+            return current_token["value"]
+
+        return _resolve
+
+    monkeypatch.setattr(srv, "get_auth_token", make_counter("server"))
+    monkeypatch.setattr(client_mod, "get_auth_token", make_counter("client"))
+
+    with patch("qgis_mcp.server.get_qgis_connection", return_value=client):
+        result = _send_sync("ping")
+        assert result == {"pong": True}
+        assert call_records == [("server", False)]
+        assert sent_payloads[-1]["token"] == "http-secret"
+
+        # Also verify None token is NOT re-resolved inside client.send_command().
+        call_records.clear()
+        current_token["value"] = None
+        result = _send_sync("ping")
+        assert result == {"pong": True}
+        assert call_records == [("server", False)]
+        assert "token" not in sent_payloads[-1]
+
+
+def test_streamable_http_send_sync_re_resolves_token_on_retry(connected, monkeypatch):
+    from qgis_mcp import client as client_mod
+
+    monkeypatch.setenv("QGIS_MCP_TRANSPORT", "streamable-http")
+    monkeypatch.setenv("QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP", "1")
+
+    sent_payloads: list[dict] = []
+    tokens = iter(["token-attempt-1", "token-attempt-2"])
+    resolve_calls: list[str] = []
+
+    def resolve_server():
+        resolve_calls.append("server")
+        return next(tokens)
+
+    def resolve_client():
+        resolve_calls.append("client")
+        raise AssertionError("client.get_auth_token() should not be called when pre-resolved")
+
+    monkeypatch.setattr(srv, "get_auth_token", resolve_server)
+    monkeypatch.setattr(client_mod, "get_auth_token", resolve_client)
+
+    first_client = QgisMCPClient()
+    first_client.socket = MagicMock()
+
+    def fail_first(command, timeout):
+        sent_payloads.append(command)
+        raise BrokenPipeError("broken pipe")
+
+    monkeypatch.setattr(first_client, "_send_and_recv_frame", fail_first)
+
+    second_client = QgisMCPClient()
+    second_client.socket = MagicMock()
+
+    def succeed_second(command, timeout):
+        sent_payloads.append(command)
+        return {"status": "success", "result": {"pong": True}}
+
+    monkeypatch.setattr(second_client, "_send_and_recv_frame", succeed_second)
+
+    connected("default")
+    with (
+        patch("qgis_mcp.server.get_qgis_connection", side_effect=[first_client, second_client]),
+        patch("qgis_mcp.server.time.sleep"),
+    ):
+        result = _send_sync("ping")
+
+    assert result == {"pong": True}
+    assert resolve_calls == ["server", "server"]
+    assert [p["token"] for p in sent_payloads] == ["token-attempt-1", "token-attempt-2"]
+
+
+def test_client_send_command_optional_auth_token_backward_compatible(monkeypatch):
+    from qgis_mcp import client as client_mod
+
+    client = QgisMCPClient()
+    client.socket = MagicMock()
+    sent_payloads: list[dict] = []
+    monkeypatch.setattr(
+        client,
+        "_send_and_recv_frame",
+        lambda cmd, timeout: sent_payloads.append(cmd) or {"status": "success", "result": {}},
+    )
+
+    calls = 0
+
+    def fake_get_auth_token():
+        nonlocal calls
+        calls += 1
+        return "from-getter"
+
+    monkeypatch.setattr(client_mod, "get_auth_token", fake_get_auth_token)
+
+    # Omitting auth_token falls back to get_auth_token().
+    client.send_command("ping")
+    assert calls == 1
+    assert sent_payloads[-1]["token"] == "from-getter"
+
+    # Explicit auth_token bypasses get_auth_token().
+    explicit_value = "pre-resolved"
+    client.send_command("ping", auth_token=explicit_value)
+    assert calls == 1
+    assert sent_payloads[-1]["token"] == explicit_value
+
+    # Explicit auth_token=None also bypasses get_auth_token() and omits token.
+    client.send_command("ping", auth_token=None)
+    assert calls == 1
+    assert "token" not in sent_payloads[-1]

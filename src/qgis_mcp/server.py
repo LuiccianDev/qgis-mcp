@@ -41,7 +41,7 @@ from mcp.types import (
 )
 from pydantic import BaseModel, Field
 
-from qgis_mcp.client import QgisMCPClient
+from qgis_mcp.client import _TOKEN_UNSET, QgisMCPClient
 from qgis_mcp.helpers import (
     BATCH_BLOCKED_COMMANDS,
     DEFAULT_HOST,
@@ -544,18 +544,19 @@ def _http_unauth_allowed() -> bool:
     )
 
 
-def _ensure_http_transport_safe() -> None:
+def _ensure_http_transport_safe() -> Any:
     if os.environ.get("QGIS_MCP_TRANSPORT", "stdio").strip() != "streamable-http":
-        return
+        return _TOKEN_UNSET
     try:
-        has_token = bool(get_auth_token())
+        token = get_auth_token()
     except TokenFileError as exc:
         raise ToolError(str(exc)) from exc
-    if has_token and not _http_unauth_allowed():
+    if token and not _http_unauth_allowed():
         raise ToolError(
             "Refusing to proxy streamable-http command while a shared QGIS_MCP_TOKEN / token "
             "file is active without QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP=1."
         )
+    return token
 
 
 def _send_sync(
@@ -582,7 +583,7 @@ def _send_sync(
 
     ``retries`` overrides that schedule. Pass 1 for calls that must stay quick.
     """
-    _ensure_http_transport_safe()
+    auth_token = _ensure_http_transport_safe()
     name = resolve_instance(instance)
     last_exc: Exception | None = None
     max_retries, delays = _retry_schedule(retries)
@@ -591,7 +592,13 @@ def _send_sync(
         for attempt in range(max_retries):
             try:
                 qgis = get_qgis_connection(name)
-                result = qgis.send_command(command_type, params, timeout=timeout)
+                if auth_token is _TOKEN_UNSET:
+                    result = qgis.send_command(command_type, params, timeout=timeout)
+                else:
+                    attempt_token = auth_token if attempt == 0 else _ensure_http_transport_safe()
+                    result = qgis.send_command(
+                        command_type, params, timeout=timeout, auth_token=attempt_token
+                    )
                 _first_connected.add(name)
                 break
             except ProtocolError as exc:
