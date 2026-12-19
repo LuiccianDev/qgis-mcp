@@ -125,19 +125,104 @@ def test_appends_after_a_partial_send_resume_from_the_read_offset():
 
 
 def test_compaction_does_not_lose_the_unsent_remainder():
-    """The written prefix is dropped once it passes half the buffer."""
+    """Completed chunks are popped immediately without losing the unsent remainder."""
     buf = OutboundBuffer()
-    payload = frame(b"z" * 100)
-    buf.append(payload)
-    sock = FakeSocket(capacity=len(payload) - 10)  # well past half
+    first = b"a" * 50
+    second = b"b" * 50
+    buf.append_frame(first)
+    buf.append_frame(second)
+    expected = frame(first) + frame(second)
+    # Send past the entire first frame (4 + 50 bytes) and into the second frame.
+    sock = FakeSocket(capacity=len(expected) - 10)
 
     assert buf.flush(sock) is False
     assert len(buf) == 10
-    assert len(buf._buf) == 10, "the written prefix is not still held"
+    assert len(buf._chunks) == 1, "completed header and payload chunks are released immediately"
 
     sock.capacity = None
     assert buf.flush(sock) is True
-    assert bytes(sock.sent) == payload
+    assert len(buf._chunks) == 0
+    assert bytes(sock.sent) == expected
+
+
+def test_append_frame_queues_header_and_payload_without_copying():
+    """append_frame enqueues header + payload memoryviews without copying payload bytes."""
+    payload = b"hello zero-copy world"
+    buf = OutboundBuffer()
+    buf.append_frame(payload)
+
+    assert len(buf) == HEADER_STRUCT.size + len(payload)
+    assert len(buf._chunks) == 2
+    assert buf._chunks[1].obj is payload
+
+    sock = FakeSocket()
+    assert buf.flush(sock) is True
+    assert buf.pending is False
+    assert bytes(sock.sent) == frame(payload)
+
+    # Empty payload queues only the 4-byte zero-length header.
+    buf.append_frame(b"")
+    assert len(buf) == HEADER_STRUCT.size
+    assert len(buf._chunks) == 1
+    sock_empty = FakeSocket()
+    assert buf.flush(sock_empty) is True
+    assert bytes(sock_empty.sent) == HEADER_STRUCT.pack(0)
+
+
+def test_append_frame_enforces_overflow_on_combined_length():
+    """Overflow cap applies to header + payload combined with an inclusive boundary."""
+    buf = OutboundBuffer(max_bytes=HEADER_STRUCT.size + 10)
+    buf.append_frame(b"x" * 10)
+    assert len(buf) == HEADER_STRUCT.size + 10
+
+    buf_over = OutboundBuffer(max_bytes=HEADER_STRUCT.size + 10)
+    with pytest.raises(OutboundOverflow):
+        buf_over.append_frame(b"x" * 11)
+    assert len(buf_over) == 0
+    assert buf_over.pending is False
+
+
+def test_append_frame_partial_writes_split_4_byte_header():
+    """Partial writes splitting the 4-byte length prefix resume cleanly across all stalls."""
+    import errno
+
+    payload = b"header-boundary-payload"
+    expected = frame(payload)
+    buf = OutboundBuffer()
+    buf.append_frame(payload)
+
+    # Send 1 byte of the 4-byte header, then hit BlockingIOError.
+    sock = FakeSocket(capacity=1)
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 1
+
+    # Send 2 more bytes of the header (3 of 4 total).
+    sock.capacity = 3
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 3
+
+    # Transient EAGAIN leaves remaining bytes intact.
+    sock.error = OSError(errno.EAGAIN, "temporarily unavailable")
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 3
+    sock.error = None
+
+    # Zero-byte send treated as would-block.
+    sock.chunk = 0
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 3
+    sock.chunk = None
+
+    # Cross the header -> payload boundary (last header byte + 2 payload bytes).
+    sock.capacity = 6
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 6
+
+    # Drain the rest.
+    sock.capacity = None
+    assert buf.flush(sock) is True
+    assert buf.pending is False
+    assert bytes(sock.sent) == expected
 
 
 def test_overflow_counts_only_unsent_bytes():

@@ -285,6 +285,48 @@ def test_circular_reference_returns_internal_error(server, peer):
     assert ours in server.clients
 
 
+def test_send_response_emits_compact_json(server, peer):
+    (ours,) = server.clients
+
+    server._send_response(ours, {"status": "success", "result": {"a": 1, "b": [2, 3]}})
+    (length,) = HEADER_STRUCT.unpack(peer.recv(4))
+    raw_finite = peer.recv(length)
+    assert raw_finite == b'{"status":"success","result":{"a":1,"b":[2,3]}}'
+
+    server._send_response(ours, {"status": "success", "result": {"x": float("nan"), "y": 1}})
+    (length,) = HEADER_STRUCT.unpack(peer.recv(4))
+    raw_fallback = peer.recv(length)
+    assert raw_fallback == b'{"status":"success","result":{"x":null,"y":1}}'
+
+
+def test_json_safe_reuses_clean_subtrees_copy_on_write(server_module):
+    import math
+
+    clean_dict = {"a": 1, "b": [2, 3.5]}
+    clean_list = [{"id": 1}, {"id": 2}]
+    clean_tuple = (1, 2.5)
+    dirty_branch = {"ok": clean_dict, "bad": float("nan")}
+    root = {
+        "clean_dict": clean_dict,
+        "clean_list": clean_list,
+        "clean_tuple": clean_tuple,
+        "dirty": dirty_branch,
+    }
+
+    sanitized = server_module._json_safe(root)
+
+    assert sanitized is not root
+    assert sanitized["clean_dict"] is clean_dict
+    assert sanitized["clean_list"] is clean_list
+    assert sanitized["clean_tuple"] is clean_tuple
+    assert sanitized["dirty"] is not dirty_branch
+    assert sanitized["dirty"]["ok"] is clean_dict
+    assert sanitized["dirty"]["bad"] is None
+    assert math.isnan(dirty_branch["bad"]), "original input must not be mutated"
+    assert server_module._json_safe(clean_dict) is clean_dict
+    assert server_module._json_safe(clean_list) is clean_list
+
+
 def test_misspelled_parameter_is_rejected_not_silently_ignored(server):
     """Nearly every handler ends in **kwargs, which swallows a typo otherwise."""
     response = server._dispatch({"type": "get_layers", "params": {"limits": 5}})

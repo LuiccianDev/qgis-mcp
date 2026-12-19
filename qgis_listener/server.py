@@ -92,13 +92,32 @@ def _json_safe(value):
     ``json.dumps`` emits bare ``NaN``/``Infinity`` tokens, which are not valid
     JSON and are rejected by strict parsers. Empty layers (extent of a layer
     with no features) and raster stats with no data both produce them.
+
+    Uses copy-on-write traversal so clean ``dict``/``list``/``tuple`` subtrees
+    are reused without cloning.
     """
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, dict):
-        return {k: _json_safe(v) for k, v in value.items()}
+        out = None
+        for k, v in value.items():
+            safe_v = _json_safe(v)
+            if out is not None:
+                out[k] = safe_v
+            elif safe_v is not v:
+                out = dict(value)
+                out[k] = safe_v
+        return value if out is None else out
     if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
+        out = None
+        for i, v in enumerate(value):
+            safe_v = _json_safe(v)
+            if out is not None:
+                out[i] = safe_v
+            elif safe_v is not v:
+                out = list(value)
+                out[i] = safe_v
+        return value if out is None else out
     return value
 
 
@@ -643,11 +662,11 @@ class QgisMCPServer(
         """
         try:
             try:
-                payload = json.dumps(response, allow_nan=False)
+                payload = json.dumps(response, allow_nan=False, separators=(",", ":"))
             except ValueError as exc:
                 if "Circular reference" in str(exc):
                     raise
-                payload = json.dumps(_json_safe(response), allow_nan=False)
+                payload = json.dumps(_json_safe(response), allow_nan=False, separators=(",", ":"))
         except (TypeError, ValueError, RecursionError) as e:
             # A handler returned something json cannot encode. This runs outside
             # _dispatch's try, so letting it propagate would drop the connection
@@ -660,7 +679,8 @@ class QgisMCPServer(
                     "status": "error",
                     "message": f"Response is not JSON serializable: {e!s}",
                     "internal": True,
-                }
+                },
+                separators=(",", ":"),
             )
         resp_bytes = payload.encode("utf-8")
         if len(resp_bytes) > MAX_RESPONSE_SIZE:
@@ -676,11 +696,12 @@ class QgisMCPServer(
                         f"Response too large: {len(resp_bytes)} bytes "
                         f"(max {MAX_RESPONSE_SIZE} bytes)"
                     ),
-                }
+                },
+                separators=(",", ":"),
             )
             resp_bytes = payload.encode("utf-8")
         buf = self.outbound.setdefault(client_sock, OutboundBuffer())
-        buf.append(frame(resp_bytes))
+        buf.append_frame(resp_bytes)
         if buf.flush(client_sock):
             # Fully written - drop the entry so the common case leaves nothing
             # pending and keeps the Write notifier disabled.
