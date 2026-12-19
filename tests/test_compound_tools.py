@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from conftest import COMPOUND_TOOL_COUNT, make_ctx
-from mcp_compat import connect, schema
+from mcp_compat import connect, is_error, schema
 from qgis_mcp.compound_tools import FastMCP, register_compound_tools
 from qgis_mcp.server import ToolError
 
@@ -773,5 +773,5 @@ async def test_compound_processing_list_pagination():
             "processing",
             {"action": "list_algorithms", "params": {"limit": 501}},
         )
-        assert res.isError
+        assert is_error(res)
     send.assert_not_called()
