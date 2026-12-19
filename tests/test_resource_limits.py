@@ -445,16 +445,19 @@ def test_get_layer_features_caps_and_deadlines(plugin_handlers, monkeypatch):
     with pytest.raises(base_mod.CommandError, match="offset"):
         srv.get_layer_features("lid", offset=MAX_FEATURE_OFFSET + 1)
 
-    # Timeout during expression counting
+    # Timeout during single-pass filtered iteration (normal, limit=0, and offset >= matched)
     fake_expr = MagicMock(**{"needsGeometry.return_value": False})
     monkeypatch.setattr(srv, "_check_filter_expression", lambda _l, _e: fake_expr)
     layer.getFeatures.return_value = [MagicMock(), MagicMock()]
-    ticks = iter([0.0, 0.0, 100.0])
-    monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
-    with pytest.raises(base_mod.CommandError, match="get_layer_features timed out"):
-        srv.get_layer_features("lid", expression="1 = 1")
+    for extra in ({}, {"limit": 0}, {"offset": 10}):
+        layer.getFeatures.reset_mock()
+        ticks = iter([0.0, 0.0, 100.0])
+        monkeypatch.setattr(base_mod.time, "monotonic", ticks.__next__)
+        with pytest.raises(base_mod.CommandError, match="get_layer_features timed out"):
+            srv.get_layer_features("lid", expression="1 = 1", **extra)
+        assert layer.getFeatures.call_count == 1
 
-    # Timeout during feature iteration
+    # Timeout during unfiltered feature iteration
     ticks = iter([0.0, 0.0, 100.0])
     monkeypatch.setattr(base_mod.time, "monotonic", lambda: next(ticks))
     with pytest.raises(base_mod.CommandError, match="get_layer_features timed out"):
