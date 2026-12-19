@@ -971,6 +971,9 @@ class FeatureHandlers:
             request = QgsFeatureRequest().setFilterExpression(
                 f"{QgsExpression.quotedColumnRef(field)} IS NULL"
             )
+            request.setNoAttributes()
+            if FEATURE_REQ_NO_GEOMETRY is not None:
+                request.setFlags(FEATURE_REQ_NO_GEOMETRY)
             request.setLimit(1)
             has_null = any(True for _ in layer.getFeatures(request))
         return {
@@ -1094,10 +1097,14 @@ class FeatureHandlers:
                 "feature_count": vlayer.featureCount(),
             }
         fields = [f.name() for f in vlayer.fields()]
+        request = QgsFeatureRequest()
+        request.setLimit(limit + 1)
+        if FEATURE_REQ_NO_GEOMETRY is not None:
+            request.setFlags(FEATURE_REQ_NO_GEOMETRY)
         deadline = self._make_deadline("execute_sql", timeout=LONG_LOOP_TIMEOUT)
         rows = []
         truncated = False
-        for feat in vlayer.getFeatures():
+        for feat in vlayer.getFeatures(request):
             deadline.check()
             if len(rows) >= limit:
                 truncated = True

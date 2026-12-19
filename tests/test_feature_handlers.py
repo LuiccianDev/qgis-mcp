@@ -336,6 +336,57 @@ def test_execute_sql_caps_rows_and_says_so(server, features, layer):
     assert uncapped["truncated"] is False
 
 
+@pytest.mark.parametrize(
+    ("limit", "expected_req_limit", "expected_count", "expected_truncated"),
+    [
+        (3, 4, 3, True),
+        (0, 1, 0, True),
+        (-1, None, 5, False),
+    ],
+    ids=["positive", "zero", "unlimited"],
+)
+def test_execute_sql_sets_limit_and_no_geometry_flag(
+    server, features, layer, limit, expected_req_limit, expected_count, expected_truncated
+):
+    from qgis_listener.limits import MAX_SQL_ROWS
+
+    if expected_req_limit is None:
+        expected_req_limit = MAX_SQL_ROWS + 1
+
+    req = MagicMock(name="sql_request")
+    features.QgsFeatureRequest.return_value = req
+    vlayer = features.QgsVectorLayer.return_value
+    vlayer.fields.return_value = [MagicMock(**{"name.return_value": "n"})]
+    vlayer.getFeatures.return_value = [Row("x") for _ in range(5)]
+
+    result = server.execute_sql("SELECT 1", layers=["lid"], geometry_field="geom", limit=limit)
+
+    assert result["count"] == expected_count
+    assert result["truncated"] is expected_truncated
+    req.setLimit.assert_called_once_with(expected_req_limit)
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    vlayer.getFeatures.assert_called_once_with(req)
+
+
+def test_execute_sql_skips_set_flags_when_no_geometry_flag_is_none(
+    server, features, layer, monkeypatch
+):
+    req = MagicMock(name="sql_request")
+    features.QgsFeatureRequest.return_value = req
+    monkeypatch.setattr(features, "FEATURE_REQ_NO_GEOMETRY", None)
+    vlayer = features.QgsVectorLayer.return_value
+    vlayer.fields.return_value = [MagicMock(**{"name.return_value": "n"})]
+    vlayer.getFeatures.return_value = [Row("x")]
+
+    result = server.execute_sql("SELECT 1", layers=["lid"], limit=5)
+
+    assert result["count"] == 1
+    assert result["truncated"] is False
+    req.setLimit.assert_called_once_with(6)
+    req.setFlags.assert_not_called()
+    vlayer.getFeatures.assert_called_once_with(req)
+
+
 def test_identify_features_rejects_an_unknown_layer_id(plugin_handlers, server):
     plugin_handlers.base.QgsProject.instance.return_value.mapLayer.return_value = None
 
@@ -1227,6 +1278,45 @@ def test_get_unique_values_converts_qt_dates(server, layer):
 
     json.dumps(result)
     assert result["values"] == ["2026-01-02"]
+
+
+def test_get_unique_values_null_probe_suppresses_attributes_and_geometry(server, features, layer):
+    req = MagicMock(name="null_probe_request")
+    req.setFilterExpression.return_value = req
+    features.QgsFeatureRequest.return_value = req
+    layer.fields.return_value.indexOf.return_value = 0
+    layer.uniqueValues.return_value = {"a", "b", "c", "d"}
+    layer.getFeatures.return_value = iter([MagicMock()])
+
+    result = server.get_unique_values("lid", "f", limit=2)
+
+    assert result["truncated"] is True
+    assert result["has_null"] is True
+    req.setNoAttributes.assert_called_once_with()
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    req.setLimit.assert_called_once_with(1)
+    layer.getFeatures.assert_called_once_with(req)
+
+
+def test_get_unique_values_null_probe_skips_set_flags_when_no_geometry_flag_is_none(
+    server, features, layer, monkeypatch
+):
+    req = MagicMock(name="null_probe_request")
+    req.setFilterExpression.return_value = req
+    features.QgsFeatureRequest.return_value = req
+    monkeypatch.setattr(features, "FEATURE_REQ_NO_GEOMETRY", None)
+    layer.fields.return_value.indexOf.return_value = 0
+    layer.uniqueValues.return_value = {"a", "b", "c", "d"}
+    layer.getFeatures.return_value = iter([])
+
+    result = server.get_unique_values("lid", "f", limit=2)
+
+    assert result["truncated"] is True
+    assert result["has_null"] is False
+    req.setNoAttributes.assert_called_once_with()
+    req.setFlags.assert_not_called()
+    req.setLimit.assert_called_once_with(1)
+    layer.getFeatures.assert_called_once_with(req)
 
 
 def test_evaluate_expression_converts_qt_dates(server, features, monkeypatch):
