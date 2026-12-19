@@ -1174,6 +1174,98 @@ def test_add_features_without_crs_stores_the_wkt_as_given(adder):
     assert "warnings" not in result
 
 
+def test_add_features_hoists_schema_and_caches_field_indices_and_geometry_metadata(adder, features):
+    server, layer, _ = adder
+    fields = MagicMock()
+    fields.indexOf.side_effect = lambda name: {"name": 0, "score": 1}[name]
+    layer.fields.return_value = fields
+    created = [MagicMock(), MagicMock(), MagicMock()]
+    features.QgsFeature.side_effect = created
+    layer.dataProvider.return_value.addFeatures.side_effect = lambda feats: (True, feats)
+
+    result = server.add_features(
+        "lid",
+        [
+            {
+                "attributes": {"name": "a", "score": 1},
+                "geometry_wkt": "POLYGON((0 0,1 0,1 1,0 0))",
+            },
+            {
+                "attributes": {"name": "b", "score": 2},
+                "geometry_wkt": "POLYGON((1 1,2 1,2 2,1 1))",
+            },
+            {
+                "attributes": {"name": "c"},
+                "geometry_wkt": "POLYGON((2 2,3 2,3 3,2 2))",
+            },
+        ],
+    )
+
+    assert result == {"added": 3, "buffered": False}
+    layer.fields.assert_called_once()
+    assert fields.indexOf.call_count == 2
+    assert layer.geometryType.call_count <= 1
+    assert layer.wkbType.call_count <= 1
+    assert features.QgsFeature.call_count == 3
+    for call in features.QgsFeature.call_args_list:
+        assert call.args == (fields,)
+    created[0].setAttribute.assert_any_call(0, "a")
+    created[0].setAttribute.assert_any_call(1, 1)
+    created[1].setAttribute.assert_any_call(0, "b")
+    created[1].setAttribute.assert_any_call(1, 2)
+    created[2].setAttribute.assert_called_once_with(0, "c")
+
+
+def test_add_features_unknown_field_raises_command_error_with_feature_index(adder, plugin_handlers):
+    server, layer, _ = adder
+    known = MagicMock()
+    known.name.return_value = "name"
+    fields = MagicMock()
+    fields.indexOf.side_effect = lambda name: 0 if name == "name" else -1
+    fields.__iter__.return_value = iter([known])
+    layer.fields.return_value = fields
+
+    with pytest.raises(
+        plugin_handlers.base.CommandError,
+        match=r"Feature 1: no field 'missing' in layer \(fields: \['name'\]\)",
+    ):
+        server.add_features(
+            "lid",
+            [
+                {"attributes": {"name": "ok"}},
+                {"attributes": {"name": "ok2", "missing": 42}},
+            ],
+        )
+
+    layer.fields.assert_called_once()
+    layer.dataProvider.return_value.addFeatures.assert_not_called()
+
+
+def test_add_features_handles_empty_and_attribute_only_batches(adder):
+    server, layer, _ = adder
+    fields = MagicMock()
+    fields.indexOf.side_effect = lambda name: {"name": 0}[name]
+    layer.fields.return_value = fields
+    layer.dataProvider.return_value.addFeatures.side_effect = lambda feats: (True, feats)
+
+    empty_result = server.add_features("lid", [])
+    assert empty_result == {"added": 0, "buffered": False}
+
+    layer.fields.reset_mock()
+    layer.geometryType.reset_mock()
+    layer.wkbType.reset_mock()
+
+    attr_only = server.add_features(
+        "lid",
+        [{"attributes": {"name": "a"}}, {"attributes": {"name": "b"}}],
+    )
+    assert attr_only == {"added": 2, "buffered": False}
+    layer.fields.assert_called_once()
+    assert fields.indexOf.call_count == 1
+    assert layer.geometryType.call_count <= 1
+    assert layer.wkbType.call_count <= 1
+
+
 # --- review hardening ----------------------------------------------------------
 
 
