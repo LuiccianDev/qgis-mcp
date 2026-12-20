@@ -34,6 +34,7 @@ from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
     AddRasterLayerParams,
     AddVectorLayerParams,
+    AlgorithmPaginationParams,
     CreateNewProjectParams,
     EvaluateExpressionParams,
     ExportAtlasParams,
@@ -201,6 +202,12 @@ def _picked(kwargs: dict[str, Any], required: tuple[str, ...], optional: tuple[s
         if key in kwargs:
             payload[key] = kwargs[key]
     return payload
+
+
+def _socket_timeout(kwargs: dict[str, Any]) -> int:
+    """Return TIMEOUT_LONG or caller timeout + 5s grace without mutating payload."""
+    raw = kwargs.get("timeout")
+    return TIMEOUT_LONG if raw is None else checked_timeout(raw) + 5
 
 
 def _with_timeout(payload: dict[str, Any], kwargs: dict[str, Any]) -> int:
@@ -765,18 +772,18 @@ class CompoundToolset:
                 "This cannot be undone.",
             ):
                 return {"ok": False, "message": "Cancelled by user"}
-            return await self._send(
-                "import_layer_to_connection",
-                {
-                    "layer_id": kwargs["layer_id"],
-                    "provider": kwargs["provider"],
-                    "connection": kwargs["connection"],
-                    "table": table,
-                    "schema": kwargs.get("schema"),
-                    "overwrite": overwrite,
-                },
-                timeout=TIMEOUT_LONG,
-            )
+            payload: dict[str, Any] = {
+                "layer_id": kwargs["layer_id"],
+                "provider": kwargs["provider"],
+                "connection": kwargs["connection"],
+                "table": table,
+                "schema": kwargs.get("schema"),
+                "overwrite": overwrite,
+            }
+            socket_timeout = _socket_timeout(kwargs)
+            if kwargs.get("timeout") is not None:
+                payload["timeout"] = checked_timeout(kwargs["timeout"])
+            return await self._send("import_layer_to_connection", payload, timeout=socket_timeout)
 
         async def connection_execute_sql(ctx, kwargs):
             sql = kwargs["sql"]
@@ -784,16 +791,14 @@ class CompoundToolset:
                 ctx, f"Run SQL on connection '{kwargs['connection']}'?\n\n{sql}"
             ):
                 return {"ok": False, "message": "Cancelled by user"}
-            return await self._send(
-                "execute_connection_sql",
-                {
-                    "provider": kwargs["provider"],
-                    "connection": kwargs["connection"],
-                    "sql": sql,
-                    "limit": kwargs.get("limit", 100),
-                },
-                timeout=TIMEOUT_LONG,
-            )
+            payload: dict[str, Any] = {
+                "provider": kwargs["provider"],
+                "connection": kwargs["connection"],
+                "sql": sql,
+                "limit": kwargs.get("limit", 100),
+            }
+            socket_timeout = _with_timeout(payload, kwargs)
+            return await self._send("execute_connection_sql", payload, timeout=socket_timeout)
 
         async def connection_create(ctx, kwargs):
             v = validate_params(
@@ -837,6 +842,7 @@ class CompoundToolset:
                     "provider": kwargs["provider"],
                     "connection": kwargs["connection"],
                     "schema": kwargs.get("schema"),
+                    **({"limit": kwargs["limit"]} if kwargs.get("limit") is not None else {}),
                 },
             ),
             "add_layer": connection_add_layer,
@@ -863,7 +869,8 @@ class CompoundToolset:
                 "(str, default 'prefer': prefer|disable|allow|require|verify-ca|verify-full). Validates "
                 "the connection before saving\n"
                 "- list_tables: provider (str), connection (str), schema (str, optional - omit on "
-                "schema-aware providers to get the schema list first)\n"
+                "schema-aware providers to get the schema list first), limit (int, optional - max "
+                "tables to return, -1 for plugin maximum)\n"
                 "- add_layer: provider (str), connection (str), table (str) + schema (str, optional), "
                 "OR sql (str) for a database-side query layer; geometry_column (str, optional), "
                 "primary_key (str, optional), name (str, optional)\n"
@@ -955,7 +962,9 @@ class CompoundToolset:
                 for key in ("view_index", "dpi", "pitch", "distance", "heading")
                 if key in kwargs
             }
-            return make_image_response(await self._send("get_3d_screenshot", payload))
+            return make_image_response(
+                await self._send("get_3d_screenshot", payload, timeout=_socket_timeout(kwargs))
+            )
 
         canvas_actions: dict[str, _Action] = {
             "get_extent": lambda ctx, kwargs: self._send("get_canvas_extent"),
@@ -1069,6 +1078,7 @@ class CompoundToolset:
                     "format": kwargs.get("format", "pdf"),
                     "dpi": kwargs.get("dpi", 300),
                 },
+                timeout=_socket_timeout(kwargs),
             ),
             "export_atlas": self._render_export_atlas,
             **{
@@ -1238,15 +1248,34 @@ class CompoundToolset:
             payload["ellipsoid"] = kwargs["ellipsoid"]
         return await self._send("start_processing_job", payload)
 
+    async def _processing_list_algorithms(
+        self, ctx: Context, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        v = validate_params(
+            AlgorithmPaginationParams,
+            limit=kwargs.get("limit", 50),
+            offset=kwargs.get("offset", 0),
+        )
+        payload = _picked(kwargs, (), ("search", "provider"))
+        payload["limit"] = v.limit
+        payload["offset"] = v.offset
+        return await self._send("list_processing_algorithms", payload)
+
+    async def _processing_list_models(self, ctx: Context, kwargs: dict[str, Any]) -> dict[str, Any]:
+        v = validate_params(
+            AlgorithmPaginationParams,
+            limit=kwargs.get("limit", 50),
+            offset=kwargs.get("offset", 0),
+        )
+        return await self._send("list_processing_models", {"limit": v.limit, "offset": v.offset})
+
     def _processing_actions(self) -> dict[str, _Action]:
         return {
             "execute": self._processing_execute,
             "execute_batch": self._processing_execute_batch,
-            "list_algorithms": lambda ctx, kwargs: self._send(
-                "list_processing_algorithms", _picked(kwargs, (), ("search", "provider"))
-            ),
+            "list_algorithms": self._processing_list_algorithms,
             "get_providers": lambda ctx, kwargs: self._send("get_processing_providers"),
-            "list_models": lambda ctx, kwargs: self._send("list_processing_models"),
+            "list_models": self._processing_list_models,
             "run_model": self._processing_run_model,
             "get_help": lambda ctx, kwargs: self._send(
                 "get_algorithm_help", {"algorithm_id": kwargs["algorithm_id"]}
@@ -1278,10 +1307,12 @@ class CompoundToolset:
                 "- execute_batch: algorithm (str), parameters_list (list[dict]), timeout (int, optional, "
                 "seconds for the whole batch, default 55), ellipsoid (str, optional) - one run per "
                 "dict, per-run success/error/skipped status\n"
-                "- list_algorithms: search (str, optional), provider (str, optional)\n"
+                "- list_algorithms: search (str, optional), provider (str, optional), "
+                "limit (int, optional, 1-500, default 50), offset (int, optional, default 0)\n"
                 "- get_help: algorithm_id (str)\n"
                 "- get_providers: no params - providers with algorithm counts and active status\n"
-                "- list_models: no params - registered Processing models (id, name, group)\n"
+                "- list_models: limit (int, optional, 1-500, default 50), "
+                "offset (int, optional, default 0) - registered Processing models (id, name, group)\n"
                 "- run_model: model (str: registered id like 'model:myflow', or a .model3 path), "
                 "parameters (dict, optional) mapping the model's input names to values; missing "
                 "output/sink parameters default to a temporary layer; ellipsoid (str, optional)\n"

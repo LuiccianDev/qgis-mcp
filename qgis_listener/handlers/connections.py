@@ -7,6 +7,7 @@ from the libpq service file (pg_service.conf), or both, never from a password.
 
 import contextlib
 import re
+import time
 from typing import ClassVar
 
 from qgis.core import (
@@ -39,7 +40,14 @@ from ..compat import (
 from ..credentials import _QuietCredentials as _QuietCredentials
 from ..credentials import suppress_credentials
 from ..errors import CommandError
-from ..limits import LONG_LOOP_TIMEOUT, MAX_SQL_ROWS, resolve_row_limit
+from ..handlers.base import ResponsiveFeedback
+from ..limits import (
+    DEFAULT_LOOP_TIMEOUT,
+    LONG_LOOP_TIMEOUT,
+    MAX_CONNECTION_TABLES,
+    MAX_SQL_ROWS,
+    resolve_row_limit,
+)
 from ..registry import command
 
 
@@ -264,8 +272,13 @@ class ConnectionHandlers:
         }
 
     @command
-    def list_connection_tables(self, provider, connection, schema=None, **kwargs):
+    def list_connection_tables(self, provider, connection, schema=None, limit=None, **kwargs):
         """List schemas and tables reachable through a saved connection."""
+        resolved_limit = (
+            MAX_CONNECTION_TABLES
+            if limit is None
+            else resolve_row_limit(limit, MAX_CONNECTION_TABLES, "limit")
+        )
         conn = self._connection(provider, connection)
         schemas = []
         if conn.capabilities() & CONN_CAP_SCHEMAS:
@@ -284,7 +297,17 @@ class ConnectionHandlers:
             raw_tables = conn.tables(schema or "")
         except QgsProviderConnectionException as exc:
             raise CommandError(f"Failed to list tables from {connection!r}: {exc}") from exc
+
+        deadline = self._make_deadline("list_connection_tables", timeout=DEFAULT_LOOP_TIMEOUT)
+        total_count = len(raw_tables) if hasattr(raw_tables, "__len__") else None
+        truncated = False
+        seen = 0
         for table in raw_tables:
+            deadline.check()
+            if len(tables) >= resolved_limit:
+                truncated = True
+                break
+            seen += 1
             flags = table.flags()
             crs_list = []
             with contextlib.suppress(Exception):
@@ -300,6 +323,8 @@ class ConnectionHandlers:
                     "kinds": [name for name, flag in self._CONN_TABLE_FLAG_NAMES if flags & flag],
                 }
             )
+        if total_count is None:
+            total_count = seen
         return {
             "provider": provider,
             "connection": connection,
@@ -307,6 +332,8 @@ class ConnectionHandlers:
             "schemas": schemas,
             "tables": tables,
             "count": len(tables),
+            "total_count": total_count,
+            "truncated": truncated,
         }
 
     @command
@@ -379,9 +406,18 @@ class ConnectionHandlers:
 
     @command
     def import_layer_to_connection(
-        self, layer_id, provider, connection, table, schema=None, overwrite=False, **kwargs
+        self,
+        layer_id,
+        provider,
+        connection,
+        table,
+        schema=None,
+        overwrite=False,
+        timeout=None,
+        **kwargs,
     ):
         """Write a loaded vector layer into a database/GeoPackage connection."""
+        budget = self._parse_timeout(timeout, LONG_LOOP_TIMEOUT)
         layer = self._get_vector_layer(layer_id)
         conn = self._connection(provider, connection)
         provider_key = conn.providerKey()
@@ -410,9 +446,15 @@ class ConnectionHandlers:
             uri = ds_uri.uri(False)
             options = {"overwrite": bool(overwrite)}
 
+        feedback = ResponsiveFeedback(budget)
         result, error = QgsVectorLayerExporter.exportLayer(
-            layer, uri, provider_key, layer.crs(), False, options
+            layer, uri, provider_key, layer.crs(), False, options, feedback=feedback
         )
+        if feedback.timed_out:
+            raise CommandError(
+                f"Import cancelled after {budget:g}s (timeout). "
+                "Pass a larger 'timeout' for large layers."
+            )
         if result != EXPORT_SUCCESS:
             raise CommandError(f"Import failed ({result}): {error}")
         return {
@@ -425,21 +467,43 @@ class ConnectionHandlers:
         }
 
     @command
-    def execute_connection_sql(self, provider, connection, sql, limit=100, **kwargs):
+    def execute_connection_sql(self, provider, connection, sql, limit=100, timeout=None, **kwargs):
         """Run SQL directly on the database behind a saved connection."""
         limit = resolve_row_limit(limit, MAX_SQL_ROWS, "limit")
+        budget = self._parse_timeout(timeout, LONG_LOOP_TIMEOUT)
         self._require_str(sql, "sql")
         conn = self._connection(provider, connection)
         if not conn.capabilities() & CONN_CAP_EXECUTE_SQL:
             raise CommandError(f"Provider {provider!r} cannot execute SQL")
         # execSql rather than executeSql: it also names the columns, which bare
         # row lists left to positional guessing (a SELECT * cannot be read).
+        feedback = ResponsiveFeedback(budget)
         try:
-            result = conn.execSql(sql)
+            try:
+                result = conn.execSql(sql, feedback)
+            except TypeError:
+                result = conn.execSql(sql)
         except QgsProviderConnectionException as e:
+            if feedback.timed_out:
+                raise CommandError(
+                    f"execute_connection_sql timed out after {budget:g}s. "
+                    "Pass a larger 'timeout' or simplify the query."
+                ) from e
             # The database's own message, as a user error rather than a plugin bug.
             raise CommandError(f"SQL failed: {e}") from e
-        deadline = self._make_deadline("execute_connection_sql", timeout=LONG_LOOP_TIMEOUT)
+        if feedback.timed_out:
+            raise CommandError(
+                f"execute_connection_sql timed out after {budget:g}s. "
+                "Pass a larger 'timeout' or simplify the query."
+            )
+        now = time.monotonic()
+        remaining = feedback.remaining(now)
+        if remaining <= 0:
+            raise CommandError(
+                f"execute_connection_sql timed out after {budget:g}s. "
+                "Pass a larger 'timeout' or simplify the query."
+            )
+        deadline = self._make_deadline("execute_connection_sql", timeout=remaining, start=now)
         rows = []
         truncated = False
         while result.hasNextRow():

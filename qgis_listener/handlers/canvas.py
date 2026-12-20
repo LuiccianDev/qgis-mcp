@@ -31,6 +31,7 @@ from ..limits import (
     MIN_3D_DPI,
     _coerce_int,
     validate_int_range,
+    validate_layout_export_pixels,
     validate_list_length,
     validate_render_size,
 )
@@ -214,6 +215,7 @@ class CanvasHandlers:
     @staticmethod
     def _export_3d_layout_png(map_settings, pose, page_w, page_h, dpi):
         """Render a cloned 3D map scene through a temporary print layout to PNG bytes."""
+        validate_layout_export_pixels(page_w, page_h, dpi)
         from qgis._3d import QgsLayoutItem3DMap
 
         layout = QgsPrintLayout(QgsProject.instance())

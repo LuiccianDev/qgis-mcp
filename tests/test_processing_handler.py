@@ -1040,7 +1040,13 @@ def test_list_processing_algorithms_allows_none_search(processing, plugin_handle
     registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
     with patch.object(registry, "algorithms", return_value=[]):
         res = server.list_processing_algorithms(search=None)
-    assert res == {"algorithms": [], "count": 0}
+    assert res == {
+        "algorithms": [],
+        "count": 0,
+        "total_count": 0,
+        "offset": 0,
+        "limit": 50,
+    }
 
 
 @pytest.mark.parametrize(

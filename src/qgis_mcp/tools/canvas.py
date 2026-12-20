@@ -4,7 +4,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from qgis_mcp.helpers import make_image_response
+from qgis_mcp.helpers import checked_timeout, make_image_response
 from qgis_mcp.tools.base import BaseToolset, Context
 from qgis_mcp.validation import CanvasExtentParams, Screenshot3DParams
 
@@ -17,6 +17,7 @@ class CanvasToolset(BaseToolset):
     def register(self) -> None:
         mcp = self.mcp
         _send = self._send
+        timeout_long = self.context.timeout_long
 
         @mcp.tool(
             title="Get Canvas Extent",
@@ -74,7 +75,8 @@ class CanvasToolset(BaseToolset):
             "are open; dpi controls output resolution. Optional camera overrides (applied to the "
             "capture only, leaving the live view unchanged): pitch (0 = straight down/top-down, "
             "90 = horizontal/edge-on; ~45 = balanced oblique), heading (compass degrees), "
-            "distance (metres).",
+            "distance (metres). timeout: optional client wait budget in seconds "
+            "(socket timeout defaults to 60s, or timeout + 5s when given).",
         )
         async def get_3d_screenshot(
             ctx: Context,
@@ -83,6 +85,7 @@ class CanvasToolset(BaseToolset):
             pitch: float | None = None,
             distance: float | None = None,
             heading: float | None = None,
+            timeout: int | None = None,
             instance: str | None = None,
         ) -> list:
             validated = self.validate(
@@ -93,6 +96,7 @@ class CanvasToolset(BaseToolset):
                 distance=distance,
                 heading=heading,
             )
+            socket_timeout = timeout_long if timeout is None else checked_timeout(timeout) + 5
             params: dict[str, Any] = {
                 "view_index": validated.view_index,
                 "dpi": validated.dpi,
@@ -103,5 +107,7 @@ class CanvasToolset(BaseToolset):
                 params["distance"] = validated.distance
             if validated.heading is not None:
                 params["heading"] = validated.heading
-            result = await _send("get_3d_screenshot", params, instance=instance)
+            result = await _send(
+                "get_3d_screenshot", params, timeout=socket_timeout, instance=instance
+            )
             return make_image_response(result)

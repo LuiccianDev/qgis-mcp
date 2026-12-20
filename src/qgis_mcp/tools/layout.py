@@ -24,6 +24,7 @@ class LayoutToolset(BaseToolset):
         mcp = self.mcp
         _send = self._send
         _confirm_destructive = self._confirm_destructive
+        timeout_long = self.context.timeout_long
 
         @mcp.tool(
             title="List Layouts",
@@ -38,7 +39,8 @@ class LayoutToolset(BaseToolset):
             title="Export Layout",
             annotations=ToolAnnotations(idempotentHint=True),
             description="Export a print layout to file. format: 'pdf', 'png', 'jpg', 'svg'. "
-            "dpi: resolution (default 300).",
+            "dpi: resolution (default 300). timeout: optional client wait budget in seconds "
+            "(socket timeout defaults to 60s, or timeout + 5s when given).",
         )
         async def export_layout(
             ctx: Context,
@@ -46,11 +48,13 @@ class LayoutToolset(BaseToolset):
             path: str,
             format: str = "pdf",
             dpi: int = 300,
+            timeout: int | None = None,
             instance: str | None = None,
         ) -> dict:
             validated = self.validate(
                 LayoutExportParams, layout_name=layout_name, path=path, dpi=dpi
             )
+            socket_timeout = timeout_long if timeout is None else checked_timeout(timeout) + 5
             return await _send(
                 "export_layout",
                 {
@@ -59,6 +63,7 @@ class LayoutToolset(BaseToolset):
                     "format": format,
                     "dpi": validated.dpi,
                 },
+                timeout=socket_timeout,
                 instance=instance,
             )
 

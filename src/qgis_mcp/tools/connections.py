@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from mcp.types import ToolAnnotations
 
-from qgis_mcp.helpers import pg_connection_confirm_message
+from qgis_mcp.helpers import checked_timeout, pg_connection_confirm_message
 from qgis_mcp.tools.base import BaseToolset, Context
 from qgis_mcp.validation import PostgreSQLConnectionParams
 
@@ -101,7 +101,8 @@ class ConnectionsToolset(BaseToolset):
             annotations=ToolAnnotations(readOnlyHint=True),
             description="List tables reachable through a saved connection. On providers with schemas "
             "(PostgreSQL), omit schema to get the schema list first, then pass one. Returns each table's "
-            "geometry column, CRS, primary key and kind.",
+            "geometry column, CRS, primary key and kind. Optional limit caps the number of tables returned "
+            "(defaults to the plugin maximum; pass -1 for the maximum).",
             structured_output=True,
         )
         async def list_connection_tables(
@@ -109,11 +110,19 @@ class ConnectionsToolset(BaseToolset):
             provider: str,
             connection: str,
             schema: str | None = None,
+            limit: int | None = None,
             instance: str | None = None,
         ) -> dict[str, Any]:
+            params: dict[str, Any] = {
+                "provider": provider,
+                "connection": connection,
+                "schema": schema,
+            }
+            if limit is not None:
+                params["limit"] = limit
             return await _send(
                 "list_connection_tables",
-                {"provider": provider, "connection": connection, "schema": schema},
+                params,
                 instance=instance,
             )
 
@@ -178,6 +187,7 @@ class ConnectionsToolset(BaseToolset):
             table: str,
             schema: str | None = None,
             overwrite: bool = False,
+            timeout: int | None = None,
             instance: str | None = None,
         ) -> dict:
             if overwrite and not await _confirm_destructive(
@@ -186,19 +196,31 @@ class ConnectionsToolset(BaseToolset):
             ):
                 return {"ok": False, "message": "Cancelled by user"}
             await ctx.info(f"Importing layer {layer_id} into {connection}.{table}")
+            params: dict[str, Any] = {
+                "layer_id": layer_id,
+                "provider": provider,
+                "connection": connection,
+                "table": table,
+                "schema": schema,
+                "overwrite": overwrite,
+            }
+            if timeout is None:
+                socket_timeout = timeout_long
+            else:
+                params["timeout"] = checked_timeout(timeout)
+                socket_timeout = int(timeout) + 5
             return await _send(
                 "import_layer_to_connection",
-                {
-                    "layer_id": layer_id,
-                    "provider": provider,
-                    "connection": connection,
-                    "table": table,
-                    "schema": schema,
-                    "overwrite": overwrite,
-                },
-                timeout=timeout_long,
+                params,
+                timeout=socket_timeout,
                 instance=instance,
             )
+
+    def _register_connection_sql_tools(self) -> None:
+        mcp = self.mcp
+        _send = self._send
+        _confirm_destructive = self._confirm_destructive
+        timeout_long = self.context.timeout_long
 
         @mcp.tool(
             title="Execute Connection SQL",
@@ -213,19 +235,32 @@ class ConnectionsToolset(BaseToolset):
             connection: str,
             sql: str,
             limit: int = 100,
+            timeout: int | None = None,
             instance: str | None = None,
         ) -> dict[str, Any]:
             if not await _confirm_destructive(
                 ctx, f"Run SQL on connection '{connection}'?\n\n{sql}"
             ):
                 return {"ok": False, "message": "Cancelled by user"}
+            params: dict[str, Any] = {
+                "provider": provider,
+                "connection": connection,
+                "sql": sql,
+                "limit": limit,
+            }
+            if timeout is None:
+                socket_timeout = timeout_long
+            else:
+                params["timeout"] = checked_timeout(timeout)
+                socket_timeout = int(timeout) + 5
             return await _send(
                 "execute_connection_sql",
-                {"provider": provider, "connection": connection, "sql": sql, "limit": limit},
-                timeout=timeout_long,
+                params,
+                timeout=socket_timeout,
                 instance=instance,
             )
 
     def register(self) -> None:
         self._register_connection_discovery_tools()
         self._register_connection_layer_and_sql_tools()
+        self._register_connection_sql_tools()

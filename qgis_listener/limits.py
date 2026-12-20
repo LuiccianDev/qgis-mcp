@@ -19,6 +19,7 @@ MAX_RENDER_PIXELS = 16_777_216  # 4096 x 4096
 # Print layout / atlas / grid bounds (export_layout, export_atlas, add_layout_grid, add_layout_*)
 MIN_LAYOUT_DPI = 10
 MAX_LAYOUT_DPI = 3000
+MAX_LAYOUT_EXPORT_PIXELS = 100_000_000  # 10,000 x 10,000
 MAX_ATLAS_PAGES = 200
 MIN_LAYOUT_COORD = -100_000.0
 MAX_LAYOUT_COORD = 100_000.0
@@ -35,10 +36,14 @@ MAX_3D_DPI = 600
 # Raster calculator output grid cap (raster_calculator)
 MAX_RASTER_CALC_PIXELS = 100_000_000  # 10,000 x 10,000
 
-# Layer pagination, message log, and undo stack caps
+# Layer pagination, algorithm pagination, message log, and undo stack caps
 MIN_LAYER_LIMIT = 1
 MAX_LAYER_LIMIT = 500
 MAX_LAYER_OFFSET = 100_000
+MIN_ALGORITHM_LIMIT = 1
+MAX_ALGORITHM_LIMIT = 500
+DEFAULT_ALGORITHM_LIMIT = 50
+MAX_ALGORITHM_OFFSET = 100_000
 MIN_MESSAGE_LOG_LIMIT = 1
 MAX_MESSAGE_LOG_LIMIT = 1000
 MIN_UNDO_STEPS = 1
@@ -62,6 +67,14 @@ MAX_RASTER_CLASSES = MAX_STYLE_CLASSES
 
 # Point list batch cap (sample_raster_values, transform_coordinates)
 MAX_POINTS_BATCH = 10_000
+
+# Checkpoint memory-layer snapshot caps (create_checkpoint, restore_checkpoint)
+MAX_CHECKPOINT_MEMORY_FEATURES = 100_000
+MAX_CHECKPOINT_TOTAL_FEATURES = 500_000
+CHECKPOINT_FEATURE_CHUNK_SIZE = 1000
+
+# Connection table listing cap (list_connection_tables)
+MAX_CONNECTION_TABLES = 500
 
 # Cooperative main-thread loop budgets (seconds)
 DEFAULT_LOOP_TIMEOUT = 25.0  # below the 30s default client socket timeout
@@ -222,3 +235,24 @@ def validate_raster_pixels(width, height):
             f"({MAX_RASTER_CALC_PIXELS:,} pixels)"
         )
     return w, h
+
+
+def validate_layout_export_pixels(
+    width_mm,
+    height_mm,
+    dpi,
+    max_pixels=MAX_LAYOUT_EXPORT_PIXELS,
+):
+    """Ensure a layout raster export's output pixel count stays within *max_pixels*."""
+    w_mm = validate_positive_finite(width_mm, "page width")
+    h_mm = validate_positive_finite(height_mm, "page height")
+    resolved_dpi = validate_positive_finite(dpi, "dpi")
+    width_px = math.ceil(w_mm / 25.4 * resolved_dpi)
+    height_px = math.ceil(h_mm / 25.4 * resolved_dpi)
+    pixels = width_px * height_px
+    if pixels > max_pixels:
+        raise CommandError(
+            f"Layout export size {width_px}x{height_px} ({pixels:,} pixels) exceeds maximum "
+            f"allowed ({max_pixels:,} pixels). Lower 'dpi' or reduce page size."
+        )
+    return width_px, height_px

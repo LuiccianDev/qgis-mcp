@@ -73,7 +73,13 @@ class CooperativeDeadline:
     prevents ``QCoreApplication.processEvents()`` from running a nested command.
     """
 
-    def __init__(self, operation, timeout=DEFAULT_LOOP_TIMEOUT, pump_interval=EVENT_PUMP_INTERVAL):
+    def __init__(
+        self,
+        operation,
+        timeout=DEFAULT_LOOP_TIMEOUT,
+        pump_interval=EVENT_PUMP_INTERVAL,
+        start=None,
+    ):
         self.operation = operation
         self.timeout = validate_finite_float(
             timeout, label="timeout", min_value=0.0, max_value=MAX_TIMEOUT, strict_min=True
@@ -85,9 +91,9 @@ class CooperativeDeadline:
             max_value=MAX_TIMEOUT,
             strict_min=True,
         )
-        start = time.monotonic()
-        self._deadline = start + self.timeout
-        self._last_pump = start
+        t0 = time.monotonic() if start is None else start
+        self._deadline = t0 + self.timeout
+        self._last_pump = t0
 
     def check(self):
         """Raise ``CommandError`` past the deadline; pump Qt events periodically."""
@@ -141,6 +147,11 @@ class _ResponsiveMixin:
             self._last_pump = now
             QCoreApplication.processEvents()
 
+    def remaining(self, now=None):
+        """Seconds remaining before the monotonic deadline (may be <= 0)."""
+        current = time.monotonic() if now is None else now
+        return self._deadline - current
+
     def setProgress(self, progress):
         self._tick()
         super().setProgress(progress)
@@ -177,9 +188,9 @@ class HandlerBase:
     _URI_USERINFO_RE = re.compile(r"(://[^/\s:@]*:)([^/\s?#]+)(@)")
 
     @staticmethod
-    def _make_deadline(operation, timeout=DEFAULT_LOOP_TIMEOUT):
+    def _make_deadline(operation, timeout=DEFAULT_LOOP_TIMEOUT, start=None):
         """Create a cooperative main-thread deadline for *operation*."""
-        return CooperativeDeadline(operation, timeout=timeout)
+        return CooperativeDeadline(operation, timeout=timeout, start=start)
 
     @classmethod
     def _redact_uri(cls, uri):

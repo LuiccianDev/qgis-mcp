@@ -629,8 +629,8 @@ async def test_get_3d_screenshot_camera_params(mock_connection):
     # camera overrides are forwarded only when provided
     mock_connection.send_command.assert_called_once_with(
         "get_3d_screenshot",
-        {"view_index": 1, "dpi": 120, "pitch": 45, "distance": 2000, "heading": 30},
-        timeout=30,
+        {"view_index": 1, "dpi": 120, "pitch": 45.0, "distance": 2000.0, "heading": 30.0},
+        timeout=60,
     )
 
 
@@ -896,11 +896,41 @@ async def test_run_model_defaults_empty_parameters(mock_connection):
 
 @pytest.mark.asyncio
 async def test_list_processing_models(mock_connection):
-    mock_connection.returns({"models": [{"id": "model:a"}], "count": 1})
+    mock_connection.returns(
+        {"models": [{"id": "model:a"}], "count": 1, "total_count": 1, "offset": 0, "limit": 50}
+    )
 
     result = await srv.list_processing_models(make_ctx())
     assert result["count"] == 1
-    mock_connection.send_command.assert_called_once_with("list_processing_models", None, timeout=30)
+    mock_connection.send_command.assert_called_once_with(
+        "list_processing_models", {"limit": 50, "offset": 0}, timeout=30
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_processing_algorithms_forwards_pagination(mock_connection):
+    mock_connection.returns(
+        {"algorithms": [], "count": 0, "total_count": 0, "offset": 10, "limit": 25}
+    )
+
+    await srv.list_processing_algorithms(
+        make_ctx(), search="buffer", provider="native", limit=25, offset=10
+    )
+    mock_connection.send_command.assert_called_once_with(
+        "list_processing_algorithms",
+        {"limit": 25, "offset": 10, "search": "buffer", "provider": "native"},
+        timeout=30,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs", [{"limit": 0}, {"limit": 501}, {"offset": -1}])
+async def test_list_processing_tools_reject_invalid_pagination(mock_connection, kwargs):
+    with pytest.raises(ToolError):
+        await srv.list_processing_algorithms(make_ctx(), **kwargs)
+    with pytest.raises(ToolError):
+        await srv.list_processing_models(make_ctx(), **kwargs)
+    mock_connection.send_command.assert_not_called()
 
 
 @pytest.mark.asyncio
