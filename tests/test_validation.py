@@ -511,6 +511,7 @@ class TestSettingKeyParams:
             "locale/userLocale",
             "layout/author_name",
             "qgis/digitizing/default_snap_mode",
+            "qgis/connections-wms/corp/referer",
         ],
     )
     def test_benign_keys_accepted(self, key):
@@ -526,6 +527,14 @@ class TestSettingKeyParams:
             r"PostgreSQL\connections\demo\password",
             "qgis/connections-wms/demo/password",
             "qgis/connections-wms/demo/username",
+            "qgis/connections-wms/corp/http-header/authorization",
+            "qgis/connections-xyz/tiles/http-header/cookie",
+            "qgis/connections-wfs/corp/http-header/proxy-authorization",
+            "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+            "qgis/connections-wms/corp/http-header/x-custom-auth",
+            "qgis/connections-wms/corp/http-headers/x-custom-header",
+            "qgis/connections-wms/corp/HTTP-Header/Authorization",
+            r"qgis\connections-wms\corp\HTTP-Header\X-Custom-Auth",
             "proxy/proxyPassword",
             "/proxy/proxyPassword",
             "proxy/proxyUser",
@@ -553,11 +562,19 @@ class TestSettingKeyParams:
             validate_params(SettingKeyParams, key=key)
 
     def test_batch_command_item_rejects_sensitive_setting_key(self):
-        with pytest.raises(ValidationError):
-            BatchCommandItem(
-                type="get_setting",
-                params={"key": "proxy/proxyPassword"},
-            )
+        for key in (
+            "proxy/proxyPassword",
+            "qgis/connections-wms/corp/http-header/authorization",
+            "qgis/connections-xyz/tiles/http-header/cookie",
+            "qgis/connections-wfs/corp/http-header/proxy-authorization",
+            "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+            "qgis/connections-wms/corp/http-header/x-custom-auth",
+        ):
+            with pytest.raises(ValidationError):
+                BatchCommandItem(
+                    type="get_setting",
+                    params={"key": key},
+                )
         ok = BatchCommandItem(
             type="get_setting",
             params={"key": "qgis/sketching/sketching_enabled"},
@@ -802,9 +819,16 @@ class TestLocalLayerPathValidation:
             "/tmp/roads.gpkg",
             "/data/roads.gpkg|layername=streets",
             r"C:\data\roads.gpkg",
+            "C:/data/roads.gpkg",
             "/data/mosaic.vrt",
+            "file:///tmp/roads.csv",
             "file:///tmp/points.csv?delimiter=,&xField=x&yField=y",
+            "file://localhost/tmp/roads.csv",
+            "file://LOCALHOST/tmp/roads.csv",
+            "Point?crs=epsg:4326",
             "Point?crs=epsg:4326&field=id:integer",
+            "GPKG:/path/to/file.gpkg:layer_name",
+            'NETCDF:"/path/file.nc":band',
         ],
     )
     def test_valid_local_paths_accepted(self, good_path):
@@ -835,6 +859,30 @@ class TestLocalLayerPathValidation:
             r"\\192.0.2.1\share\probe.gpkg",
             "//192.0.2.1/share/probe.gpkg",
             "&#47;&#47;192.0.2.1/share/probe.gpkg",
+            r"\/marker.invalid\share\probe.gpkg",
+            r"/\marker.invalid/share/probe.gpkg",
+            "%5C%2Fmarker.invalid%5Cshare%5Cprobe.gpkg",
+            "/vsis3?bucket=marker-bucket&key=probe.tif",
+            "/vsigs?bucket=marker&key=a.tif",
+            "/vsizip//vsis3?bucket=marker&key=a.zip/layer.shp",
+            "/vsicurl_streaming?url=https://example.invalid/a.tif",
+            "%2Fvsis3%3Fbucket=marker-bucket&key=probe.tif",
+            "&#47;vsis3&#63;bucket=marker&amp;key=a.tif",
+            "file://marker.invalid/share/probe.csv",
+            "FILE://marker.invalid/share/probe.csv",
+            "file:////marker.invalid/share/probe.csv",
+            "file:%2F%2Fmarker.invalid/share/probe.csv",
+            r"file:\\marker.invalid\share\probe.csv",
+            "https://example.invalid/roads.geojson",
+            "postgresql:host=marker.invalid dbname=probe",
+            "wmts:url=https://example.invalid/wmts",
+            "odbc:DSN=marker",
+            "ogcapi:https://example.invalid/ogc",
+            "xyz:https://example.invalid/{z}/{x}/{y}.png",
+            "mongodb:mongodb://marker.invalid/db",
+            "mongodbv3:mongodb://marker.invalid/db",
+            "dods:https://example.invalid/dods",
+            "postgresql%3Ahost=marker.invalid dbname=probe",
         ],
     )
     def test_inline_xml_unc_and_invalid_paths_rejected(self, bad_path):

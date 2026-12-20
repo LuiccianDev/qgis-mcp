@@ -128,13 +128,18 @@ class HandlerBase:
 
     _URI_SECRET_RE = re.compile(
         r"(?:\b|(?<=%26)|(?<=%3f))"
-        r"(sslpassword|password|pass|pwd|token|access_token|apikey|api_key|secret)="
+        r"("
+        r"(?:[a-z0-9_-]*(?:sslpassword|password|passwd|pwd|secret|token|apikey|api_key|api-key))"
+        r"|(?:(?:[a-z0-9_-]*[_-])?pass)"
+        r")"
+        r"(=|%3d)"
         r"('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|(?:(?!%26)[^\s&#'\"])*)",
         re.IGNORECASE,
     )
     _URI_AUTH_HEADER_RE = re.compile(
         r"(?:\b|(?<=%26)|(?<=%3f))"
-        r"(http-header(?::|%3a)authorization)="
+        r"(http-header(?::|%3a)[a-z0-9_-]*(?:auth|cookie|token|secret|key)[a-z0-9_-]*)"
+        r"(=|%3d)"
         r"('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|(?:(?:Bearer|Basic)\s+)?(?:(?!%26)[^\s&#'\"])*)",
         re.IGNORECASE,
     )
@@ -147,8 +152,11 @@ class HandlerBase:
 
     @classmethod
     def _redact_uri(cls, uri):
-        redacted = cls._URI_SECRET_RE.sub(r"\1=***", uri or "")
-        redacted = cls._URI_AUTH_HEADER_RE.sub(r"\1=***", redacted)
+        if uri is None:
+            return ""
+        text = uri if isinstance(uri, str) else str(uri)
+        redacted = cls._URI_AUTH_HEADER_RE.sub(r"\1\2***", text)
+        redacted = cls._URI_SECRET_RE.sub(r"\1\2***", redacted)
         return cls._URI_USERINFO_RE.sub(r"\1***\3", redacted)
 
     @staticmethod

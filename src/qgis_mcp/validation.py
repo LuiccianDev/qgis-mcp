@@ -7,7 +7,7 @@ catching invalid inputs early with clear ToolError messages.
 import html
 import re
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -260,8 +260,32 @@ def _validate_local_provider(v: str, allowed: frozenset[str], kind: str) -> str:
     return normalized
 
 
+_LOCAL_URI_SCHEME_RE = re.compile(r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE)
+_LOCAL_REMOTE_VSI_RE = re.compile(
+    r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|\?|$)",
+    re.IGNORECASE,
+)
+_LOCAL_REMOTE_DRIVER_PREFIX_RE = re.compile(
+    r"^\s*(?:pg|postgresql|wfs|wms|wmts|wcs|ogcapi|oapif|xyz|oci|mysql|mssql|mssqlspatial|"
+    r"odbc|mongodb|mongodbv3|dods|elastic|couchdb|cloudant|carto|cartodb|amigocloud|"
+    r"plscenes|sosi|esrijson|eeda|ngw|stacit|stacta|http|https|ftp|ftps|sftp)\s*:",
+    re.IGNORECASE,
+)
+
+
+def _validate_local_uri_schemes(normalized: str) -> None:
+    """Reject non-file URI schemes and remote file:// authorities or UNC paths."""
+    for match in _LOCAL_URI_SCHEME_RE.finditer(normalized):
+        scheme = match.group(1)
+        if scheme.lower() != "file":
+            raise ValueError(f"Remote URI scheme '{scheme}://' is not allowed for local layers")
+        parsed = urlsplit(normalized[match.start(1) :])
+        if (parsed.netloc and parsed.netloc.lower() != "localhost") or parsed.path.startswith("//"):
+            raise ValueError("Remote file:// URIs are not allowed for local layers")
+
+
 def _validate_local_layer_path(v: str | None) -> str | None:
-    """Validate a local layer path, rejecting empty, control-char, inline XML, and UNC values."""
+    """Validate a local layer path, rejecting control chars, XML, UNC, and remote sources."""
     if v is None:
         return None
     if re.search(r"[\x00-\x1f]", v):
@@ -273,8 +297,14 @@ def _validate_local_layer_path(v: str | None) -> str | None:
         cand_stripped = current.strip()
         if cand_stripped.startswith("<"):
             raise ValueError("Inline XML layer definitions are not allowed for local layers")
-        if cand_stripped.startswith(("\\\\", "//")):
+        cand_normalized = cand_stripped.replace("\\", "/")
+        if cand_normalized.startswith("//"):
             raise ValueError("UNC or network share paths are not allowed for local layers")
+        _validate_local_uri_schemes(cand_normalized)
+        if _LOCAL_REMOTE_VSI_RE.search(cand_normalized) or _LOCAL_REMOTE_DRIVER_PREFIX_RE.match(
+            cand_stripped
+        ):
+            raise ValueError("Remote data sources are not allowed for local layers")
         decoded = html.unescape(unquote(current))
         if decoded == current:
             break
@@ -411,6 +441,8 @@ _SENSITIVE_SETTING_SUBSTRINGS = (
     "private_key",
     "privatekey",
     "private-key",
+    "authorization",
+    "cookie",
 )
 
 _SENSITIVE_SETTING_SEGMENTS = frozenset(
@@ -427,6 +459,8 @@ _CONNECTION_CREDENTIAL_SEGMENTS = frozenset(
         "user",
         "password",
         "authcfg",
+        "http-header",
+        "http-headers",
     }
 )
 

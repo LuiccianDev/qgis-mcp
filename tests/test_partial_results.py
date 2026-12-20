@@ -117,6 +117,51 @@ def test_message_log_refuses_an_unknown_level(log_server, CommandError):  # noqa
         log_server.get_message_log(level="error")
 
 
+def test_message_log_redacts_captured_credentials(server):  # noqa: F811
+    server._message_log = []
+    server._capture_message(
+        "Failed: password=CANARY_LOG_PASSWORD api_key=CANARY_LOG_API_KEY "
+        "client_secret=CANARY_CLIENT_SECRET api_key%3DCANARY_PERCENT_EQ "
+        "http-header:cookie=CANARY_COOKIE http-header:x-api-key=CANARY_X_API_KEY "
+        "http-header:proxy-authorization=Basic%20CANARY_PROXY_AUTH bypass=true",
+        "WMS",
+        1,
+    )
+
+    stored = server._message_log[0]["message"]
+    returned = server.get_message_log()["messages"][0]["message"]
+    for text in (stored, returned):
+        for canary in (
+            "CANARY_LOG_PASSWORD",
+            "CANARY_LOG_API_KEY",
+            "CANARY_CLIENT_SECRET",
+            "CANARY_PERCENT_EQ",
+            "CANARY_COOKIE",
+            "CANARY_X_API_KEY",
+            "CANARY_PROXY_AUTH",
+        ):
+            assert canary not in text
+        assert "password=***" in text
+        assert "api_key=***" in text
+        assert "client_secret=***" in text
+        assert "api_key%3D***" in text
+        assert "http-header:cookie=***" in text
+        assert "http-header:x-api-key=***" in text
+        assert "http-header:proxy-authorization=***" in text
+        assert "bypass=true" in text
+
+
+def test_message_log_redacts_preexisting_entries_and_handles_non_strings(server):  # noqa: F811
+    server._message_log = [
+        {"level": "warning", "tag": "WMS", "message": "refresh_token=CANARY_RAW_ENTRY"}
+    ]
+    server._capture_message(None, "WMS", 0)
+    server._capture_message(404, "WMS", 1)
+
+    messages = [entry["message"] for entry in server.get_message_log()["messages"]]
+    assert messages == ["404", "", "refresh_token=***"]
+
+
 @pytest.mark.parametrize(("n", "truncated"), [(12, True), (10, False)])
 def test_project_info_flags_the_ten_layer_cap(server, project, n, truncated):  # noqa: F811
     project.mapLayers.return_value = {f"l{i}": MagicMock() for i in range(n)}
