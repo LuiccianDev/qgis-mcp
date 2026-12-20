@@ -16,7 +16,6 @@ from qgis.core import (
     QgsExpression,
     QgsExpressionContext,
     QgsExpressionContextUtils,
-    QgsExpressionNodeFunction,
     QgsFeature,
     QgsFeatureRequest,
     QgsGeometry,
@@ -60,58 +59,8 @@ from ..limits import (
 )
 from ..registry import command
 
-# Child accessors of each QgsExpressionNode kind; PyQGIS has no findNodes().
-_SINGLE_CHILDREN = (
-    "opLeft",
-    "opRight",
-    "operand",
-    "node",
-    "lowerBound",
-    "higherBound",
-    "container",
-    "index",
-    "elseExp",
-)
-
-
-def _function_calls(node):
-    """Every function node in the expression tree under *node*."""
-    if isinstance(node, QgsExpressionNodeFunction):
-        yield node
-    kids = [getattr(node, name)() for name in _SINGLE_CHILDREN if hasattr(node, name)]
-    for name in ("args", "list"):
-        node_list = getattr(node, name)() if hasattr(node, name) else None
-        if node_list is not None:
-            kids.extend(node_list.list())
-    for when_then in node.conditions() if hasattr(node, "conditions") else ():
-        kids.extend((when_then.whenExp(), when_then.thenExp()))
-    for kid in kids:
-        if kid is not None:
-            yield from _function_calls(kid)
-
-
-def _measures_geometry(expression):
-    """Whether *expression* calls area(), perimeter() or length() on a geometry.
-
-    length() is also the string length: length("name") counts characters, so
-    it only counts when its argument involves a geometry.
-    """
-    # The expression owns its node tree: keep it alive for the walk, or the
-    # nodes are freed under it (a native crash on QGIS 4).
-    parsed = QgsExpression(expression)
-    root = parsed.rootNode()
-    if root is None:
-        return False
-    functions = QgsExpression.Functions()
-    for call in _function_calls(root):
-        name = functions[call.fnIndex()].name()
-        if name in ("area", "perimeter"):
-            return True
-        if name == "length":
-            args = call.args().list() if call.args() is not None else []
-            if args and args[0].needsGeometry():
-                return True
-    return False
+# Optional module-level hook for unit tests overriding geometry-measurement checks.
+_measures_geometry = None
 
 
 _FIELD_TYPE_MAP = {name: name for name in FIELD_TYPE_NAMES}
@@ -787,8 +736,30 @@ class FeatureHandlers:
         )
         return {"ok": True, "old_name": old_name, "new_name": new_name}
 
-    @staticmethod
-    def _measurement_metadata(layer, expression):
+    def _measures_geometry(self, expression):
+        """Whether *expression* calls area(), perimeter() or length() on a geometry.
+
+        length() is also the string length: length("name") counts characters, so
+        it only counts when its argument involves a geometry.
+        """
+        # The expression owns its node tree: keep it alive for the walk, or the
+        # nodes are freed under it (a native crash on QGIS 4).
+        parsed = QgsExpression(expression)
+        root = parsed.rootNode()
+        if root is None:
+            return False
+        functions = QgsExpression.Functions()
+        for call in self._function_calls(root):
+            name = functions[call.fnIndex()].name()
+            if name in ("area", "perimeter"):
+                return True
+            if name == "length":
+                args = call.args().list() if call.args() is not None else []
+                if args and args[0].needsGeometry():
+                    return True
+        return False
+
+    def _measurement_metadata(self, layer, expression):
         """Describe units/ellipsoid for geometry measurement expressions."""
         measurement = {}
         if re.search(r"\$(area|length|perimeter)\b", expression):
@@ -800,7 +771,12 @@ class FeatureHandlers:
                 area_units=QgsUnitTypes.encodeUnit(project.areaUnits()),
                 distance_units=QgsUnitTypes.encodeUnit(project.distanceUnits()),
             )
-        if _measures_geometry(expression):
+        measures = (
+            _measures_geometry(expression)
+            if _measures_geometry is not None
+            else self._measures_geometry(expression)
+        )
+        if measures:
             # The function forms are planimetric in the geometry's CRS (the
             # layer's for $geometry): square degrees on a geographic layer.
             measurement["planimetric_units"] = QgsUnitTypes.encodeUnit(layer.crs().mapUnits())
@@ -991,6 +967,8 @@ class FeatureHandlers:
         }
         if expr.hasParserError():
             result["error"] = expr.parserErrorString()
+        else:
+            self._check_safe_expression(expr)
 
         if layer_id:
             # Skipping an unknown layer dropped the column check and said valid.
@@ -1009,6 +987,9 @@ class FeatureHandlers:
         """Evaluate a standalone QGIS expression to a scalar value."""
         self._require_str(expression, "expression")
         exp = QgsExpression(expression)
+        if exp.hasParserError():
+            raise CommandError(f"Parser error: {exp.parserErrorString()}")
+        self._check_safe_expression(exp)
         context = QgsExpressionContext()
         context.appendScope(QgsExpressionContextUtils.globalScope())
         context.appendScope(QgsExpressionContextUtils.projectScope(QgsProject.instance()))

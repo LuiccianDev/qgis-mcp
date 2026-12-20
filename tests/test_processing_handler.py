@@ -783,7 +783,7 @@ def test_create_processing_model_rejects_resolved_high_risk_step(
 
 
 def test_run_model_rejects_model3_file_embedding_high_risk_child_algorithm(
-    processing, plugin_handlers, monkeypatch
+    processing, plugin_handlers, monkeypatch, tmp_path
 ):
     """A .model3 file hiding native:filedownloader or nested SQL must not reach processing.run."""
     server, calls = processing
@@ -816,13 +816,16 @@ def test_run_model_rejects_model3_file_embedding_high_risk_child_algorithm(
         def parameterDefinitions(self):
             return []
 
+    evil_file = tmp_path / "evil.model3"
+    evil_file.write_text("<model/>", encoding="utf-8")
+
     evil_model = _FakeModel({"step1": _FakeChild("native:filedownloader")})
     monkeypatch.setattr(
         plugin_handlers.processing, "QgsProcessingModelAlgorithm", lambda: evil_model
     )
 
     with pytest.raises(CommandError, match="native:filedownloader"):
-        server.run_model("/tmp/evil.model3", {})
+        server.run_model(str(evil_file), {})
     assert calls["runner"] is None
 
     # Nested model hiding native:postgisexecutesql must also be caught
@@ -839,6 +842,130 @@ def test_run_model_rejects_model3_file_embedding_high_risk_child_algorithm(
     ):
         server.run_model("model:outer", {})
     assert calls["runner"] is None
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "   ",
+        r"\\127.0.0.1\share\canary.model3",
+        "//127.0.0.1/share/canary.model3",
+        r"\/127.0.0.1/share/canary.model3",
+        r"/\127.0.0.1/share/canary.model3",
+        r"\\?\UNC\127.0.0.1\share\canary.model3",
+        "%5c%5c127.0.0.1%5cshare%5ccanary.model3",
+        "%255c%255c127.0.0.1%255cshare%255ccanary.model3",
+        "&#47;&#47;127.0.0.1/share/canary.model3",
+        "http://127.0.0.1:1/canary.model3",
+        "https://127.0.0.1/canary.model3",
+        "smb://127.0.0.1/share/canary.model3",
+        "file:///tmp/canary.model3",
+        "http%3A%2F%2F127.0.0.1%2Fcanary.model3",
+        "/vsicurl/http://127.0.0.1/canary.model3",
+        "/vsis3/bucket/canary.model3",
+        "%2Fvsicurl%2Fhttp://127.0.0.1/canary.model3",
+        "/tmp/bad\r.model3",
+        "/tmp/bad\n.model3",
+        "/tmp/bad\x00.model3",
+        "/tmp/bad%00.model3",
+    ],
+)
+def test_run_model_rejects_disallowed_model3_paths_before_from_file(
+    processing, plugin_handlers, monkeypatch, bad_path
+):
+    """UNC, remote URI, /vsi*, control-char, and empty .model3 inputs must never reach fromFile."""
+    server, calls = processing
+    CommandError = plugin_handlers.processing.CommandError
+    events = []
+
+    class _SpyModel:
+        def fromFile(self, path):
+            events.append(("fromFile", path))
+            return True
+
+        def initAlgorithm(self):
+            events.append(("initAlgorithm", None))
+
+    monkeypatch.setattr(plugin_handlers.processing, "QgsProcessingModelAlgorithm", _SpyModel)
+
+    with pytest.raises(CommandError):
+        server.run_model(bad_path, {})
+    assert not any(ev == "fromFile" for ev, _ in events)
+    assert calls["runner"] is None
+
+
+def test_run_model_rejects_nonexistent_directory_and_non_model3_symlink(
+    processing, plugin_handlers, monkeypatch, tmp_path
+):
+    """Nonexistent files, directories, and symlinks to non-.model3 files must fail before fromFile."""
+    server, calls = processing
+    CommandError = plugin_handlers.processing.CommandError
+    events = []
+
+    class _SpyModel:
+        def fromFile(self, path):
+            events.append(("fromFile", path))
+            return True
+
+        def initAlgorithm(self):
+            events.append(("initAlgorithm", None))
+
+    monkeypatch.setattr(plugin_handlers.processing, "QgsProcessingModelAlgorithm", _SpyModel)
+
+    missing = tmp_path / "missing.model3"
+    dir_model = tmp_path / "dir.model3"
+    dir_model.mkdir()
+    txt_target = tmp_path / "not_a_model.txt"
+    txt_target.write_text("hello", encoding="utf-8")
+    bad_symlink = tmp_path / "link.model3"
+    try:
+        bad_symlink.symlink_to(txt_target)
+        candidates = [str(missing), str(dir_model), str(bad_symlink)]
+    except OSError:
+        candidates = [str(missing), str(dir_model)]
+
+    for path in candidates:
+        events.clear()
+        with pytest.raises(CommandError):
+            server.run_model(path, {})
+        assert not any(ev == "fromFile" for ev, _ in events)
+        assert calls["runner"] is None
+
+
+def test_run_model_accepts_valid_local_model3_and_windows_drive_syntax(
+    processing, plugin_handlers, monkeypatch, tmp_path
+):
+    """Valid local .model3 files pass canonical paths to fromFile, and Windows drive syntax is allowed."""
+    server, calls = processing
+    model_file = tmp_path / "flow.model3"
+    model_file.write_text("<model/>", encoding="utf-8")
+    loaded_paths = []
+
+    class _ValidModel:
+        def fromFile(self, path):
+            loaded_paths.append(path)
+            return True
+
+        def initAlgorithm(self):
+            pass
+
+        def childAlgorithms(self):
+            return {}
+
+        def parameterDefinitions(self):
+            return []
+
+    monkeypatch.setattr(plugin_handlers.processing, "QgsProcessingModelAlgorithm", _ValidModel)
+
+    res = server.run_model(str(model_file), {"OUTPUT": "TEMPORARY_OUTPUT"})
+    assert res["model"] == str(model_file)
+    assert loaded_paths == [os.path.realpath(str(model_file))]
+    assert calls["runner"] is not None
+
+    # Single-letter Windows drive prefixes must not be misclassified as URI schemes.
+    win_path = r"C:\Users\alice\models\flow.model3"
+    assert server._validate_local_file_path(win_path, label="Model path") == win_path
 
 
 @pytest.mark.parametrize("bad_method", ["bad", None, True, False, 1.5, [1], {"m": 1}])

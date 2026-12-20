@@ -4,6 +4,7 @@ Mixed into ``QgisMCPServer`` last, so the domain mixins can rely on these
 without importing each other.
 """
 
+import html
 import ipaddress
 import math
 import os
@@ -11,13 +12,14 @@ import re
 import socket
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsExpression,
     QgsExpressionContext,
     QgsExpressionContextUtils,
+    QgsExpressionNodeFunction,
     QgsFeedback,
     QgsProject,
 )
@@ -32,6 +34,35 @@ from ..limits import (
     EVENT_PUMP_INTERVAL,
     MAX_TIMEOUT,
     validate_finite_float,
+)
+
+# Built-in QGIS expression functions that expose process environment secrets,
+# perform dynamic expression evaluation, or probe the local filesystem.
+_BLOCKED_EXPRESSION_FUNCTIONS = frozenset(
+    {
+        "env",
+        "eval",
+        "eval_template",
+        "file_exists",
+        "file_size",
+        "is_file",
+        "is_directory",
+        "file_is_readable",
+        "file_is_writable",
+    }
+)
+
+# Child accessors of each QgsExpressionNode kind; PyQGIS has no findNodes().
+_EXPRESSION_SINGLE_CHILDREN = (
+    "opLeft",
+    "opRight",
+    "operand",
+    "node",
+    "lowerBound",
+    "higherBound",
+    "container",
+    "index",
+    "elseExp",
 )
 
 
@@ -181,7 +212,12 @@ class HandlerBase:
         if mapped is not None:
             candidates.append(mapped)
         for addr in candidates:
-            if addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+            if (
+                addr.is_link_local
+                or addr.is_multicast
+                or addr.is_unspecified
+                or (addr.is_reserved and not addr.is_loopback)
+            ):
                 raise CommandError(f"{label} target address is not allowed: {ip}")
             if not allow_local and (addr.is_loopback or addr.is_private):
                 raise CommandError(
@@ -319,27 +355,146 @@ class HandlerBase:
         if resolved_hosts is not None:
             resolved_hosts.add(key)
 
-    @staticmethod
-    def _validate_local_picture_path(path):
+    @classmethod
+    def _validate_host(cls, host, port, label="PostgreSQL host"):
+        """Validate a network host (or libpq comma-separated host list) against SSRF targets."""
+        if not isinstance(host, str) or not host.strip():
+            raise CommandError(f"Invalid {label}")
+        parts = [part.strip() for part in host.split(",")]
+        if any(not part for part in parts):
+            raise CommandError(f"Invalid {label}: {host}")
+
+        allow_local = allow_local_urls()
+        resolved_hosts = set()
+        deadline = time.monotonic() + cls._DNS_TOTAL_BUDGET
+        for raw_part in parts:
+            if raw_part.startswith("[") or raw_part.endswith("]"):
+                if not (raw_part.startswith("[") and raw_part.endswith("]")):
+                    raise CommandError(f"Invalid {label}: {host}")
+                candidate = raw_part[1:-1]
+            else:
+                candidate = raw_part
+            if not candidate:
+                raise CommandError(f"Invalid {label}: {host}")
+
+            bare_host = candidate.split("%", 1)[0]
+            try:
+                ip = ipaddress.ip_address(bare_host)
+            except ValueError:
+                ip = None
+
+            if ip is not None:
+                cls._check_ip_address(ip, allow_local, label)
+                continue
+
+            key = (candidate.lower(), port)
+            if key in resolved_hosts:
+                continue
+            if len(resolved_hosts) >= cls._DNS_MAX_DISTINCT_HOSTS:
+                raise CommandError(
+                    f"Too many distinct hostnames to resolve in {label} "
+                    f"(max {cls._DNS_MAX_DISTINCT_HOSTS})"
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CommandError(f"DNS validation budget exceeded for {label}")
+            timeout = min(cls._DNS_TIMEOUT, remaining)
+            infos = cls._resolve_host_bounded(candidate, port, label=label, timeout=timeout)
+            for info in infos:
+                resolved_host = info[4][0].split("%", 1)[0]
+                cls._check_ip_address(ipaddress.ip_address(resolved_host), allow_local, label)
+            resolved_hosts.add(key)
+
+    _MAX_UNQUOTE_PASSES = 5
+    _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f]")
+    _AUTHCFG_RE = re.compile(r"(?:^|[^a-z0-9_])authcfg\s*=", re.IGNORECASE)
+    _LOCAL_URI_SCHEME_RE = re.compile(r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE)
+    _REMOTE_VSI_RE = re.compile(
+        r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|\?|$)",
+        re.IGNORECASE,
+    )
+    _REMOTE_DRIVER_PREFIX_RE = re.compile(
+        r"^\s*(?:pg|postgresql|wfs|wms|wmts|wcs|ogcapi|oapif|xyz|oci|mysql|mssql|mssqlspatial|"
+        r"odbc|mongodb|mongodbv3|dods|elastic|couchdb|cloudant|carto|cartodb|amigocloud|"
+        r"plscenes|sosi|esrijson|eeda|ngw|stacit|stacta|http|https|ftp|ftps|sftp)\s*:",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _iter_unquoted_path(cls, value):
+        """Yield *value* and up to ``_MAX_UNQUOTE_PASSES`` percent/entity-decoded forms."""
+        current = value
+        yield current
+        for _ in range(cls._MAX_UNQUOTE_PASSES):
+            decoded = html.unescape(unquote(current))
+            if decoded == current:
+                break
+            current = decoded
+            yield current
+
+    @classmethod
+    def _validate_local_file_path(
+        cls,
+        path,
+        label="File path",
+        *,
+        check_vsi=True,
+        check_authcfg=False,
+        check_inline_xml=False,
+        check_remote_drivers=False,
+    ):
+        """Require a local filesystem path, rejecting control chars, UNC, URIs, and optional traps."""
+        if not isinstance(path, str) or not path.strip():
+            raise CommandError(f"Invalid {label.lower()}")
+        if cls._CONTROL_CHAR_RE.search(path):
+            raise CommandError(f"{label} must not contain control characters")
+        for candidate in cls._iter_unquoted_path(path):
+            if cls._CONTROL_CHAR_RE.search(candidate):
+                raise CommandError(f"{label} must not contain control characters")
+            if check_authcfg and cls._AUTHCFG_RE.search(candidate):
+                raise CommandError(f"{label} must not inject authcfg provider parameters")
+            stripped = candidate.strip()
+            if check_inline_xml and stripped.startswith("<"):
+                raise CommandError(f"Inline XML is not allowed for {label.lower()}")
+            normalized = stripped.replace("\\", "/")
+            if normalized.startswith("//"):
+                raise CommandError(
+                    f"{label} must be a local file path, not a UNC or network share path"
+                )
+            if check_vsi and (
+                normalized.lower().startswith("/vsi") or cls._REMOTE_VSI_RE.search(normalized)
+            ):
+                raise CommandError(
+                    f"{label} must be a local file path, not a GDAL /vsi* virtual path"
+                )
+            if check_remote_drivers and cls._REMOTE_DRIVER_PREFIX_RE.match(candidate):
+                raise CommandError(f"Remote driver prefixes are not allowed for {label.lower()}")
+            parsed = urlsplit(normalized)
+            # Single-letter schemes without netloc are Windows drive prefixes (e.g. C:\map.pdf).
+            if (
+                len(parsed.scheme) > 1
+                or (not parsed.scheme and parsed.netloc)
+                or any(len(scheme) > 1 for scheme in cls._LOCAL_URI_SCHEME_RE.findall(candidate))
+            ):
+                raise CommandError(f"{label} must be a local file path, not a remote URL or URI")
+        return path.strip()
+
+    @classmethod
+    def _validate_local_output_path(cls, path, label="Output path"):
+        """Strict local-only output path guard for file-writing handlers."""
+        return cls._validate_local_file_path(
+            path,
+            label=label,
+            check_vsi=True,
+            check_authcfg=True,
+            check_inline_xml=True,
+            check_remote_drivers=True,
+        )
+
+    @classmethod
+    def _validate_local_picture_path(cls, path):
         """Require a local filesystem path for layout pictures, rejecting URLs and UNC paths."""
-        if (
-            not isinstance(path, str)
-            or not path.strip()
-            or any(c in path for c in ("\r", "\n", "\x00"))
-        ):
-            raise CommandError("Invalid picture path")
-        stripped = path.strip()
-        normalized = stripped.replace("\\", "/")
-        if normalized.startswith("//"):
-            raise CommandError(
-                "Layout picture path must be a local file path, not a remote URL or URI"
-            )
-        parsed = urlsplit(normalized)
-        # Single-letter schemes are Windows drive prefixes (e.g. C:\logo.svg).
-        if len(parsed.scheme) > 1 or (not parsed.scheme and parsed.netloc):
-            raise CommandError(
-                "Layout picture path must be a local file path, not a remote URL or URI"
-            )
+        cls._validate_local_file_path(path, label="Layout picture path")
 
     @classmethod
     def _read_project(cls, path):
@@ -617,8 +772,61 @@ class HandlerBase:
                 tree_view.refreshLayerSymbology(layer.id())
 
     @classmethod
+    def _function_calls(cls, node):
+        """Yield every ``QgsExpressionNodeFunction`` in the expression tree under *node*."""
+        if isinstance(node, QgsExpressionNodeFunction):
+            yield node
+        kids = [
+            getattr(node, name)() for name in _EXPRESSION_SINGLE_CHILDREN if hasattr(node, name)
+        ]
+        for name in ("args", "list"):
+            node_list = getattr(node, name)() if hasattr(node, name) else None
+            if node_list is not None:
+                kids.extend(node_list.list() or ())
+        conditions = node.conditions() if hasattr(node, "conditions") else None
+        for when_then in conditions or ():
+            kids.extend((when_then.whenExp(), when_then.thenExp()))
+        for kid in kids:
+            if kid is not None:
+                yield from cls._function_calls(kid)
+
+    @classmethod
+    def _check_safe_expression(cls, expr):
+        """Raise ``CommandError`` if *expr* cannot be parsed safely or calls a blocked function.
+
+        Keeps *expr* alive for the duration of the AST walk so QGIS 4 does not
+        free the underlying ``QgsExpressionNode`` tree under it.
+        """
+        if expr is None or expr.hasParserError():
+            err = expr.parserErrorString() if expr is not None else "missing expression"
+            raise CommandError(f"Expression parse error: {err}")
+        root = expr.rootNode()
+        if root is None:
+            raise CommandError("Expression AST could not be parsed safely")
+        functions = None
+        for call in cls._function_calls(root):
+            if functions is None:
+                expr_cls = type(expr)
+                functions = (
+                    expr_cls.Functions()
+                    if hasattr(expr_cls, "Functions")
+                    else QgsExpression.Functions()
+                )
+            fn_index = call.fnIndex()
+            if not isinstance(fn_index, int) or fn_index < 0:
+                raise CommandError("Expression AST could not be validated safely")
+            try:
+                fn_name = functions[fn_index].name()
+            except (IndexError, TypeError, AttributeError):
+                raise CommandError("Expression AST could not be validated safely") from None
+            if not isinstance(fn_name, str):
+                raise CommandError("Expression AST could not be validated safely")
+            if fn_name.lower() in _BLOCKED_EXPRESSION_FUNCTIONS:
+                raise CommandError(f"Function '{fn_name}' is not allowed in expressions")
+
+    @classmethod
     def _check_filter_expression(cls, layer, expression):
-        """Raise unless *expression* parses and prepares against *layer*.
+        """Raise unless *expression* parses safely and prepares against *layer*.
 
         A filter that fails to parse, or names a field the layer lacks, matches
         nothing without raising - so "0 features" reads as a real answer when
@@ -628,6 +836,7 @@ class HandlerBase:
         expr = QgsExpression(expression)
         if expr.hasParserError():
             raise CommandError(f"Expression parse error: {expr.parserErrorString()}")
+        cls._check_safe_expression(expr)
         context = QgsExpressionContext(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
         if not expr.prepare(context) or expr.hasEvalError():
             raise CommandError(f"Expression error: {expr.evalErrorString()}")

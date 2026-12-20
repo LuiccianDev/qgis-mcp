@@ -71,12 +71,15 @@ class ProjectHandlers:
 
     @command
     def save_project(self, path=None, **kwargs):
+        if path is not None:
+            self._validate_local_file_path(path, label="Project path")
         project = QgsProject.instance()
 
-        if not path and not project.fileName():
+        if path is None and not project.fileName():
             raise CommandError("No project path specified and no current project path")
 
-        save_path = path or project.fileName()
+        save_path = path if path is not None else project.fileName()
+        self._validate_local_file_path(save_path, label="Project path")
         if project.write(save_path):
             QgsMessageLog.logMessage(f"Project saved: {save_path}", self.LOG_TAG, MSG_INFO)
             return {"saved": save_path}
@@ -85,6 +88,7 @@ class ProjectHandlers:
 
     @command
     def load_project(self, path, **kwargs):
+        self._validate_local_file_path(path, label="Project path")
         project = QgsProject.instance()
         ok, unavailable = self._read_project(path)
         if ok:
@@ -99,6 +103,7 @@ class ProjectHandlers:
 
     @command
     def create_new_project(self, path, **kwargs):
+        self._validate_local_file_path(path, label="Project path")
         _validate_new_project_path(path)
         iface = getattr(self, "iface", None)
         if iface is None:

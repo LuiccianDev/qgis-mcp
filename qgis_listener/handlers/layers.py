@@ -949,6 +949,8 @@ class LayerHandlers:
         """
         if (path is None) == (qml is None):
             raise CommandError("Pass exactly one of 'path' or 'qml'")
+        if path is not None:
+            self._validate_local_file_path(path, label="Style path")
         layer = self._layer(layer_id)
 
         if path is not None:
@@ -990,6 +992,7 @@ class LayerHandlers:
     @command
     def save_style_qml(self, layer_id, path, **kwargs):
         """Save a layer's style to a QML file."""
+        self._validate_local_file_path(path, label="Style path")
         layer = self._layer(layer_id)
 
         message, success = layer.saveNamedStyle(path)
@@ -1065,6 +1068,7 @@ class LayerHandlers:
         self, layer_id, output_path, target_crs=None, filter_expression=None, **kwargs
     ):
         """Export a vector/raster layer to disk. target_crs reprojects; format by extension."""
+        self._validate_local_output_path(output_path, label="Export output path")
         layer = self._layer(layer_id)
         if layer.type() == LAYER_VECTOR:
             return self._export_vector_layer(layer, output_path, target_crs, filter_expression)

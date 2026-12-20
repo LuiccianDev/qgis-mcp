@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from mcp.types import ToolAnnotations
 
+from qgis_mcp.helpers import pg_connection_confirm_message
 from qgis_mcp.tools.base import BaseToolset, Context
 from qgis_mcp.validation import PostgreSQLConnectionParams
 
@@ -16,6 +17,7 @@ class ConnectionsToolset(BaseToolset):
     def _register_connection_discovery_tools(self) -> None:
         mcp = self.mcp
         _send = self._send
+        _confirm_destructive = self._confirm_destructive
         timeout_long = self.context.timeout_long
 
         @mcp.tool(
@@ -33,6 +35,7 @@ class ConnectionsToolset(BaseToolset):
 
         @mcp.tool(
             title="Create PostgreSQL Connection",
+            annotations=ToolAnnotations(destructiveHint=True),
             description="Validate and save a new PostgreSQL Browser-panel connection. Passwords are never "
             "accepted: credentials come from a QGIS Authentication Manager configuration, from the libpq "
             "service file (pg_service.conf), or both. connection_mode selects which parameters are "
@@ -70,6 +73,13 @@ class ConnectionsToolset(BaseToolset):
                 service=service,
                 auth_config_id=auth_config_id,
             )
+            if not await _confirm_destructive(
+                ctx,
+                pg_connection_confirm_message(
+                    validated.name, validated.host, validated.port, validated.service
+                ),
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
             return await _send(
                 "create_postgresql_connection",
                 {

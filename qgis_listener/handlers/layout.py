@@ -68,6 +68,7 @@ class LayoutHandlers:
     def export_layout(self, layout_name, path, format="pdf", dpi=300, **kwargs):
         dpi = validate_dpi(dpi)
         self._require_str(format, "format")
+        self._validate_local_file_path(path, label="Export path")
         settings_name, method = self._pick(self._LAYOUT_EXPORTS, format.lower(), "format")
         layout = self._get_layout(layout_name)
         exporter = QgsLayoutExporter(layout)
@@ -430,6 +431,7 @@ class LayoutHandlers:
     @command
     def export_atlas(self, layout_name, output_path, format="pdf", dpi=300, timeout=None, **kwargs):
         """Export an atlas: single multi-page PDF, or one image file per feature."""
+        self._validate_local_output_path(output_path, label="Atlas output_path")
         dpi = validate_dpi(dpi)
         self._require_str(format, "format")
         fmt = format.lower()

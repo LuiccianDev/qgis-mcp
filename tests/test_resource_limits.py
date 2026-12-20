@@ -496,6 +496,9 @@ def test_field_calculator_timeout_aborts_before_provider_write(plugin_handlers, 
         def referencedColumns(self):
             return set()
 
+        def rootNode(self):
+            return object()
+
     monkeypatch.setattr(base_mod, "QgsExpression", _OkExpr)
     monkeypatch.setattr(feat_mod, "QgsExpression", _OkExpr)
 

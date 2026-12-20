@@ -5,6 +5,7 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from qgis_mcp.tools.base import BaseToolset, Context
+from qgis_mcp.validation import EvaluateExpressionParams
 
 
 class ExpressionToolset(BaseToolset):
@@ -47,8 +48,11 @@ class ExpressionToolset(BaseToolset):
             layer_id: str | None = None,
             instance: str | None = None,
         ) -> dict:
+            validated = self.validate(
+                EvaluateExpressionParams, expression=expression, layer_id=layer_id
+            )
             return await _send(
                 "evaluate_expression",
-                {"expression": expression, "layer_id": layer_id},
+                {"expression": validated.expression, "layer_id": validated.layer_id},
                 instance=instance,
             )

@@ -1220,16 +1220,32 @@ class ProcessingHandlers:
                 models.append({"id": alg.id(), "name": alg.displayName(), "group": alg.group()})
         return {"models": models, "count": len(models)}
 
+    def _validate_local_model_path(self, path):
+        """Validate *path* syntax and verify it resolves to a regular local .model3 file."""
+        stripped = self._validate_local_file_path(path, label="Model path", check_vsi=True)
+        canonical = os.path.realpath(stripped)
+        if not canonical.lower().endswith(".model3"):
+            raise CommandError("Model path must resolve to a local .model3 file")
+        if not os.path.isfile(canonical):
+            raise CommandError(f"Model file not found or not a regular file: {path}")
+        return canonical
+
     @command
     def run_model(self, model, parameters=None, ellipsoid=None, **kwargs):
         """Run a Processing model by registered id or by .model3 file path."""
         from qgis.core import QgsProcessingDestinationParameter
 
+        if not isinstance(model, str) or not model.strip():
+            raise CommandError("Model identifier or path must be a non-empty string")
+        if self._CONTROL_CHAR_RE.search(model):
+            raise CommandError("Model identifier or path must not contain control characters")
+
         parameters = dict(parameters or {})
         registry = QgsApplication.processingRegistry()
-        if isinstance(model, str) and model.lower().endswith(".model3"):
+        if model.strip().lower().endswith(".model3"):
+            canonical_path = self._validate_local_model_path(model)
             alg = QgsProcessingModelAlgorithm()
-            if not alg.fromFile(model):
+            if not alg.fromFile(canonical_path):
                 raise CommandError(f"Failed to load model file: {model}")
             alg.initAlgorithm()
             target = alg
@@ -1397,6 +1413,7 @@ class ProcessingHandlers:
         self, expression, output_path, reference_layer=None, timeout=None, **kwargs
     ):
         """Band math via QgsRasterCalculator. Reference loaded rasters as 'name@band'."""
+        self._validate_local_output_path(output_path, "Raster calculator output_path")
         budget = self._parse_timeout(timeout, self._PROCESSING_TIMEOUT)
         from qgis.analysis import QgsRasterCalculator
 
@@ -1454,6 +1471,8 @@ class ProcessingHandlers:
         stats: list of int codes (0=count,1=sum,2=mean,3=median,4=stdev,5=min,
         6=max,7=range,8=minority,9=majority,10=variety,11=variance).
         """
+        if output_path is not None:
+            self._validate_local_output_path(output_path, "Zonal statistics output_path")
         poly = self._get_vector_layer(polygon_layer)
         rast = self._get_raster_layer(raster_layer)
         params = {
@@ -1578,6 +1597,8 @@ class ProcessingHandlers:
         4=overlaps,5=within,6=crosses). method: 0=one-to-many, 1=first match,
         2=largest overlap.
         """
+        if output_path is not None:
+            self._validate_local_output_path(output_path, "Spatial join output_path")
         method = self._parse_int(method, "method")
         target = self._get_vector_layer(target_layer)
         join = self._get_vector_layer(join_layer)

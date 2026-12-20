@@ -10,7 +10,7 @@ from qgis_mcp.helpers import (
     is_high_risk_processing_command,
 )
 from qgis_mcp.tools.base import BaseToolset, Context
-from qgis_mcp.validation import ProcessingParams
+from qgis_mcp.validation import ProcessingParams, RunModelParams
 
 
 class ProcessingToolset(BaseToolset):
@@ -325,6 +325,7 @@ class ProcessingToolset(BaseToolset):
             ellipsoid: str | None = None,
             instance: str | None = None,
         ) -> dict:
+            self.validate(RunModelParams, model=model, parameters=parameters, ellipsoid=ellipsoid)
             if not await _confirm_destructive(
                 ctx,
                 f"Run processing model '{model}'? Models can execute multiple processing steps.",
@@ -335,12 +336,7 @@ class ProcessingToolset(BaseToolset):
             params: dict[str, Any] = {"model": model, "parameters": parameters or {}}
             if ellipsoid is not None:
                 params["ellipsoid"] = ellipsoid
-            result = await _send(
-                "run_model",
-                params,
-                timeout=timeout_long,
-                instance=instance,
-            )
+            result = await _send("run_model", params, timeout=timeout_long, instance=instance)
             await ctx.report_progress(100, 100)
             return result
 
