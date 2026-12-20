@@ -242,7 +242,7 @@ def test_cancelled_run_that_raises_reports_the_timeout(processing, plugin_handle
         server._run_alg("native:buffer", {"INPUT": "c"})
 
 
-def test_export_vector_merges_filter_and_save_warnings(plugin_handlers, monkeypatch):
+def test_export_vector_filtered_writes_directly_and_forwards_warnings(plugin_handlers, monkeypatch):
     layers_mod = plugin_handlers.layers
     base_mod = plugin_handlers.base
 
@@ -256,17 +256,30 @@ def test_export_vector_merges_filter_and_save_warnings(plugin_handlers, monkeypa
     server = Server()
     monkeypatch.setattr(server, "_check_filter_expression", lambda *_a: None)
 
-    calls = iter(
-        [
-            ({"OUTPUT": "mem"}, {"warnings": ["filter warn"], "warning_count": 1}),
-            ({}, {"warnings": ["save warn"], "warning_count": 2}),
-        ]
-    )
-    monkeypatch.setattr(server, "_run_alg_with_warnings", lambda *_a, **_kw: next(calls))
+    recorded = []
 
-    result = server._export_vector_layer(object(), "/tmp/out.gpkg", None, "id > 0")
-    assert result["warnings"] == ["filter warn", "save warn"]
-    assert result["warning_count"] == 3
+    def fake_run(algorithm, parameters):
+        recorded.append((algorithm, parameters))
+        return (
+            {"OUTPUT": parameters["OUTPUT"]},
+            {"warnings": ["filter warn"], "warning_count": 2},
+        )
+
+    monkeypatch.setattr(server, "_run_alg_with_warnings", fake_run)
+
+    layer_obj = object()
+    result = server._export_vector_layer(layer_obj, "/tmp/out.gpkg", None, "id > 0")
+    assert len(recorded) == 1
+    alg, params = recorded[0]
+    assert alg == "native:extractbyexpression"
+    assert params == {"INPUT": layer_obj, "EXPRESSION": "id > 0", "OUTPUT": "/tmp/out.gpkg"}
+    assert params["OUTPUT"] != "memory:"
+    assert result == {
+        "ok": True,
+        "output": "/tmp/out.gpkg",
+        "warnings": ["filter warn"],
+        "warning_count": 2,
+    }
 
 
 # --- raster_calculator -------------------------------------------------------

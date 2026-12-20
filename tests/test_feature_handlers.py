@@ -94,24 +94,28 @@ def test_get_layer_features_counts_what_the_expression_matches(server, layer):
     layer.fields.return_value = []
     layer.featureCount.return_value = 100
     matches = [MagicMock(), MagicMock(), MagicMock()]
-    layer.getFeatures.side_effect = [matches, matches]
+    layer.getFeatures.return_value = matches
 
     result = server.get_layer_features("lid", expression="population > 1000")
 
     assert result["feature_count"] == 100  # the layer
     assert result["matched"] == 3  # the expression
     assert len(result["features"]) == 3
+    assert layer.getFeatures.call_count == 1  # single pass counts and fetches
 
 
-def test_get_layer_features_without_an_expression_matches_the_layer(server, layer):
+def test_get_layer_features_without_an_expression_matches_the_layer(server, features, layer):
+    req = _make_feature_request(features)
     layer.fields.return_value = []
     layer.featureCount.return_value = 42
     layer.getFeatures.return_value = []
 
-    result = server.get_layer_features("lid")
+    result = server.get_layer_features("lid", limit=5, offset=3)
 
     assert result["matched"] == result["feature_count"] == 42
     assert layer.getFeatures.call_count == 1  # no second pass to count
+    req.setLimit.assert_called_once_with(8)
+    req.setNoAttributes.assert_not_called()
 
 
 def _qvariant(base_cls, value=None, *, is_null=False):
@@ -125,84 +129,150 @@ def _qvariant(base_cls, value=None, *, is_null=False):
     return _Variant()
 
 
-def _make_feature_requests(features):
-    """Configure QgsFeatureRequest() to return distinct page and counter mocks."""
-    page_req = MagicMock(name="page_request")
-    counter_req = MagicMock(name="counter_request")
-    counter_req.setFilterExpression.return_value = counter_req
-    features.QgsFeatureRequest.side_effect = [page_req, counter_req]
-    return page_req, counter_req
+def _make_feature_request(features):
+    """Configure QgsFeatureRequest() to return a single tracked mock."""
+    req = MagicMock(name="feature_request")
+    features.QgsFeatureRequest.side_effect = [req]
+    return req
 
 
-def test_get_layer_features_sets_no_geometry_limit_and_caches_fields(server, features, layer):
-    page_req, counter_req = _make_feature_requests(features)
+def test_get_layer_features_sets_no_geometry_single_pass_and_caches_fields(server, features, layer):
+    req = _make_feature_request(features)
     name_field = MagicMock(**{"name.return_value": "name"})
     layer.fields.return_value = [name_field]
     layer.featureCount.return_value = 100
     rows = [
         MagicMock(**{"id.return_value": i, "attribute.return_value": f"r{i}"}) for i in range(4)
     ]
-    layer.getFeatures.side_effect = [rows, rows]
+    layer.getFeatures.return_value = rows
 
     result = server.get_layer_features(
         "lid", limit=2, offset=1, expression="name != ''", include_geometry=False
     )
 
-    counter_req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
-    page_req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
-    page_req.setLimit.assert_called_once_with(3)
+    assert features.QgsFeatureRequest.call_count == 1
+    assert layer.getFeatures.call_count == 1
+    req.setFilterExpression.assert_called_once_with("name != ''")
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    req.setLimit.assert_not_called()
+    req.setNoAttributes.assert_not_called()
     assert layer.fields.call_count == 1
     assert [f["_fid"] for f in result["features"]] == [1, 2]
     assert result["matched"] == 4
+    # Rows outside [offset, offset + limit) must not have attributes serialized.
+    rows[0].attribute.assert_not_called()
+    rows[3].attribute.assert_not_called()
 
 
 def test_get_layer_features_keeps_geometry_when_expression_needs_it(
     server, features, layer, monkeypatch
 ):
-    page_req, counter_req = _make_feature_requests(features)
+    req = _make_feature_request(features)
     monkeypatch.setattr(FakeExpression, "needs_geometry", True)
     layer.fields.return_value = []
     layer.featureCount.return_value = 10
-    layer.getFeatures.side_effect = [[], []]
+    layer.getFeatures.return_value = []
 
     server.get_layer_features("lid", limit=5, offset=2, expression="$area > 100")
 
-    counter_req.setFlags.assert_not_called()
-    page_req.setFlags.assert_not_called()
-    page_req.setLimit.assert_called_once_with(7)
+    assert features.QgsFeatureRequest.call_count == 1
+    assert layer.getFeatures.call_count == 1
+    req.setFlags.assert_not_called()
+    req.setLimit.assert_not_called()
 
 
-def test_get_layer_features_keeps_page_geometry_when_include_geometry_is_true(
-    server, features, layer
-):
-    page_req, counter_req = _make_feature_requests(features)
+def test_get_layer_features_keeps_geometry_when_include_geometry_is_true(server, features, layer):
+    req = _make_feature_request(features)
     layer.fields.return_value = []
     layer.featureCount.return_value = 10
-    layer.getFeatures.side_effect = [[], []]
+    geom = MagicMock()
+    geom.type.return_value = 0
+    geom.asWkt.return_value = "POINT (1 2)"
+    rows = [
+        MagicMock(
+            **{
+                "id.return_value": i,
+                "hasGeometry.return_value": True,
+                "geometry.return_value": geom,
+            }
+        )
+        for i in range(3)
+    ]
+    layer.getFeatures.return_value = rows
 
-    server.get_layer_features(
-        "lid", limit=5, offset=0, expression="population > 10", include_geometry=True
+    result = server.get_layer_features(
+        "lid", limit=1, offset=1, expression="population > 10", include_geometry=True
     )
 
-    counter_req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
-    page_req.setFlags.assert_not_called()
-    page_req.setLimit.assert_called_once_with(5)
+    assert features.QgsFeatureRequest.call_count == 1
+    assert layer.getFeatures.call_count == 1
+    req.setFlags.assert_not_called()
+    req.setLimit.assert_not_called()
+    assert result["matched"] == 3
+    assert [f["_fid"] for f in result["features"]] == [1]
+    assert "_geometry" in result["features"][0]
+    rows[0].geometry.assert_not_called()
+    rows[2].geometry.assert_not_called()
+
+
+def test_get_layer_features_limit_zero_counts_matches_and_skips_attributes(server, features, layer):
+    req = _make_feature_request(features)
+    name_field = MagicMock(**{"name.return_value": "name"})
+    layer.fields.return_value = [name_field]
+    layer.featureCount.return_value = 10
+    rows = [MagicMock() for _ in range(3)]
+    layer.getFeatures.return_value = rows
+
+    result = server.get_layer_features(
+        "lid", limit=0, offset=1, expression="population > 10", include_geometry=True
+    )
+
+    assert features.QgsFeatureRequest.call_count == 1
+    assert layer.getFeatures.call_count == 1
+    req.setNoAttributes.assert_called_once_with()
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    req.setLimit.assert_not_called()
+    assert result["matched"] == 3
+    assert result["features"] == []
+    for row in rows:
+        row.attribute.assert_not_called()
+        row.geometry.assert_not_called()
+
+
+def test_get_layer_features_offset_past_matched_counts_all_and_returns_empty(
+    server, features, layer
+):
+    req = _make_feature_request(features)
+    layer.fields.return_value = []
+    layer.featureCount.return_value = 10
+    rows = [MagicMock() for _ in range(2)]
+    layer.getFeatures.return_value = rows
+
+    result = server.get_layer_features("lid", limit=5, offset=10, expression="population > 10")
+
+    assert features.QgsFeatureRequest.call_count == 1
+    assert layer.getFeatures.call_count == 1
+    req.setLimit.assert_not_called()
+    assert result["matched"] == 2
+    assert result["features"] == []
 
 
 def test_get_layer_features_skips_set_flags_when_no_geometry_flag_is_none(
     server, features, layer, monkeypatch
 ):
-    page_req, counter_req = _make_feature_requests(features)
+    req = _make_feature_request(features)
     monkeypatch.setattr(features, "FEATURE_REQ_NO_GEOMETRY", None)
     layer.fields.return_value = []
     layer.featureCount.return_value = 10
-    layer.getFeatures.side_effect = [[], []]
+    layer.getFeatures.return_value = []
 
     server.get_layer_features("lid", limit=0, offset=3, expression="population > 10")
 
-    counter_req.setFlags.assert_not_called()
-    page_req.setFlags.assert_not_called()
-    page_req.setLimit.assert_called_once_with(3)
+    assert features.QgsFeatureRequest.call_count == 1
+    assert layer.getFeatures.call_count == 1
+    req.setFlags.assert_not_called()
+    req.setLimit.assert_not_called()
+    req.setNoAttributes.assert_called_once_with()
 
 
 def test_distinct_values_are_sorted_before_the_slice(server, layer, features):
@@ -337,6 +407,57 @@ def test_execute_sql_caps_rows_and_says_so(server, features, layer):
     uncapped = server.execute_sql("SELECT 1", layers=["lid"], limit=-1)
     assert uncapped["count"] == 5
     assert uncapped["truncated"] is False
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected_req_limit", "expected_count", "expected_truncated"),
+    [
+        (3, 4, 3, True),
+        (0, 1, 0, True),
+        (-1, None, 5, False),
+    ],
+    ids=["positive", "zero", "unlimited"],
+)
+def test_execute_sql_sets_limit_and_no_geometry_flag(
+    server, features, layer, limit, expected_req_limit, expected_count, expected_truncated
+):
+    from qgis_listener.limits import MAX_SQL_ROWS
+
+    if expected_req_limit is None:
+        expected_req_limit = MAX_SQL_ROWS + 1
+
+    req = MagicMock(name="sql_request")
+    features.QgsFeatureRequest.return_value = req
+    vlayer = features.QgsVectorLayer.return_value
+    vlayer.fields.return_value = [MagicMock(**{"name.return_value": "n"})]
+    vlayer.getFeatures.return_value = [Row("x") for _ in range(5)]
+
+    result = server.execute_sql("SELECT 1", layers=["lid"], geometry_field="geom", limit=limit)
+
+    assert result["count"] == expected_count
+    assert result["truncated"] is expected_truncated
+    req.setLimit.assert_called_once_with(expected_req_limit)
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    vlayer.getFeatures.assert_called_once_with(req)
+
+
+def test_execute_sql_skips_set_flags_when_no_geometry_flag_is_none(
+    server, features, layer, monkeypatch
+):
+    req = MagicMock(name="sql_request")
+    features.QgsFeatureRequest.return_value = req
+    monkeypatch.setattr(features, "FEATURE_REQ_NO_GEOMETRY", None)
+    vlayer = features.QgsVectorLayer.return_value
+    vlayer.fields.return_value = [MagicMock(**{"name.return_value": "n"})]
+    vlayer.getFeatures.return_value = [Row("x")]
+
+    result = server.execute_sql("SELECT 1", layers=["lid"], limit=5)
+
+    assert result["count"] == 1
+    assert result["truncated"] is False
+    req.setLimit.assert_called_once_with(6)
+    req.setFlags.assert_not_called()
+    vlayer.getFeatures.assert_called_once_with(req)
 
 
 def test_identify_features_rejects_an_unknown_layer_id(plugin_handlers, server):
@@ -1177,6 +1298,98 @@ def test_add_features_without_crs_stores_the_wkt_as_given(adder):
     assert "warnings" not in result
 
 
+def test_add_features_hoists_schema_and_caches_field_indices_and_geometry_metadata(adder, features):
+    server, layer, _ = adder
+    fields = MagicMock()
+    fields.indexOf.side_effect = lambda name: {"name": 0, "score": 1}[name]
+    layer.fields.return_value = fields
+    created = [MagicMock(), MagicMock(), MagicMock()]
+    features.QgsFeature.side_effect = created
+    layer.dataProvider.return_value.addFeatures.side_effect = lambda feats: (True, feats)
+
+    result = server.add_features(
+        "lid",
+        [
+            {
+                "attributes": {"name": "a", "score": 1},
+                "geometry_wkt": "POLYGON((0 0,1 0,1 1,0 0))",
+            },
+            {
+                "attributes": {"name": "b", "score": 2},
+                "geometry_wkt": "POLYGON((1 1,2 1,2 2,1 1))",
+            },
+            {
+                "attributes": {"name": "c"},
+                "geometry_wkt": "POLYGON((2 2,3 2,3 3,2 2))",
+            },
+        ],
+    )
+
+    assert result == {"added": 3, "buffered": False}
+    layer.fields.assert_called_once()
+    assert fields.indexOf.call_count == 2
+    assert layer.geometryType.call_count <= 1
+    assert layer.wkbType.call_count <= 1
+    assert features.QgsFeature.call_count == 3
+    for call in features.QgsFeature.call_args_list:
+        assert call.args == (fields,)
+    created[0].setAttribute.assert_any_call(0, "a")
+    created[0].setAttribute.assert_any_call(1, 1)
+    created[1].setAttribute.assert_any_call(0, "b")
+    created[1].setAttribute.assert_any_call(1, 2)
+    created[2].setAttribute.assert_called_once_with(0, "c")
+
+
+def test_add_features_unknown_field_raises_command_error_with_feature_index(adder, plugin_handlers):
+    server, layer, _ = adder
+    known = MagicMock()
+    known.name.return_value = "name"
+    fields = MagicMock()
+    fields.indexOf.side_effect = lambda name: 0 if name == "name" else -1
+    fields.__iter__.return_value = iter([known])
+    layer.fields.return_value = fields
+
+    with pytest.raises(
+        plugin_handlers.base.CommandError,
+        match=r"Feature 1: no field 'missing' in layer \(fields: \['name'\]\)",
+    ):
+        server.add_features(
+            "lid",
+            [
+                {"attributes": {"name": "ok"}},
+                {"attributes": {"name": "ok2", "missing": 42}},
+            ],
+        )
+
+    layer.fields.assert_called_once()
+    layer.dataProvider.return_value.addFeatures.assert_not_called()
+
+
+def test_add_features_handles_empty_and_attribute_only_batches(adder):
+    server, layer, _ = adder
+    fields = MagicMock()
+    fields.indexOf.side_effect = lambda name: {"name": 0}[name]
+    layer.fields.return_value = fields
+    layer.dataProvider.return_value.addFeatures.side_effect = lambda feats: (True, feats)
+
+    empty_result = server.add_features("lid", [])
+    assert empty_result == {"added": 0, "buffered": False}
+
+    layer.fields.reset_mock()
+    layer.geometryType.reset_mock()
+    layer.wkbType.reset_mock()
+
+    attr_only = server.add_features(
+        "lid",
+        [{"attributes": {"name": "a"}}, {"attributes": {"name": "b"}}],
+    )
+    assert attr_only == {"added": 2, "buffered": False}
+    layer.fields.assert_called_once()
+    assert fields.indexOf.call_count == 1
+    assert layer.geometryType.call_count <= 1
+    assert layer.wkbType.call_count <= 1
+
+
 # --- review hardening ----------------------------------------------------------
 
 
@@ -1230,6 +1443,45 @@ def test_get_unique_values_converts_qt_dates(server, layer):
 
     json.dumps(result)
     assert result["values"] == ["2026-01-02"]
+
+
+def test_get_unique_values_null_probe_suppresses_attributes_and_geometry(server, features, layer):
+    req = MagicMock(name="null_probe_request")
+    req.setFilterExpression.return_value = req
+    features.QgsFeatureRequest.return_value = req
+    layer.fields.return_value.indexOf.return_value = 0
+    layer.uniqueValues.return_value = {"a", "b", "c", "d"}
+    layer.getFeatures.return_value = iter([MagicMock()])
+
+    result = server.get_unique_values("lid", "f", limit=2)
+
+    assert result["truncated"] is True
+    assert result["has_null"] is True
+    req.setNoAttributes.assert_called_once_with()
+    req.setFlags.assert_called_once_with(features.FEATURE_REQ_NO_GEOMETRY)
+    req.setLimit.assert_called_once_with(1)
+    layer.getFeatures.assert_called_once_with(req)
+
+
+def test_get_unique_values_null_probe_skips_set_flags_when_no_geometry_flag_is_none(
+    server, features, layer, monkeypatch
+):
+    req = MagicMock(name="null_probe_request")
+    req.setFilterExpression.return_value = req
+    features.QgsFeatureRequest.return_value = req
+    monkeypatch.setattr(features, "FEATURE_REQ_NO_GEOMETRY", None)
+    layer.fields.return_value.indexOf.return_value = 0
+    layer.uniqueValues.return_value = {"a", "b", "c", "d"}
+    layer.getFeatures.return_value = iter([])
+
+    result = server.get_unique_values("lid", "f", limit=2)
+
+    assert result["truncated"] is True
+    assert result["has_null"] is False
+    req.setNoAttributes.assert_called_once_with()
+    req.setFlags.assert_not_called()
+    req.setLimit.assert_called_once_with(1)
+    layer.getFeatures.assert_called_once_with(req)
 
 
 def test_evaluate_expression_converts_qt_dates(server, features, monkeypatch):
@@ -1983,6 +2235,208 @@ def test_get_layers_include_counts_false_skips_vector_feature_counts(layers_serv
     vec.featureCount.assert_not_called()
     root.findLayers.assert_called_once_with()
     root.findLayer.assert_not_called()
+
+
+def test_get_layers_pumps_events_and_truncates_counts_at_deadline(
+    layers_server, plugin_handlers, monkeypatch
+):
+    server, layers = layers_server
+    base = plugin_handlers.base
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    clock = [0.0]
+    monkeypatch.setattr(base.time, "monotonic", lambda: clock[0])
+    fake_qapp = MagicMock()
+    monkeypatch.setattr(base, "QCoreApplication", fake_qapp)
+
+    deadlines_created = []
+    real_make_deadline = server._make_deadline
+
+    def spy_make_deadline(operation, timeout=None):
+        dl = (
+            real_make_deadline(operation)
+            if timeout is None
+            else real_make_deadline(operation, timeout)
+        )
+        deadlines_created.append((operation, dl))
+        return dl
+
+    monkeypatch.setattr(server, "_make_deadline", spy_make_deadline)
+
+    def make_slow_vector(layer_id, name, count, cost):
+        vec = _make_mock_layer(layer_id, name, layers.LAYER_VECTOR, geometry_type=1)
+
+        def slow_count():
+            clock[0] += cost
+            return count
+
+        vec.featureCount.side_effect = slow_count
+        return vec
+
+    # Default deadline is 25.0s, pump interval is 0.05s:
+    # v1 runs at t=0.0 -> advances to t=10.0
+    # v2 check() at t=10.0 pumps events -> runs -> advances to t=26.0 (past 25.0s deadline)
+    # v3 check() at t=26.0 hits deadline -> skips featureCount(), sets counts_truncated
+    # r1 raster still includes width/height
+    # v4 skips featureCount() as well
+    v1 = make_slow_vector("v1", "Roads", 10, 10.0)
+    v2 = make_slow_vector("v2", "Parcels", 20, 16.0)
+    v3 = make_slow_vector("v3", "Buildings", 30, 10.0)
+    r1 = _make_mock_layer("r1", "DEM", layers.LAYER_RASTER, width=512, height=256)
+    v4 = make_slow_vector("v4", "Rivers", 40, 10.0)
+    project.mapLayers.return_value = {"v1": v1, "v2": v2, "v3": v3, "r1": r1, "v4": v4}
+    root.findLayers.return_value = [
+        _make_tree_node("v1", visible=True),
+        _make_tree_node("v2", visible=True),
+        _make_tree_node("v3", visible=False),
+        _make_tree_node("r1", visible=True),
+        _make_tree_node("v4", visible=True),
+    ]
+
+    result = server.get_layers(limit=50, offset=0, include_counts=True)
+
+    assert len(deadlines_created) == 1
+    assert deadlines_created[0][0] == "get_layers"
+    assert fake_qapp.processEvents.call_count >= 1
+    assert result["counts_truncated"] is True
+    assert result["total_count"] == 5
+    assert result["layers"] == [
+        {
+            "id": "v1",
+            "name": "Roads",
+            "type": "vector_1",
+            "visible": True,
+            "geometry_type": 1,
+            "feature_count": 10,
+        },
+        {
+            "id": "v2",
+            "name": "Parcels",
+            "type": "vector_1",
+            "visible": True,
+            "geometry_type": 1,
+            "feature_count": 20,
+        },
+        {
+            "id": "v3",
+            "name": "Buildings",
+            "type": "vector_1",
+            "visible": False,
+            "geometry_type": 1,
+        },
+        {
+            "id": "r1",
+            "name": "DEM",
+            "type": "raster",
+            "visible": True,
+            "width": 512,
+            "height": 256,
+        },
+        {
+            "id": "v4",
+            "name": "Rivers",
+            "type": "vector_1",
+            "visible": True,
+            "geometry_type": 1,
+        },
+    ]
+    v1.featureCount.assert_called_once_with()
+    v2.featureCount.assert_called_once_with()
+    v3.featureCount.assert_not_called()
+    v4.featureCount.assert_not_called()
+
+
+def test_get_layers_within_budget_omits_counts_truncated_and_ids_only_skips_deadline(
+    layers_server, monkeypatch
+):
+    server, layers = layers_server
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    vec = _make_mock_layer("v1", "Roads", layers.LAYER_VECTOR, geometry_type=1, feature_count=42)
+    project.mapLayers.return_value = {"v1": vec}
+    root.findLayers.return_value = [_make_tree_node("v1", visible=True)]
+
+    deadlines = []
+    real_make_deadline = server._make_deadline
+    monkeypatch.setattr(
+        server,
+        "_make_deadline",
+        lambda op, *a, **kw: (deadlines.append(op), real_make_deadline(op, *a, **kw))[1],
+    )
+
+    ids_result = server.get_layers(ids_only=True)
+    assert ids_result == {"layers": [{"id": "v1"}], "total_count": 1, "offset": 0, "limit": 50}
+    assert deadlines == []
+
+    full_result = server.get_layers(include_counts=True)
+    assert deadlines == ["get_layers"]
+    assert "counts_truncated" not in full_result
+    assert full_result["layers"][0]["feature_count"] == 42
+
+
+def test_get_layers_include_counts_false_raises_when_deadline_expires(
+    layers_server, plugin_handlers, monkeypatch
+):
+    server, layers = layers_server
+    base = plugin_handlers.base
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    clock = [0.0]
+    monkeypatch.setattr(base.time, "monotonic", lambda: clock[0])
+
+    def slow_name():
+        clock[0] += 30.0
+        return "SlowLayer"
+
+    v1 = _make_mock_layer("v1", "L1", layers.LAYER_VECTOR, geometry_type=1)
+    v1.name.side_effect = slow_name
+    v2 = _make_mock_layer("v2", "L2", layers.LAYER_VECTOR, geometry_type=1)
+    project.mapLayers.return_value = {"v1": v1, "v2": v2}
+    root.findLayers.return_value = [
+        _make_tree_node("v1", visible=True),
+        _make_tree_node("v2", visible=True),
+    ]
+
+    with pytest.raises(base.CommandError, match="get_layers timed out"):
+        server.get_layers(include_counts=False)
+
+
+@pytest.mark.asyncio
+async def test_layers_resource_avoids_feature_counts_against_plugin_handler(
+    layers_server, monkeypatch
+):
+    import json
+
+    import qgis_mcp.server as srv
+
+    server, layers = layers_server
+    project = layers.QgsProject.instance.return_value
+    root = project.layerTreeRoot.return_value
+
+    vec_layers = {
+        f"v{i}": _make_mock_layer(f"v{i}", f"Layer {i}", layers.LAYER_VECTOR, feature_count=i)
+        for i in range(20)
+    }
+    project.mapLayers.return_value = vec_layers
+    root.findLayers.return_value = [_make_tree_node(f"v{i}", visible=True) for i in range(20)]
+
+    async def fake_send(command, params=None, **_kwargs):
+        assert command == "get_layers"
+        return server.get_layers(**(params or {}))
+
+    monkeypatch.setattr(srv, "_send", fake_send)
+
+    payload = json.loads(await srv.layers_resource())
+
+    assert len(payload["layers"]) == 20
+    assert "counts_truncated" not in payload
+    for entry in payload["layers"]:
+        assert "feature_count" not in entry
+    for layer in vec_layers.values():
+        layer.featureCount.assert_not_called()
 
 
 def test_get_project_info_indexes_layer_tree_once(plugin_handlers, monkeypatch):

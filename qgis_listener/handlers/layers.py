@@ -15,12 +15,16 @@ from typing import ClassVar
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from qgis.core import (
+    QgsCoordinateTransform,
+    QgsCsException,
+    QgsFeatureRequest,
     QgsLayerTreeGroup,
     QgsLayerTreeLayer,
     QgsMapLayerStyle,
     QgsMessageLog,
     QgsProject,
     QgsRasterLayer,
+    QgsVectorFileWriter,
     QgsVectorLayer,
     QgsVectorLayerJoinInfo,
 )
@@ -36,13 +40,17 @@ from ..compat import (
     RASTER_ALPHA_BAND,
     RASTER_STATS_BASIC,
     RENDER_UNIT_POINTS,
+    WRITER_NO_ERROR,
     band_statistics,
 )
 from ..errors import CommandError
 from ..limits import (
+    LONG_LOOP_TIMEOUT,
+    MAX_ERROR_LENGTH,
     MAX_FONT_SIZE,
     MAX_LAYER_LIMIT,
     MAX_LAYER_OFFSET,
+    MAX_TRACKED_ERRORS,
     MIN_LAYER_LIMIT,
     validate_finite_float,
     validate_int_range,
@@ -252,8 +260,19 @@ class LayerHandlers:
             return {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
 
         tree_map = self._layer_tree_map(project) if page else {}
+        deadline = self._make_deadline("get_layers")
+        deadline_expired = False
+        counts_truncated = False
         layers = []
         for layer_id, layer in page:
+            if not deadline_expired:
+                try:
+                    deadline.check()
+                except CommandError:
+                    if not include_counts:
+                        raise
+                    deadline_expired = True
+
             layer_info = {
                 "id": layer_id,
                 "name": layer.name(),
@@ -264,13 +283,19 @@ class LayerHandlers:
             if layer.type() == LAYER_VECTOR:
                 layer_info["geometry_type"] = layer.geometryType()
                 if include_counts:
-                    layer_info["feature_count"] = layer.featureCount()
+                    if deadline_expired:
+                        counts_truncated = True
+                    else:
+                        layer_info["feature_count"] = layer.featureCount()
             elif layer.type() == LAYER_RASTER:
                 layer_info.update({"width": layer.width(), "height": layer.height()})
 
             layers.append(layer_info)
 
-        return {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
+        result = {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
+        if counts_truncated:
+            result["counts_truncated"] = True
+        return result
 
     @command
     def remove_layer(self, layer_id, **kwargs):
@@ -1002,38 +1027,96 @@ class LayerHandlers:
         else:
             raise CommandError(f"Failed to save style: {message}")
 
+    _EXPORT_DEADLINE_INTERVAL: ClassVar[int] = 256
+
+    def _stream_filtered_reprojected_export(
+        self, layer, output_path, target_crs, filter_expression
+    ):
+        """Stream filtered features through QgsCoordinateTransform directly to disk."""
+        dst_crs = self._parse_crs(target_crs, "target_crs")
+        ext = os.path.splitext(output_path)[1].lstrip(".")
+        driver = QgsVectorFileWriter.driverForExtension(ext) if ext else ""
+        if not driver:
+            raise CommandError(f"Unsupported output file extension for {output_path}")
+
+        options = QgsVectorFileWriter.SaveVectorOptions()
+        options.driverName = driver
+        options.fileEncoding = "UTF-8"
+
+        project = QgsProject.instance()
+        writer = QgsVectorFileWriter.create(
+            output_path,
+            layer.fields(),
+            layer.wkbType(),
+            dst_crs,
+            project.transformContext(),
+            options,
+        )
+        warnings = []
+        warning_count = 0
+        try:
+            if writer is None or writer.hasError() != WRITER_NO_ERROR:
+                err = writer.errorMessage() if writer is not None else "unknown error"
+                raise CommandError(f"Failed to create export writer for {output_path}: {err}")
+
+            transform = QgsCoordinateTransform(layer.crs(), dst_crs, project)
+            request = QgsFeatureRequest().setFilterExpression(filter_expression)
+            timeout = getattr(self, "_PROCESSING_TIMEOUT", LONG_LOOP_TIMEOUT)
+            deadline = self._make_deadline("export_layer", timeout=timeout)
+
+            for idx, feature in enumerate(layer.getFeatures(request)):
+                if idx % self._EXPORT_DEADLINE_INTERVAL == 0:
+                    deadline.check()
+                geom = feature.geometry() if feature.hasGeometry() else None
+                if geom is not None and not geom.isNull():
+                    try:
+                        geom.transform(transform)
+                    except QgsCsException as exc:
+                        warning_count += 1
+                        if len(warnings) < MAX_TRACKED_ERRORS:
+                            warnings.append(
+                                f"Feature {feature.id()} reprojection failed: {exc}"[
+                                    :MAX_ERROR_LENGTH
+                                ]
+                            )
+                        continue
+                    feature.setGeometry(geom)
+                if writer.addFeature(feature) is False:
+                    raise CommandError(
+                        f"Failed to write feature {feature.id()} to {output_path}: "
+                        f"{writer.errorMessage()}"
+                    )
+        finally:
+            del writer
+
+        result = {"ok": True, "output": output_path}
+        if warning_count:
+            result["warnings"] = warnings
+            result["warning_count"] = warning_count
+        return result
+
     def _export_vector_layer(self, layer, output_path, target_crs, filter_expression):
-        src = layer
-        # Only the first run reads the layer, so only it can skip invalid features.
-        warnings = None
         if filter_expression:
             self._check_filter_expression(layer, filter_expression)
-            r, warnings = self._run_alg_with_warnings(
+            if target_crs:
+                return self._stream_filtered_reprojected_export(
+                    layer, output_path, target_crs, filter_expression
+                )
+            _, warnings = self._run_alg_with_warnings(
                 "native:extractbyexpression",
-                {"INPUT": layer, "EXPRESSION": filter_expression, "OUTPUT": "memory:"},
+                {"INPUT": layer, "EXPRESSION": filter_expression, "OUTPUT": output_path},
             )
-            src = r["OUTPUT"]
+            return {"ok": True, "output": output_path, **warnings}
         if target_crs:
             _, saved = self._run_alg_with_warnings(
                 "native:reprojectlayer",
-                {"INPUT": src, "TARGET_CRS": target_crs, "OUTPUT": output_path},
+                {"INPUT": layer, "TARGET_CRS": target_crs, "OUTPUT": output_path},
             )
         else:
             _, saved = self._run_alg_with_warnings(
-                "native:savefeatures", {"INPUT": src, "OUTPUT": output_path}
+                "native:savefeatures", {"INPUT": layer, "OUTPUT": output_path}
             )
-        combined = {}
-        all_warnings = [
-            *((warnings or {}).get("warnings") or []),
-            *(saved.get("warnings") or []),
-        ]
-        total_warning_count = (warnings or {}).get("warning_count", 0) + saved.get(
-            "warning_count", 0
-        )
-        if all_warnings:
-            combined["warnings"] = all_warnings
-            combined["warning_count"] = total_warning_count
-        return {"ok": True, "output": output_path, **combined}
+        return {"ok": True, "output": output_path, **saved}
 
     def _export_raster_layer(self, layer, output_path, target_crs, filter_expression):
         if filter_expression:

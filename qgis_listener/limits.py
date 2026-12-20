@@ -69,6 +69,10 @@ LONG_LOOP_TIMEOUT = 55.0  # below the 60s TIMEOUT_LONG client socket timeout
 MAX_TIMEOUT = 600.0  # upper cap for execution deadlines
 EVENT_PUMP_INTERVAL = 0.05  # seconds between QCoreApplication.processEvents() calls
 
+# Reported non-fatal warning caps (Processing feedback and streaming export)
+MAX_TRACKED_ERRORS = 10
+MAX_ERROR_LENGTH = 500
+
 
 def validate_finite_float(
     value,
