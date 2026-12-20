@@ -238,7 +238,7 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
 
     assert wire.HIGH_RISK_ALGORITHM_SUBSTRINGS == client_protocol.HIGH_RISK_ALGORITHM_SUBSTRINGS
     assert wire.HIGH_RISK_ALGORITHMS == client_protocol.HIGH_RISK_ALGORITHMS
-    assert wire.HIGH_RISK_PROVIDER_PREFIXES == client_protocol.HIGH_RISK_PROVIDER_PREFIXES
+    assert wire.SAFE_PROVIDER_PREFIXES == client_protocol.SAFE_PROVIDER_PREFIXES
     assert (
         wire.PROCESSING_BATCH_INSPECTED_COMMANDS
         == client_protocol.PROCESSING_BATCH_INSPECTED_COMMANDS
@@ -257,7 +257,7 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
         # Network downloader
         ("native:filedownloader", {"URL": "http://127.0.0.1/x", "OUTPUT": "/tmp/x"}, True),
         ("NATIVE:FILEDOWNLOADER", None, True),
-        # External script, model, and CLI/SQL providers
+        # External script, model, CLI/SQL, and unlisted third-party providers
         ("script:custom_shell", {}, True),
         ("model:my_model", {}, True),
         ("grass7:db.execute", {}, True),
@@ -268,6 +268,11 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
         ("sagang:rastercalculator", {}, True),
         ("otb:BandMath", {}, True),
         ("pdal:info", {}, True),
+        ("r:custom_script", {}, True),
+        ("wbt:Buffer", {}, True),
+        ("whitebox:Buffer", {}, True),
+        ("lastools:lasinfo", {}, True),
+        ("unknownplugin:tool", {}, True),
         # GDAL is always high-risk regardless of OUTPUT (CLI subprocess, EXTRA flags, /vsicurl/)
         ("gdal:translate", {"INPUT": "r", "OUTPUT": "/tmp/out.tif"}, True),
         ("gdal:translate", {"INPUT": "r", "OUTPUT": "TEMPORARY_OUTPUT"}, True),
@@ -284,9 +289,58 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
             },
             True,
         ),
-        # Benign spatial algorithms
+        # Safe-provider algorithms with high-risk parameters (VSI, UNC, URI, driver, XML, authcfg)
+        (
+            "native:savefeatures",
+            {"INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson", "OUTPUT": "/tmp/out.gpkg"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "lyr", "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "//127.0.0.1/share/canary.gpkg", "OUTPUT": "TEMPORARY_OUTPUT"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "http://127.0.0.1:9/canary.geojson", "OUTPUT": "TEMPORARY_OUTPUT"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "pg:host=127.0.0.1 dbname=gis", "OUTPUT": "TEMPORARY_OUTPUT"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "dbname=gis authcfg=abc123", "OUTPUT": "TEMPORARY_OUTPUT"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "<VRTDataset rasterXSize='1' rasterYSize='1'></VRTDataset>"},
+            True,
+        ),
+        # Nested and encoded parameter values
+        (
+            "native:mergevectorlayers",
+            {"LAYERS": ["lyr1", {"path": "%2Fvsicurl%2Fhttp%3A%2F%2F127.0.0.1%2Fa.geojson"}]},
+            True,
+        ),
+        (
+            "native:buffer",
+            {"INPUT": ("lyr1", "&#47;vsicurl&#47;https&#58;//example.invalid/a.tif")},
+            True,
+        ),
+        # Benign spatial algorithms on allowlisted providers
         ("native:buffer", {"INPUT": "lyr", "DISTANCE": 10, "OUTPUT": "/tmp/buf.gpkg"}, False),
         ("native:clip", {"INPUT": "lyr", "OVERLAY": "ov", "OUTPUT": "TEMPORARY_OUTPUT"}, False),
+        ("qgis:exportaddgeometrycolumns", {"INPUT": "lyr", "OUTPUT": "memory:"}, False),
+        ("3d:tessellate", {"INPUT": "lyr", "OUTPUT": "TEMPORARY_OUTPUT"}, False),
         ("", None, False),
         (None, None, False),
     ]
@@ -326,6 +380,33 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
         (
             "execute_processing",
             {"algorithm": "pdal:info", "parameters": {}},
+            True,
+        ),
+        (
+            "execute_processing",
+            {"algorithm": "r:custom_script", "parameters": {}},
+            True,
+        ),
+        (
+            "execute_processing",
+            {
+                "algorithm": "native:savefeatures",
+                "parameters": {
+                    "INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson",
+                    "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg",
+                },
+            },
+            True,
+        ),
+        (
+            "execute_processing_batch",
+            {
+                "algorithm": "native:buffer",
+                "parameters_list": [
+                    {"INPUT": "lyr", "OUTPUT": "memory:"},
+                    {"INPUT": "lyr", "OUTPUT": "\\\\127.0.0.1\\share\\out.gpkg"},
+                ],
+            },
             True,
         ),
         (

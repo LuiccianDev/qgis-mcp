@@ -532,6 +532,13 @@ class HandlerBase:
         return value
 
     @staticmethod
+    def _require_dict(value, label):
+        """Ensure *value* is a ``dict``, or raise :class:`CommandError`."""
+        if not isinstance(value, dict):
+            raise CommandError(f"{label} must be a dict, got {type(value).__name__}")
+        return value
+
+    @staticmethod
     def _require_int_list(value, label="fids"):
         """Ensure *value* is a list of non-bool integers, or raise :class:`CommandError`."""
         if not isinstance(value, list):

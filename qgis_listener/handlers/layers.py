@@ -612,9 +612,10 @@ class LayerHandlers:
             applied = coerce(value)
         except (TypeError, ValueError) as e:
             raise CommandError(f"Invalid value {value!r} for property '{property}': {e}") from e
+        canvas = self._canvas()
         getattr(layer, setter)(applied)
 
-        self.iface.mapCanvas().refresh()
+        canvas.refresh()
         # The coerced value, so the caller sees what was set, not what was sent.
         return {"ok": True, "property": property, "value": applied}
 

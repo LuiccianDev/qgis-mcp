@@ -258,8 +258,9 @@ class ProjectHandlers:
         collection = QgsProject.instance().mapThemeCollection()
         if not collection.hasMapTheme(name):
             raise CommandError(f"Map theme not found: {name}")
+        canvas = self._canvas()
         root = QgsProject.instance().layerTreeRoot()
         model = self.iface.layerTreeView().layerTreeModel()
         collection.applyTheme(name, root, model)
-        self.iface.mapCanvas().refresh()
+        canvas.refresh()
         return {"ok": True, "name": name}
