@@ -31,6 +31,7 @@ from ..limits import (
     MIN_3D_DPI,
     _coerce_int,
     validate_int_range,
+    validate_layout_export_pixels,
     validate_list_length,
     validate_render_size,
 )
@@ -136,6 +137,8 @@ class CanvasHandlers:
     def render_map_base64(self, width=800, height=600, path=None, **kwargs):
         """Render the map and return base64-encoded PNG data."""
         width, height = validate_render_size(width, height)
+        if path is not None:
+            self._validate_local_output_path(path, "Render output path")
         try:
             canvas = self._canvas()
             ms = self._clone_canvas_map_settings(canvas, width, height)
@@ -212,6 +215,7 @@ class CanvasHandlers:
     @staticmethod
     def _export_3d_layout_png(map_settings, pose, page_w, page_h, dpi):
         """Render a cloned 3D map scene through a temporary print layout to PNG bytes."""
+        validate_layout_export_pixels(page_w, page_h, dpi)
         from qgis._3d import QgsLayoutItem3DMap
 
         layout = QgsPrintLayout(QgsProject.instance())

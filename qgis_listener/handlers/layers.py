@@ -12,15 +12,19 @@ import re
 import tempfile
 import time
 from typing import ClassVar
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from qgis.core import (
+    QgsCoordinateTransform,
+    QgsCsException,
+    QgsFeatureRequest,
     QgsLayerTreeGroup,
     QgsLayerTreeLayer,
     QgsMapLayerStyle,
     QgsMessageLog,
     QgsProject,
     QgsRasterLayer,
+    QgsVectorFileWriter,
     QgsVectorLayer,
     QgsVectorLayerJoinInfo,
 )
@@ -36,13 +40,17 @@ from ..compat import (
     RASTER_ALPHA_BAND,
     RASTER_STATS_BASIC,
     RENDER_UNIT_POINTS,
+    WRITER_NO_ERROR,
     band_statistics,
 )
 from ..errors import CommandError
 from ..limits import (
+    LONG_LOOP_TIMEOUT,
+    MAX_ERROR_LENGTH,
     MAX_FONT_SIZE,
     MAX_LAYER_LIMIT,
     MAX_LAYER_OFFSET,
+    MAX_TRACKED_ERRORS,
     MIN_LAYER_LIMIT,
     validate_finite_float,
     validate_int_range,
@@ -82,11 +90,13 @@ class LayerHandlers:
         r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE
     )
     _REMOTE_VSI_RE: ClassVar[re.Pattern] = re.compile(
-        r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|$)",
+        r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|\?|$)",
         re.IGNORECASE,
     )
     _REMOTE_DRIVER_PREFIX_RE: ClassVar[re.Pattern] = re.compile(
-        r"^\s*(?:pg|wfs|wms|wcs|oci|mysql|mssql|oapif|esrijson|eeda|ngw|stacit|stacta|http|https|ftp)\s*:",
+        r"^\s*(?:pg|postgresql|wfs|wms|wmts|wcs|ogcapi|oapif|xyz|oci|mysql|mssql|mssqlspatial|"
+        r"odbc|mongodb|mongodbv3|dods|elastic|couchdb|cloudant|carto|cartodb|amigocloud|"
+        r"plscenes|sosi|esrijson|eeda|ngw|stacit|stacta|http|https|ftp|ftps|sftp)\s*:",
         re.IGNORECASE,
     )
 
@@ -125,6 +135,25 @@ class LayerHandlers:
         return normalized
 
     @classmethod
+    def _validate_uri_schemes(cls, normalized):
+        """Reject non-file URI schemes and remote file:// authorities or UNC paths."""
+        for match in cls._URI_SCHEME_RE.finditer(normalized):
+            scheme = match.group(1)
+            if scheme.lower() != "file":
+                raise CommandError(
+                    f"Remote URI scheme '{scheme}://' is not allowed for local layers. "
+                    "Use add_web_layer for web services or add_layer_from_connection for databases."
+                )
+            parsed = urlsplit(normalized[match.start(1) :])
+            if (parsed.netloc and parsed.netloc.lower() != "localhost") or parsed.path.startswith(
+                "//"
+            ):
+                raise CommandError(
+                    "Remote file:// URIs are not allowed for local layers. "
+                    "Use add_web_layer for web services or add_layer_from_connection for databases."
+                )
+
+    @classmethod
     def _validate_local_source(cls, path):
         """Validate that a local layer *path* does not inject authcfg, XML, UNC, or remote URIs."""
         if (
@@ -141,19 +170,15 @@ class LayerHandlers:
                     "Inline XML layer definitions are not allowed for local layers. "
                     "Use add_web_layer for web services or add_layer_from_connection for databases."
                 )
-            if stripped.startswith(("\\\\", "//")):
+            normalized = stripped.replace("\\", "/")
+            if normalized.startswith("//"):
                 raise CommandError(
                     "UNC or network share paths are not allowed for local layers. "
                     "Use add_web_layer for web services or add_layer_from_connection for databases."
                 )
-            for scheme in cls._URI_SCHEME_RE.findall(candidate):
-                if scheme.lower() != "file":
-                    raise CommandError(
-                        f"Remote URI scheme '{scheme}://' is not allowed for local layers. "
-                        "Use add_web_layer for web services or add_layer_from_connection for databases."
-                    )
-            if cls._REMOTE_VSI_RE.search(candidate) or cls._REMOTE_DRIVER_PREFIX_RE.match(
-                candidate
+            cls._validate_uri_schemes(normalized)
+            if cls._REMOTE_VSI_RE.search(normalized) or cls._REMOTE_DRIVER_PREFIX_RE.match(
+                stripped
             ):
                 raise CommandError(
                     "Remote data sources are not allowed for local layers. "
@@ -235,8 +260,19 @@ class LayerHandlers:
             return {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
 
         tree_map = self._layer_tree_map(project) if page else {}
+        deadline = self._make_deadline("get_layers")
+        deadline_expired = False
+        counts_truncated = False
         layers = []
         for layer_id, layer in page:
+            if not deadline_expired:
+                try:
+                    deadline.check()
+                except CommandError:
+                    if not include_counts:
+                        raise
+                    deadline_expired = True
+
             layer_info = {
                 "id": layer_id,
                 "name": layer.name(),
@@ -247,13 +283,19 @@ class LayerHandlers:
             if layer.type() == LAYER_VECTOR:
                 layer_info["geometry_type"] = layer.geometryType()
                 if include_counts:
-                    layer_info["feature_count"] = layer.featureCount()
+                    if deadline_expired:
+                        counts_truncated = True
+                    else:
+                        layer_info["feature_count"] = layer.featureCount()
             elif layer.type() == LAYER_RASTER:
                 layer_info.update({"width": layer.width(), "height": layer.height()})
 
             layers.append(layer_info)
 
-        return {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
+        result = {"layers": layers, "total_count": total_count, "offset": offset, "limit": limit}
+        if counts_truncated:
+            result["counts_truncated"] = True
+        return result
 
     @command
     def remove_layer(self, layer_id, **kwargs):
@@ -595,9 +637,10 @@ class LayerHandlers:
             applied = coerce(value)
         except (TypeError, ValueError) as e:
             raise CommandError(f"Invalid value {value!r} for property '{property}': {e}") from e
+        canvas = self._canvas()
         getattr(layer, setter)(applied)
 
-        self.iface.mapCanvas().refresh()
+        canvas.refresh()
         # The coerced value, so the caller sees what was set, not what was sent.
         return {"ok": True, "property": property, "value": applied}
 
@@ -744,6 +787,47 @@ class LayerHandlers:
         "wfs": "srsname='{crs}' ",
     }
     _WEB_FIXED_CRS = "EPSG:3857"
+    _WEB_TYPE_XYZ_RE: ClassVar[re.Pattern] = re.compile(
+        r"(?:^|[&\s])type\s*=\s*['\"]?xyz\b", re.IGNORECASE
+    )
+    _WEB_URL_PARAM_RE: ClassVar[re.Pattern] = re.compile(
+        r"(?:^|[&\s])url\s*=\s*('[^']*'|\"[^\"]*\"|[^\s&]+)", re.IGNORECASE
+    )
+
+    @classmethod
+    def _add_url_target(cls, targets, seen, raw_value):
+        cleaned = raw_value.strip().strip("'\"")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            targets.append(cleaned)
+        for decoded in cls._iter_unquoted(cleaned):
+            if decoded not in seen and cls._URI_SCHEME_RE.search(decoded):
+                seen.add(decoded)
+                targets.append(decoded)
+
+    @classmethod
+    def _inspect_wms_pairs(cls, candidate, targets, seen):
+        for raw_key, raw_val in parse_qsl(candidate, keep_blank_values=True):
+            decoded_keys = {k.strip().lower() for k in cls._iter_unquoted(raw_key)}
+            if "type" in decoded_keys and any(
+                v.strip().strip("'\"").lower() == "xyz" for v in cls._iter_unquoted(raw_val)
+            ):
+                raise CommandError("Use service='xyz' for XYZ tile layers")
+            if "url" in decoded_keys:
+                cls._add_url_target(targets, seen, raw_val)
+
+    @classmethod
+    def _extract_web_url_targets(cls, service, url):
+        targets = []
+        seen = set()
+        for candidate in cls._iter_unquoted(url):
+            if service == "wms":
+                if cls._WEB_TYPE_XYZ_RE.search(candidate):
+                    raise CommandError("Use service='xyz' for XYZ tile layers")
+                cls._inspect_wms_pairs(candidate, targets, seen)
+            for match in cls._WEB_URL_PARAM_RE.findall(candidate):
+                cls._add_url_target(targets, seen, match)
+        return targets
 
     @classmethod
     def _validate_web_source(cls, service, url):
@@ -761,14 +845,12 @@ class LayerHandlers:
                     "XYZ tile URL must not contain raw '&' (URL-encode query parameters as %26)"
                 )
             return
-        if service == "wms" and re.search(r"(^|[&\s])type\s*=\s*xyz\b", url, re.IGNORECASE):
-            raise CommandError("Use service='xyz' for XYZ tile layers")
-        url_params = re.findall(r"(?:^|[&\s])url\s*=\s*('[^']*'|\"[^\"]*\"|[^\s&]+)", url, re.I)
-        if not url_params:
+
+        targets = cls._extract_web_url_targets(service, url)
+        if not targets:
             cls._validate_http_url(url)
             return
 
-        targets = [raw.strip("'\"") for raw in url_params]
         distinct_hosts = set()
         for target in targets:
             hostname, port, _ = cls._parse_http_url(target)
@@ -893,6 +975,8 @@ class LayerHandlers:
         """
         if (path is None) == (qml is None):
             raise CommandError("Pass exactly one of 'path' or 'qml'")
+        if path is not None:
+            self._validate_local_file_path(path, label="Style path")
         layer = self._layer(layer_id)
 
         if path is not None:
@@ -934,6 +1018,7 @@ class LayerHandlers:
     @command
     def save_style_qml(self, layer_id, path, **kwargs):
         """Save a layer's style to a QML file."""
+        self._validate_local_file_path(path, label="Style path")
         layer = self._layer(layer_id)
 
         message, success = layer.saveNamedStyle(path)
@@ -942,38 +1027,96 @@ class LayerHandlers:
         else:
             raise CommandError(f"Failed to save style: {message}")
 
+    _EXPORT_DEADLINE_INTERVAL: ClassVar[int] = 256
+
+    def _stream_filtered_reprojected_export(
+        self, layer, output_path, target_crs, filter_expression
+    ):
+        """Stream filtered features through QgsCoordinateTransform directly to disk."""
+        dst_crs = self._parse_crs(target_crs, "target_crs")
+        ext = os.path.splitext(output_path)[1].lstrip(".")
+        driver = QgsVectorFileWriter.driverForExtension(ext) if ext else ""
+        if not driver:
+            raise CommandError(f"Unsupported output file extension for {output_path}")
+
+        options = QgsVectorFileWriter.SaveVectorOptions()
+        options.driverName = driver
+        options.fileEncoding = "UTF-8"
+
+        project = QgsProject.instance()
+        writer = QgsVectorFileWriter.create(
+            output_path,
+            layer.fields(),
+            layer.wkbType(),
+            dst_crs,
+            project.transformContext(),
+            options,
+        )
+        warnings = []
+        warning_count = 0
+        try:
+            if writer is None or writer.hasError() != WRITER_NO_ERROR:
+                err = writer.errorMessage() if writer is not None else "unknown error"
+                raise CommandError(f"Failed to create export writer for {output_path}: {err}")
+
+            transform = QgsCoordinateTransform(layer.crs(), dst_crs, project)
+            request = QgsFeatureRequest().setFilterExpression(filter_expression)
+            timeout = getattr(self, "_PROCESSING_TIMEOUT", LONG_LOOP_TIMEOUT)
+            deadline = self._make_deadline("export_layer", timeout=timeout)
+
+            for idx, feature in enumerate(layer.getFeatures(request)):
+                if idx % self._EXPORT_DEADLINE_INTERVAL == 0:
+                    deadline.check()
+                geom = feature.geometry() if feature.hasGeometry() else None
+                if geom is not None and not geom.isNull():
+                    try:
+                        geom.transform(transform)
+                    except QgsCsException as exc:
+                        warning_count += 1
+                        if len(warnings) < MAX_TRACKED_ERRORS:
+                            warnings.append(
+                                f"Feature {feature.id()} reprojection failed: {exc}"[
+                                    :MAX_ERROR_LENGTH
+                                ]
+                            )
+                        continue
+                    feature.setGeometry(geom)
+                if writer.addFeature(feature) is False:
+                    raise CommandError(
+                        f"Failed to write feature {feature.id()} to {output_path}: "
+                        f"{writer.errorMessage()}"
+                    )
+        finally:
+            del writer
+
+        result = {"ok": True, "output": output_path}
+        if warning_count:
+            result["warnings"] = warnings
+            result["warning_count"] = warning_count
+        return result
+
     def _export_vector_layer(self, layer, output_path, target_crs, filter_expression):
-        src = layer
-        # Only the first run reads the layer, so only it can skip invalid features.
-        warnings = None
         if filter_expression:
             self._check_filter_expression(layer, filter_expression)
-            r, warnings = self._run_alg_with_warnings(
+            if target_crs:
+                return self._stream_filtered_reprojected_export(
+                    layer, output_path, target_crs, filter_expression
+                )
+            _, warnings = self._run_alg_with_warnings(
                 "native:extractbyexpression",
-                {"INPUT": layer, "EXPRESSION": filter_expression, "OUTPUT": "memory:"},
+                {"INPUT": layer, "EXPRESSION": filter_expression, "OUTPUT": output_path},
             )
-            src = r["OUTPUT"]
+            return {"ok": True, "output": output_path, **warnings}
         if target_crs:
             _, saved = self._run_alg_with_warnings(
                 "native:reprojectlayer",
-                {"INPUT": src, "TARGET_CRS": target_crs, "OUTPUT": output_path},
+                {"INPUT": layer, "TARGET_CRS": target_crs, "OUTPUT": output_path},
             )
         else:
             _, saved = self._run_alg_with_warnings(
-                "native:savefeatures", {"INPUT": src, "OUTPUT": output_path}
+                "native:savefeatures", {"INPUT": layer, "OUTPUT": output_path}
             )
-        combined = {}
-        all_warnings = [
-            *((warnings or {}).get("warnings") or []),
-            *(saved.get("warnings") or []),
-        ]
-        total_warning_count = (warnings or {}).get("warning_count", 0) + saved.get(
-            "warning_count", 0
-        )
-        if all_warnings:
-            combined["warnings"] = all_warnings
-            combined["warning_count"] = total_warning_count
-        return {"ok": True, "output": output_path, **combined}
+        return {"ok": True, "output": output_path, **saved}
 
     def _export_raster_layer(self, layer, output_path, target_crs, filter_expression):
         if filter_expression:
@@ -1009,6 +1152,7 @@ class LayerHandlers:
         self, layer_id, output_path, target_crs=None, filter_expression=None, **kwargs
     ):
         """Export a vector/raster layer to disk. target_crs reprojects; format by extension."""
+        self._validate_local_output_path(output_path, label="Export output path")
         layer = self._layer(layer_id)
         if layer.type() == LAYER_VECTOR:
             return self._export_vector_layer(layer, output_path, target_crs, filter_expression)

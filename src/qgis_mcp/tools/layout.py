@@ -7,6 +7,7 @@ from mcp.types import ToolAnnotations
 from qgis_mcp.helpers import checked_timeout
 from qgis_mcp.tools.base import BaseToolset, Context
 from qgis_mcp.validation import (
+    ExportAtlasParams,
     LayoutExportParams,
     LayoutGridParams,
     RemoveLayoutItemParams,
@@ -23,6 +24,7 @@ class LayoutToolset(BaseToolset):
         mcp = self.mcp
         _send = self._send
         _confirm_destructive = self._confirm_destructive
+        timeout_long = self.context.timeout_long
 
         @mcp.tool(
             title="List Layouts",
@@ -37,7 +39,8 @@ class LayoutToolset(BaseToolset):
             title="Export Layout",
             annotations=ToolAnnotations(idempotentHint=True),
             description="Export a print layout to file. format: 'pdf', 'png', 'jpg', 'svg'. "
-            "dpi: resolution (default 300).",
+            "dpi: resolution (default 300). timeout: optional client wait budget in seconds "
+            "(socket timeout defaults to 60s, or timeout + 5s when given).",
         )
         async def export_layout(
             ctx: Context,
@@ -45,11 +48,13 @@ class LayoutToolset(BaseToolset):
             path: str,
             format: str = "pdf",
             dpi: int = 300,
+            timeout: int | None = None,
             instance: str | None = None,
         ) -> dict:
             validated = self.validate(
                 LayoutExportParams, layout_name=layout_name, path=path, dpi=dpi
             )
+            socket_timeout = timeout_long if timeout is None else checked_timeout(timeout) + 5
             return await _send(
                 "export_layout",
                 {
@@ -58,6 +63,7 @@ class LayoutToolset(BaseToolset):
                     "format": format,
                     "dpi": validated.dpi,
                 },
+                timeout=socket_timeout,
                 instance=instance,
             )
 
@@ -341,18 +347,29 @@ class LayoutToolset(BaseToolset):
             timeout: int | None = None,
             instance: str | None = None,
         ) -> dict:
-            await ctx.info(f"Exporting atlas '{layout_name}' as {format} to {output_path}")
+            validated = self.validate(
+                ExportAtlasParams,
+                layout_name=layout_name,
+                output_path=output_path,
+                format=format,
+                dpi=dpi,
+                timeout=timeout,
+            )
+            await ctx.info(
+                f"Exporting atlas '{validated.layout_name}' as {validated.format} "
+                f"to {validated.output_path}"
+            )
             params: dict[str, Any] = {
-                "layout_name": layout_name,
-                "output_path": output_path,
-                "format": format,
-                "dpi": dpi,
+                "layout_name": validated.layout_name,
+                "output_path": validated.output_path,
+                "format": validated.format,
+                "dpi": validated.dpi,
             }
-            if timeout is None:
+            if validated.timeout is None:
                 socket_timeout = timeout_long
             else:
-                params["timeout"] = checked_timeout(timeout)
-                socket_timeout = int(timeout) + 5
+                params["timeout"] = checked_timeout(validated.timeout)
+                socket_timeout = int(validated.timeout) + 5
             return await _send(
                 "export_atlas",
                 params,

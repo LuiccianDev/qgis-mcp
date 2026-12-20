@@ -28,16 +28,28 @@ from qgis_mcp.helpers import (
     make_layer_response,
     make_project_response,
     make_render_response,
+    pg_connection_confirm_message,
 )
 from qgis_mcp.tools.base import Context, FastMCP
 from qgis_mcp.validation import (
     AddRasterLayerParams,
     AddVectorLayerParams,
+    AlgorithmPaginationParams,
+    CreateNewProjectParams,
+    EvaluateExpressionParams,
+    ExportAtlasParams,
+    ExportLayerParams,
     FeatureQueryParams,
     LayerPaginationParams,
+    LoadProjectParams,
     PostgreSQLConnectionParams,
+    RasterCalculatorParams,
     RenderMapParams,
+    RunModelParams,
+    SaveProjectParams,
     SettingKeyParams,
+    SpatialJoinParams,
+    ZonalStatisticsParams,
     validate_batch_commands,
     validate_params,
 )
@@ -192,6 +204,12 @@ def _picked(kwargs: dict[str, Any], required: tuple[str, ...], optional: tuple[s
     return payload
 
 
+def _socket_timeout(kwargs: dict[str, Any]) -> int:
+    """Return TIMEOUT_LONG or caller timeout + 5s grace without mutating payload."""
+    raw = kwargs.get("timeout")
+    return TIMEOUT_LONG if raw is None else checked_timeout(raw) + 5
+
+
 def _with_timeout(payload: dict[str, Any], kwargs: dict[str, Any]) -> int:
     """Copy caller timeout onto *payload* and return the socket timeout (+5s grace)."""
     if kwargs.get("timeout") is None:
@@ -239,12 +257,37 @@ class CompoundToolset:
 
     def _register_project(self) -> None:
         async def project_load(ctx, kwargs):
-            path = kwargs["path"]
-            await ctx.info(f"Loading project: {path}")
-            return make_project_response(await self._send("load_project", {"path": path}))
+            validated = validate_params(LoadProjectParams, path=kwargs["path"])
+            if not await self._confirm_destructive(
+                ctx,
+                f"Load project '{validated.path}'? Unsaved changes to the open project will be lost.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
+            await ctx.info(f"Loading project: {validated.path}")
+            return make_project_response(await self._send("load_project", {"path": validated.path}))
+
+        async def project_create(ctx, kwargs):
+            validated = validate_params(CreateNewProjectParams, path=kwargs["path"])
+            if not await self._confirm_destructive(
+                ctx,
+                f"Create new project at '{validated.path}'? Unsaved changes to the open project "
+                "will be lost and any existing file at that path will be overwritten.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
+            return make_project_response(
+                await self._send("create_new_project", {"path": validated.path})
+            )
 
         async def project_save(ctx, kwargs):
-            payload = {"path": kwargs["path"]} if "path" in kwargs else {}
+            validated = validate_params(SaveProjectParams, path=kwargs.get("path"))
+            confirm_msg = (
+                f"Save project to '{validated.path}'? Existing files at this path will be overwritten."
+                if validated.path is not None
+                else "Save the current project? The existing project file will be overwritten."
+            )
+            if not await self._confirm_destructive(ctx, confirm_msg):
+                return {"ok": False, "message": "Cancelled by user"}
+            payload = {"path": validated.path} if validated.path is not None else {}
             return await self._send("save_project", payload)
 
         async def project_export_session(ctx, kwargs):
@@ -262,9 +305,7 @@ class CompoundToolset:
         project_actions: dict[str, _Action] = {
             "get_info": lambda ctx, kwargs: self._send("get_project_info"),
             "load": project_load,
-            "create": lambda ctx, kwargs: self._send(
-                "create_new_project", {"path": kwargs["path"]}
-            ),
+            "create": project_create,
             "save": project_save,
             "set_crs": lambda ctx, kwargs: self._send("set_project_crs", {"crs": kwargs["crs"]}),
             "create_checkpoint": lambda ctx, kwargs: self._send(
@@ -310,7 +351,7 @@ class CompoundToolset:
             ctx: Context, action: str, params: dict[str, Any] | None = None
         ) -> dict[str, Any] | list:
             result = await _dispatch("project", project_actions, ctx, action, params)
-            if action in ("create", "set_crs"):
+            if action == "set_crs":
                 return make_project_response(result)
             return result
 
@@ -367,14 +408,27 @@ class CompoundToolset:
             return make_layer_response(await self._send("add_web_layer", payload))
 
         async def layer_export(ctx, kwargs):
-            await ctx.info(f"Exporting layer to {kwargs['output_path']}")
+            validated = validate_params(
+                ExportLayerParams,
+                layer_id=kwargs["layer_id"],
+                output_path=kwargs["output_path"],
+                target_crs=kwargs.get("target_crs"),
+                filter_expression=kwargs.get("filter_expression"),
+            )
+            if not await self._confirm_destructive(
+                ctx,
+                f"Export layer {validated.layer_id} to {validated.output_path}? "
+                "Existing files at this path may be overwritten.",
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
+            await ctx.info(f"Exporting layer to {validated.output_path}")
             return await self._send(
                 "export_layer",
                 {
-                    "layer_id": kwargs["layer_id"],
-                    "output_path": kwargs["output_path"],
-                    "target_crs": kwargs.get("target_crs"),
-                    "filter_expression": kwargs.get("filter_expression"),
+                    "layer_id": validated.layer_id,
+                    "output_path": validated.output_path,
+                    "target_crs": validated.target_crs,
+                    "filter_expression": validated.filter_expression,
                 },
                 timeout=TIMEOUT_LONG,
             )
@@ -531,7 +585,12 @@ class CompoundToolset:
                 and (refusal := feature_limit_error(limit))
             ):
                 raise ToolError(refusal)
-            v = validate_params(FeatureQueryParams, limit=limit, offset=kwargs.get("offset", 0))
+            v = validate_params(
+                FeatureQueryParams,
+                limit=limit,
+                offset=kwargs.get("offset", 0),
+                expression=kwargs.get("expression"),
+            )
             payload = {
                 "layer_id": kwargs["layer_id"],
                 "limit": v.limit,
@@ -713,18 +772,18 @@ class CompoundToolset:
                 "This cannot be undone.",
             ):
                 return {"ok": False, "message": "Cancelled by user"}
-            return await self._send(
-                "import_layer_to_connection",
-                {
-                    "layer_id": kwargs["layer_id"],
-                    "provider": kwargs["provider"],
-                    "connection": kwargs["connection"],
-                    "table": table,
-                    "schema": kwargs.get("schema"),
-                    "overwrite": overwrite,
-                },
-                timeout=TIMEOUT_LONG,
-            )
+            payload: dict[str, Any] = {
+                "layer_id": kwargs["layer_id"],
+                "provider": kwargs["provider"],
+                "connection": kwargs["connection"],
+                "table": table,
+                "schema": kwargs.get("schema"),
+                "overwrite": overwrite,
+            }
+            socket_timeout = _socket_timeout(kwargs)
+            if kwargs.get("timeout") is not None:
+                payload["timeout"] = checked_timeout(kwargs["timeout"])
+            return await self._send("import_layer_to_connection", payload, timeout=socket_timeout)
 
         async def connection_execute_sql(ctx, kwargs):
             sql = kwargs["sql"]
@@ -732,16 +791,14 @@ class CompoundToolset:
                 ctx, f"Run SQL on connection '{kwargs['connection']}'?\n\n{sql}"
             ):
                 return {"ok": False, "message": "Cancelled by user"}
-            return await self._send(
-                "execute_connection_sql",
-                {
-                    "provider": kwargs["provider"],
-                    "connection": kwargs["connection"],
-                    "sql": sql,
-                    "limit": kwargs.get("limit", 100),
-                },
-                timeout=TIMEOUT_LONG,
-            )
+            payload: dict[str, Any] = {
+                "provider": kwargs["provider"],
+                "connection": kwargs["connection"],
+                "sql": sql,
+                "limit": kwargs.get("limit", 100),
+            }
+            socket_timeout = _with_timeout(payload, kwargs)
+            return await self._send("execute_connection_sql", payload, timeout=socket_timeout)
 
         async def connection_create(ctx, kwargs):
             v = validate_params(
@@ -754,6 +811,11 @@ class CompoundToolset:
                 service=kwargs.get("service"),
                 auth_config_id=kwargs.get("auth_config_id"),
             )
+            if not await self._confirm_destructive(
+                ctx,
+                pg_connection_confirm_message(v.name, v.host, v.port, v.service),
+            ):
+                return {"ok": False, "message": "Cancelled by user"}
             return await self._send(
                 "create_postgresql_connection",
                 {
@@ -780,6 +842,7 @@ class CompoundToolset:
                     "provider": kwargs["provider"],
                     "connection": kwargs["connection"],
                     "schema": kwargs.get("schema"),
+                    **({"limit": kwargs["limit"]} if kwargs.get("limit") is not None else {}),
                 },
             ),
             "add_layer": connection_add_layer,
@@ -806,7 +869,8 @@ class CompoundToolset:
                 "(str, default 'prefer': prefer|disable|allow|require|verify-ca|verify-full). Validates "
                 "the connection before saving\n"
                 "- list_tables: provider (str), connection (str), schema (str, optional - omit on "
-                "schema-aware providers to get the schema list first)\n"
+                "schema-aware providers to get the schema list first), limit (int, optional - max "
+                "tables to return, -1 for plugin maximum)\n"
                 "- add_layer: provider (str), connection (str), table (str) + schema (str, optional), "
                 "OR sql (str) for a database-side query layer; geometry_column (str, optional), "
                 "primary_key (str, optional), name (str, optional)\n"
@@ -898,7 +962,9 @@ class CompoundToolset:
                 for key in ("view_index", "dpi", "pitch", "distance", "heading")
                 if key in kwargs
             }
-            return make_image_response(await self._send("get_3d_screenshot", payload))
+            return make_image_response(
+                await self._send("get_3d_screenshot", payload, timeout=_socket_timeout(kwargs))
+            )
 
         canvas_actions: dict[str, _Action] = {
             "get_extent": lambda ctx, kwargs: self._send("get_canvas_extent"),
@@ -937,22 +1003,41 @@ class CompoundToolset:
         ) -> dict[str, Any] | list:
             return await _dispatch("canvas", canvas_actions, ctx, action, params)
 
+    async def _render_export_atlas(self, ctx: Context, kwargs: dict[str, Any]) -> dict[str, Any]:
+        v = validate_params(
+            ExportAtlasParams,
+            layout_name=kwargs["layout_name"],
+            output_path=kwargs["output_path"],
+            format=kwargs.get("format", "pdf"),
+            dpi=kwargs.get("dpi", 300),
+            timeout=kwargs.get("timeout"),
+        )
+        await ctx.info(f"Exporting atlas '{v.layout_name}'")
+        payload: dict[str, Any] = {
+            "layout_name": v.layout_name,
+            "output_path": v.output_path,
+            "format": v.format,
+            "dpi": v.dpi,
+        }
+        socket_timeout = _with_timeout(payload, kwargs)
+        return await self._send("export_atlas", payload, timeout=socket_timeout)
+
     def _register_render(self) -> None:
         async def render_map(ctx, kwargs):
             v = validate_params(
                 RenderMapParams,
                 width=kwargs.get("width", 800),
                 height=kwargs.get("height", 600),
+                path=kwargs.get("path"),
             )
             await ctx.info("Rendering map...")
             await ctx.report_progress(0, 100)
             payload: dict[str, Any] = {"width": v.width, "height": v.height}
-            path = kwargs.get("path")
-            if path:
-                payload["path"] = path
+            if v.path is not None:
+                payload["path"] = v.path
             result = await self._send("render_map_base64", payload, timeout=TIMEOUT_LONG)
             await ctx.report_progress(100, 100)
-            return make_render_response(result, v.width, v.height, path)
+            return make_render_response(result, v.width, v.height, v.path)
 
         async def render_remove_layout(ctx, kwargs):
             name = kwargs["layout_name"]
@@ -969,17 +1054,6 @@ class CompoundToolset:
             return await self._send(
                 "remove_layout_item", {"layout_name": layout_name, "item_id": item_id}
             )
-
-        async def render_export_atlas(ctx, kwargs):
-            await ctx.info(f"Exporting atlas '{kwargs['layout_name']}'")
-            payload: dict[str, Any] = {
-                "layout_name": kwargs["layout_name"],
-                "output_path": kwargs["output_path"],
-                "format": kwargs.get("format", "pdf"),
-                "dpi": kwargs.get("dpi", 300),
-            }
-            socket_timeout = _with_timeout(payload, kwargs)
-            return await self._send("export_atlas", payload, timeout=socket_timeout)
 
         render_actions: dict[str, _Action] = {
             "map": render_map,
@@ -1004,8 +1078,9 @@ class CompoundToolset:
                     "format": kwargs.get("format", "pdf"),
                     "dpi": kwargs.get("dpi", 300),
                 },
+                timeout=_socket_timeout(kwargs),
             ),
-            "export_atlas": render_export_atlas,
+            "export_atlas": self._render_export_atlas,
             **{
                 item_action: (
                     lambda ctx, kwargs, command=_LAYOUT_ITEM_COMMANDS[item_action], req=req, opt=opt: (
@@ -1107,6 +1182,12 @@ class CompoundToolset:
 
     async def _processing_run_model(self, ctx: Context, kwargs: dict[str, Any]) -> dict[str, Any]:
         model = kwargs["model"]
+        validate_params(
+            RunModelParams,
+            model=model,
+            parameters=kwargs.get("parameters"),
+            ellipsoid=kwargs.get("ellipsoid"),
+        )
         if not await self._confirm_destructive(
             ctx,
             f"Run processing model '{model}'? Models can execute multiple processing steps.",
@@ -1167,15 +1248,34 @@ class CompoundToolset:
             payload["ellipsoid"] = kwargs["ellipsoid"]
         return await self._send("start_processing_job", payload)
 
+    async def _processing_list_algorithms(
+        self, ctx: Context, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        v = validate_params(
+            AlgorithmPaginationParams,
+            limit=kwargs.get("limit", 50),
+            offset=kwargs.get("offset", 0),
+        )
+        payload = _picked(kwargs, (), ("search", "provider"))
+        payload["limit"] = v.limit
+        payload["offset"] = v.offset
+        return await self._send("list_processing_algorithms", payload)
+
+    async def _processing_list_models(self, ctx: Context, kwargs: dict[str, Any]) -> dict[str, Any]:
+        v = validate_params(
+            AlgorithmPaginationParams,
+            limit=kwargs.get("limit", 50),
+            offset=kwargs.get("offset", 0),
+        )
+        return await self._send("list_processing_models", {"limit": v.limit, "offset": v.offset})
+
     def _processing_actions(self) -> dict[str, _Action]:
         return {
             "execute": self._processing_execute,
             "execute_batch": self._processing_execute_batch,
-            "list_algorithms": lambda ctx, kwargs: self._send(
-                "list_processing_algorithms", _picked(kwargs, (), ("search", "provider"))
-            ),
+            "list_algorithms": self._processing_list_algorithms,
             "get_providers": lambda ctx, kwargs: self._send("get_processing_providers"),
-            "list_models": lambda ctx, kwargs: self._send("list_processing_models"),
+            "list_models": self._processing_list_models,
             "run_model": self._processing_run_model,
             "get_help": lambda ctx, kwargs: self._send(
                 "get_algorithm_help", {"algorithm_id": kwargs["algorithm_id"]}
@@ -1207,10 +1307,12 @@ class CompoundToolset:
                 "- execute_batch: algorithm (str), parameters_list (list[dict]), timeout (int, optional, "
                 "seconds for the whole batch, default 55), ellipsoid (str, optional) - one run per "
                 "dict, per-run success/error/skipped status\n"
-                "- list_algorithms: search (str, optional), provider (str, optional)\n"
+                "- list_algorithms: search (str, optional), provider (str, optional), "
+                "limit (int, optional, 1-500, default 50), offset (int, optional, default 0)\n"
                 "- get_help: algorithm_id (str)\n"
                 "- get_providers: no params - providers with algorithm counts and active status\n"
-                "- list_models: no params - registered Processing models (id, name, group)\n"
+                "- list_models: limit (int, optional, 1-500, default 50), "
+                "offset (int, optional, default 0) - registered Processing models (id, name, group)\n"
                 "- run_model: model (str: registered id like 'model:myflow', or a .model3 path), "
                 "parameters (dict, optional) mapping the model's input names to values; missing "
                 "output/sink parameters default to a temporary layer; ellipsoid (str, optional)\n"
@@ -1419,13 +1521,23 @@ class CompoundToolset:
             return await _dispatch("settings", settings_actions, ctx, action, params)
 
     def _register_query_tools(self) -> None:
+        async def expression_evaluate(ctx, kwargs):
+            picked = _picked(kwargs, ("expression",), ("layer_id",))
+            validated = validate_params(
+                EvaluateExpressionParams,
+                expression=picked["expression"],
+                layer_id=picked.get("layer_id"),
+            )
+            payload: dict[str, Any] = {"expression": validated.expression}
+            if validated.layer_id is not None:
+                payload["layer_id"] = validated.layer_id
+            return await self._send("evaluate_expression", payload)
+
         expression_actions: dict[str, _Action] = {
             "validate": lambda ctx, kwargs: self._send(
                 "validate_expression", _picked(kwargs, ("expression",), ("layer_id",))
             ),
-            "evaluate": lambda ctx, kwargs: self._send(
-                "evaluate_expression", _picked(kwargs, ("expression",), ("layer_id",))
-            ),
+            "evaluate": expression_evaluate,
         }
 
         @self.mcp.tool(
@@ -1637,42 +1749,68 @@ class CompoundToolset:
 
     def _register_analysis(self) -> None:
         async def analysis_spatial_join(ctx, kwargs):
+            v = validate_params(
+                SpatialJoinParams,
+                target_layer=kwargs["target_layer"],
+                join_layer=kwargs["join_layer"],
+                predicates=kwargs.get("predicates"),
+                join_fields=kwargs.get("join_fields"),
+                method=kwargs.get("method", 1),
+                prefix=kwargs.get("prefix", ""),
+                output_path=kwargs.get("output_path"),
+            )
             await ctx.info("Joining attributes by location...")
             return await self._send(
                 "spatial_join",
                 {
-                    "target_layer": kwargs["target_layer"],
-                    "join_layer": kwargs["join_layer"],
-                    "predicates": kwargs.get("predicates"),
-                    "join_fields": kwargs.get("join_fields"),
-                    "method": kwargs.get("method", 1),
-                    "prefix": kwargs.get("prefix", ""),
-                    "output_path": kwargs.get("output_path"),
+                    "target_layer": v.target_layer,
+                    "join_layer": v.join_layer,
+                    "predicates": v.predicates,
+                    "join_fields": v.join_fields,
+                    "method": v.method,
+                    "prefix": v.prefix,
+                    "output_path": v.output_path,
                 },
                 timeout=TIMEOUT_LONG,
             )
 
         async def analysis_zonal_statistics(ctx, kwargs):
+            v = validate_params(
+                ZonalStatisticsParams,
+                polygon_layer=kwargs["polygon_layer"],
+                raster_layer=kwargs["raster_layer"],
+                band=kwargs.get("band", 1),
+                prefix=kwargs.get("prefix", "_"),
+                stats=kwargs.get("stats"),
+                output_path=kwargs.get("output_path"),
+            )
             await ctx.info("Computing zonal statistics...")
             return await self._send(
                 "zonal_statistics",
                 {
-                    "polygon_layer": kwargs["polygon_layer"],
-                    "raster_layer": kwargs["raster_layer"],
-                    "band": kwargs.get("band", 1),
-                    "prefix": kwargs.get("prefix", "_"),
-                    "stats": kwargs.get("stats"),
-                    "output_path": kwargs.get("output_path"),
+                    "polygon_layer": v.polygon_layer,
+                    "raster_layer": v.raster_layer,
+                    "band": v.band,
+                    "prefix": v.prefix,
+                    "stats": v.stats,
+                    "output_path": v.output_path,
                 },
                 timeout=TIMEOUT_LONG,
             )
 
         async def analysis_raster_calculator(ctx, kwargs):
+            v = validate_params(
+                RasterCalculatorParams,
+                expression=kwargs["expression"],
+                output_path=kwargs["output_path"],
+                reference_layer=kwargs.get("reference_layer"),
+                timeout=kwargs.get("timeout"),
+            )
             await ctx.info("Computing raster expression...")
             payload: dict[str, Any] = {
-                "expression": kwargs["expression"],
-                "output_path": kwargs["output_path"],
-                "reference_layer": kwargs.get("reference_layer"),
+                "expression": v.expression,
+                "output_path": v.output_path,
+                "reference_layer": v.reference_layer,
             }
             socket_timeout = _with_timeout(payload, kwargs)
             return await self._send("raster_calculator", payload, timeout=socket_timeout)

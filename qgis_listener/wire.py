@@ -8,7 +8,11 @@ side. Must stay importable on Python 3.9 (QGIS 3.28 ships it).
 from __future__ import annotations
 
 import errno
+import html
+import re
 import struct
+from collections import deque
+from urllib.parse import unquote
 
 HEADER_STRUCT = struct.Struct(">I")  # 4-byte big-endian uint32 length prefix
 RECV_CHUNK_SIZE = 65536
@@ -45,11 +49,14 @@ BATCH_BLOCKED_COMMANDS = frozenset(
         "restore_checkpoint",
         "load_project",
         "create_new_project",
+        "save_project",
+        "export_layer",
         "export_session",
         "set_setting",
         "reload_plugin",
         "rollback_edits",
         "add_layer_from_connection",
+        "create_postgresql_connection",
         "execute_connection_sql",
         "import_layer_to_connection",
         "run_model",
@@ -70,19 +77,7 @@ HIGH_RISK_ALGORITHM_SUBSTRINGS = frozenset(
     }
 )
 HIGH_RISK_ALGORITHMS = frozenset({"native:filedownloader"})
-HIGH_RISK_PROVIDER_PREFIXES = frozenset(
-    {
-        "script:",
-        "model:",
-        "gdal:",
-        "grass:",
-        "grass7:",
-        "saga:",
-        "sagang:",
-        "otb:",
-        "pdal:",
-    }
-)
+SAFE_PROVIDER_PREFIXES = frozenset({"native:", "qgis:", "3d:"})
 PROCESSING_BATCH_INSPECTED_COMMANDS = frozenset(
     {
         "execute_processing",
@@ -91,10 +86,89 @@ PROCESSING_BATCH_INSPECTED_COMMANDS = frozenset(
     }
 )
 
+_MAX_UNQUOTE_PASSES = 5
+_AUTHCFG_RE = re.compile(r"(?:^|[^a-z0-9_])authcfg\s*=", re.IGNORECASE)
+_URI_SCHEME_RE = re.compile(r"(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*)://", re.IGNORECASE)
+_REMOTE_VSI_RE = re.compile(
+    r"/vsi(?:curl|s3|gs|az|adls|oss|swift|hdfs|webhdfs)(?:_streaming)?(?:/|\?|$)",
+    re.IGNORECASE,
+)
+_REMOTE_DRIVER_PREFIX_RE = re.compile(
+    r"^\s*(?:pg|postgres|postgresql|wfs|wms|wcs|oci|mysql|mssql|oapif|esrijson|eeda|ngw|stacit|stacta|http|https|ftp)\s*:",
+    re.IGNORECASE,
+)
+
+
+def _iter_unquoted(value: str):
+    """Yield *value* and up to ``_MAX_UNQUOTE_PASSES`` percent/entity-decoded forms."""
+    current = value
+    yield current
+    for _ in range(_MAX_UNQUOTE_PASSES):
+        decoded = html.unescape(unquote(current))
+        if decoded == current:
+            break
+        current = decoded
+        yield current
+
+
+def _unsafe_parameter_string_reason(value: str) -> str | None:
+    """Return a reason string if *value* embeds remote VSI, UNC, URI, XML, or authcfg."""
+    if "\x00" in value:
+        return "parameter contains null byte"
+    for candidate in _iter_unquoted(value):
+        stripped = candidate.strip()
+        if _AUTHCFG_RE.search(candidate):
+            return "parameter must not inject authcfg provider parameters"
+        if stripped.startswith("<"):
+            return "inline XML definitions are not allowed"
+        if stripped.startswith(("\\\\", "//")):
+            return "UNC or network share paths are not allowed"
+        for scheme in _URI_SCHEME_RE.findall(candidate):
+            if scheme.lower() != "file":
+                return f"remote URI scheme '{scheme}://' is not allowed"
+        if _REMOTE_VSI_RE.search(candidate):
+            return "remote VSI virtual filesystem paths are not allowed"
+        if _REMOTE_DRIVER_PREFIX_RE.match(candidate):
+            return "remote GDAL/OGR driver prefixes are not allowed"
+    return None
+
+
+def find_unsafe_processing_parameter(parameters: object, allowed_values=()) -> str | None:
+    """Recursively inspect nested strings in *parameters* and return the first violation reason."""
+    if parameters is None:
+        return None
+    stack = [parameters]
+    seen = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if item in allowed_values:
+                continue
+            reason = _unsafe_parameter_string_reason(item)
+            if reason is not None:
+                return reason
+        elif isinstance(item, dict):
+            obj_id = id(item)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            obj_id = id(item)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            stack.extend(item)
+    return None
+
+
+def has_high_risk_parameters(parameters: object) -> bool:
+    """Return True if *parameters* contains any remote VSI, UNC, URI, XML, or authcfg string."""
+    return find_unsafe_processing_parameter(parameters) is not None
+
 
 def is_high_risk_algorithm(algorithm: object, parameters: object = None) -> bool:
-    """Return True if *algorithm* can run SQL, write to databases, download URLs, or shell out."""
-    del parameters
+    """Return True if *algorithm* or *parameters* is high-risk or from an unlisted provider."""
     if not isinstance(algorithm, str):
         return False
     normalized = algorithm.strip().lower()
@@ -104,7 +178,9 @@ def is_high_risk_algorithm(algorithm: object, parameters: object = None) -> bool
         return True
     if any(sub in normalized for sub in HIGH_RISK_ALGORITHM_SUBSTRINGS):
         return True
-    return any(normalized.startswith(prefix) for prefix in HIGH_RISK_PROVIDER_PREFIXES)
+    if not any(normalized.startswith(prefix) for prefix in SAFE_PROVIDER_PREFIXES):
+        return True
+    return has_high_risk_parameters(parameters)
 
 
 def is_high_risk_processing_command(cmd_type: object, params: object) -> bool:
@@ -226,30 +302,43 @@ class OutboundBuffer:
     """
 
     def __init__(self, max_bytes: int = MAX_OUTBOUND_BYTES + HEADER_STRUCT.size) -> None:
-        self._buf = bytearray()
-        # How much of _buf has already been written. Dropping the written
-        # prefix after every partial send would copy the whole remainder each
-        # time, which is quadratic on exactly the payloads that need several
-        # sends (multi-MB renders through a small kernel buffer).
-        self._start = 0
+        self._chunks: deque[memoryview] = deque()
+        self._queued = 0
         self._max_bytes = max_bytes
 
     def __len__(self) -> int:
-        return len(self._buf) - self._start
+        return self._queued
 
     @property
     def pending(self) -> bool:
         """True when bytes are still waiting to be written."""
-        return len(self._buf) > self._start
+        return self._queued > 0
 
     def append(self, data: bytes) -> None:
-        """Queue *data*, raising :class:`OutboundOverflow` past the cap."""
-        if len(self) + len(data) > self._max_bytes:
+        """Queue *data* without copying, raising :class:`OutboundOverflow` past the cap."""
+        size = len(data)
+        if self._queued + size > self._max_bytes:
             raise OutboundOverflow(
                 f"outbound backlog would exceed {self._max_bytes} bytes "
-                f"({len(self)} queued, {len(data)} more) - client is not reading"
+                f"({self._queued} queued, {size} more) - client is not reading"
             )
-        self._buf.extend(data)
+        if size:
+            self._chunks.append(memoryview(data))
+            self._queued += size
+
+    def append_frame(self, payload: bytes) -> None:
+        """Queue a 4-byte length header and *payload* without copying *payload*."""
+        payload_len = len(payload)
+        total = HEADER_STRUCT.size + payload_len
+        if self._queued + total > self._max_bytes:
+            raise OutboundOverflow(
+                f"outbound backlog would exceed {self._max_bytes} bytes "
+                f"({self._queued} queued, {total} more) - client is not reading"
+            )
+        self._chunks.append(memoryview(HEADER_STRUCT.pack(payload_len)))
+        if payload_len:
+            self._chunks.append(memoryview(payload))
+        self._queued += total
 
     def flush(self, sock) -> bool:
         """Write as much as the socket accepts. True when fully drained.
@@ -257,10 +346,10 @@ class OutboundBuffer:
         Partial writes and would-block conditions leave the remainder queued
         for the next call. Real socket errors propagate.
         """
-        while self._start < len(self._buf):
-            start = self._start
+        while self._chunks:
+            chunk = self._chunks[0]
             try:
-                sent = sock.send(memoryview(self._buf)[start:])
+                sent = sock.send(chunk)
             except BlockingIOError:
                 sent = 0
             except OSError as exc:
@@ -268,15 +357,11 @@ class OutboundBuffer:
                     raise
                 sent = 0
             if sent <= 0:
-                # No progress is possible right now (would-block, or a
-                # non-blocking send returning 0): stop rather than spin.
-                # Reclaim the written prefix once it is half the buffer, so a
-                # peer that reads slowly does not hold the sent bytes as well.
-                if self._start > len(self._buf) // 2:
-                    del self._buf[: self._start]
-                    self._start = 0
                 return False
-            self._start += sent
-        del self._buf[:]  # fully drained
-        self._start = 0
+            if sent >= len(chunk):
+                self._queued -= len(chunk)
+                self._chunks.popleft()
+            else:
+                self._queued -= sent
+                self._chunks[0] = chunk[sent:]
         return True

@@ -42,7 +42,13 @@ def qgis(handlers, server_class):
     )
 
 
-def test_endpoint_mode_passes_the_auth_config_id(handlers, qgis):
+def test_endpoint_mode_passes_the_auth_config_id(handlers, plugin_handlers, qgis, monkeypatch):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    monkeypatch.setattr(
+        plugin_handlers.base.socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", port))],
+    )
     result = qgis.server.create_postgresql_connection(
         name=" warehouse ",
         connection_mode="endpoint_using_auth_manager",
@@ -227,6 +233,40 @@ def test_connection_test_never_opens_the_credentials_dialog(handlers, qgis):
             "https://tiles.example.test/map?bypass=true&format=png",
             "https://tiles.example.test/map?bypass=true&format=png",
         ),
+        (
+            "https://tiles.example.test/map?compass=north&layers=roads&zmax=18",
+            "https://tiles.example.test/map?compass=north&layers=roads&zmax=18",
+        ),
+        (
+            "host=db pg_password=SECRET_PG auth_passwd=SECRET_PW db_pass=SECRET_DB my-api-key=SECRET_AK",
+            "host=db pg_password=*** auth_passwd=*** db_pass=*** my-api-key=***",
+        ),
+        (
+            "https://api.example.test/oauth?client_secret=SEC_1&refresh_token=TOK_2&bypass=true",
+            "https://api.example.test/oauth?client_secret=***&refresh_token=***&bypass=true",
+        ),
+        (
+            "type=xyz&url=https://tiles.example.test/map?api_key%3DCANARY_PERCENT_EQ%26layers%3Droads",
+            "type=xyz&url=https://tiles.example.test/map?api_key%3D***%26layers%3Droads",
+        ),
+        (
+            "https://tiles.example.test/map?token%3dtok_lower&format=png",
+            "https://tiles.example.test/map?token%3d***&format=png",
+        ),
+        (
+            "type=xyz&http-header:cookie=CANARY_COOKIE&http-header:set-cookie=sid=CANARY_SET"
+            "&http-header:x-api-key=CANARY_X_API_KEY&http-header:x-auth-token=Bearer CANARY_TOK"
+            "&http-header:proxy-authorization=Basic%20CANARY_PROXY&http-header:user-agent=QGIS/3.34",
+            "type=xyz&http-header:cookie=***&http-header:set-cookie=***"
+            "&http-header:x-api-key=***&http-header:x-auth-token=***"
+            "&http-header:proxy-authorization=***&http-header:user-agent=QGIS/3.34",
+        ),
+        (
+            "url=https://wms.example.test/ows&http-header%3ax-api-key%3dCANARY_ENC&format=png",
+            "url=https://wms.example.test/ows&http-header%3ax-api-key%3d***&format=png",
+        ),
+        (None, ""),
+        (12345, "12345"),
     ],
 )
 def test_redact_uri_leaves_no_secret_behind(server_class, uri, expected):
@@ -251,6 +291,61 @@ def test_list_connections_redacts_uri_secrets(handlers, qgis):
     assert "access_token=***" in uri
     assert "http-header:Authorization=***" in uri
     assert "&format=png" in uri
+
+
+def test_hardened_uri_redaction_across_connections_layers_and_journal(plugin_handlers, qgis):
+    from qgis_listener.server import QgisMCPServer
+
+    test_uri = (
+        "type=xyz&url=https://tiles.example.test/map?api_key%3DCANARY_PERCENT_EQ"
+        "&client_secret=CANARY_CLIENT_SECRET&refresh_token=CANARY_REFRESH_TOKEN"
+        "&http-header:cookie=CANARY_COOKIE&http-header:x-api-key=CANARY_X_API_KEY"
+        "&http-header:proxy-authorization=Basic%20CANARY_PROXY_AUTH&bypass=true"
+    )
+    canaries = (
+        "CANARY_PERCENT_EQ",
+        "CANARY_CLIENT_SECRET",
+        "CANARY_REFRESH_TOKEN",
+        "CANARY_COOKIE",
+        "CANARY_X_API_KEY",
+        "CANARY_PROXY_AUTH",
+    )
+
+    conn = MagicMock()
+    conn.uri.return_value = test_uri
+    qgis.metadata.connections.return_value = {"wms_conn": conn}
+    conn_uri = qgis.server.list_connections(provider="wms")["connections"][0]["uri"]
+
+    class LayerServer(plugin_handlers.layers.LayerHandlers, plugin_handlers.base.HandlerBase):
+        pass
+
+    layer = MagicMock()
+    layer.id.return_value = "layer_1"
+    layer.name.return_value = "tiles"
+    layer.source.return_value = test_uri
+    layer.providerType.return_value = "wms"
+    layer.isValid.return_value = True
+    layer.crs.return_value.authid.return_value = "EPSG:3857"
+    layer_server = LayerServer()
+    layer_server._layer = lambda _lid: layer
+    layer_server._get_layer_type = lambda _l: "raster"
+    layer_server._extent_dict = lambda _e: {}
+    layer_source = layer_server.get_layer_info(layer_id="layer_1")["source"]
+
+    journal_url = QgisMCPServer._sanitize_journal_params("add_raster_layer", {"url": test_uri})[
+        "url"
+    ]
+
+    for redacted in (conn_uri, layer_source, journal_url):
+        for canary in canaries:
+            assert canary not in redacted
+        assert "api_key%3D***" in redacted
+        assert "client_secret=***" in redacted
+        assert "refresh_token=***" in redacted
+        assert "http-header:cookie=***" in redacted
+        assert "http-header:x-api-key=***" in redacted
+        assert "http-header:proxy-authorization=***" in redacted
+        assert "&bypass=true" in redacted
 
 
 @pytest.mark.parametrize(
@@ -379,3 +474,174 @@ def test_probe_connection_adds_auth_hint_when_credentials_refused(handlers, qgis
             name="fresh", connection_mode="service_only", service="s"
         )
     assert creds_mod.QgsCredentials.instance() == "gui-dialog"
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "127.0.0.1",
+        "10.0.0.5",
+        "192.168.1.10",
+        "169.254.169.254",
+        "::1",
+        "[::1]",
+        "fe80::1",
+        "[fe80::1]",
+        "fe80::1%eth0",
+        "[fe80::1%eth0]",
+        "::ffff:169.254.169.254",
+        "[::ffff:169.254.169.254]",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+    ],
+)
+def test_create_postgresql_connection_blocks_disallowed_ip_literals_by_default(
+    qgis, monkeypatch, host
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    with pytest.raises(qgis.error, match="PostgreSQL host target address is not allowed"):
+        qgis.server.create_postgresql_connection(
+            name="probe",
+            connection_mode="endpoint_using_auth_manager",
+            host=host,
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+    qgis.metadata.createConnection.assert_not_called()
+    qgis.metadata.saveConnection.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "resolved_ip",
+    ["127.0.0.1", "10.0.0.5", "169.254.169.254", "::1", "::ffff:169.254.169.254"],
+)
+def test_create_postgresql_connection_blocks_hostnames_resolving_to_disallowed_ips(
+    plugin_handlers, qgis, monkeypatch, resolved_ip
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    monkeypatch.setattr(
+        plugin_handlers.base.socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", (resolved_ip, port))],
+    )
+    with pytest.raises(qgis.error, match="PostgreSQL host target address is not allowed"):
+        qgis.server.create_postgresql_connection(
+            name="probe",
+            connection_mode="endpoint_using_auth_manager",
+            host="internal.example.test",
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+    qgis.metadata.createConnection.assert_not_called()
+    qgis.metadata.saveConnection.assert_not_called()
+
+
+def test_create_postgresql_connection_allows_local_hosts_when_opted_in_but_blocks_metadata(
+    qgis, monkeypatch
+):
+    monkeypatch.setenv("QGIS_MCP_ALLOW_LOCAL_URLS", "1")
+    for allowed_host in ("127.0.0.1", "[::1]", "10.0.0.5"):
+        qgis.metadata.createConnection.reset_mock()
+        result = qgis.server.create_postgresql_connection(
+            name="local_pg",
+            connection_mode="endpoint_using_auth_manager",
+            host=allowed_host,
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+        assert result["ok"] is True
+        qgis.metadata.createConnection.assert_called_once()
+
+    for blocked_host in (
+        "169.254.169.254",
+        "[::ffff:169.254.169.254]",
+        "[fe80::1]",
+        "fe80::1%eth0",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "240.0.0.1",
+    ):
+        qgis.metadata.createConnection.reset_mock()
+        with pytest.raises(qgis.error, match="PostgreSQL host target address is not allowed"):
+            qgis.server.create_postgresql_connection(
+                name="meta_pg",
+                connection_mode="endpoint_using_auth_manager",
+                host=blocked_host,
+                port=80,
+                database="gis",
+                auth_config_id="authcfg1",
+            )
+        qgis.metadata.createConnection.assert_not_called()
+
+
+def test_create_postgresql_connection_blocks_dns_errors_and_timeouts_before_probe(
+    plugin_handlers, qgis, monkeypatch
+):
+    import socket
+    import threading
+
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+
+    def fail_dns(host, port, **kw):
+        raise socket.gaierror("name or service not known")
+
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", fail_dns)
+    with pytest.raises(qgis.error, match="Could not resolve host in PostgreSQL host"):
+        qgis.server.create_postgresql_connection(
+            name="unresolvable",
+            connection_mode="endpoint_using_auth_manager",
+            host="nonexistent.example.test",
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+    qgis.metadata.createConnection.assert_not_called()
+
+    release = threading.Event()
+
+    def slow_dns(host, port, **kw):
+        release.wait(2.0)
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(plugin_handlers.base.socket, "getaddrinfo", slow_dns)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TIMEOUT", 0.05)
+    monkeypatch.setattr(plugin_handlers.base.HandlerBase, "_DNS_TOTAL_BUDGET", 0.05)
+    try:
+        with pytest.raises(qgis.error, match="DNS lookup timed out"):
+            qgis.server.create_postgresql_connection(
+                name="slow",
+                connection_mode="endpoint_using_auth_manager",
+                host="slow.example.test",
+                port=5432,
+                database="gis",
+                auth_config_id="authcfg1",
+            )
+        qgis.metadata.createConnection.assert_not_called()
+    finally:
+        release.set()
+
+
+def test_create_postgresql_connection_blocks_multihost_with_disallowed_target(
+    plugin_handlers, qgis, monkeypatch
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    monkeypatch.setattr(
+        plugin_handlers.base.socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", port))],
+    )
+    with pytest.raises(qgis.error, match="PostgreSQL host target address is not allowed"):
+        qgis.server.create_postgresql_connection(
+            name="multi",
+            connection_mode="endpoint_using_auth_manager",
+            host="db.example.test,169.254.169.254",
+            port=5432,
+            database="gis",
+            auth_config_id="authcfg1",
+        )
+    qgis.metadata.createConnection.assert_not_called()

@@ -37,7 +37,9 @@ class FeatureToolset(BaseToolset):
             include_geometry: bool = False,
             instance: str | None = None,
         ) -> dict[str, Any]:
-            validated = self.validate(FeatureQueryParams, limit=limit, offset=offset)
+            validated = self.validate(
+                FeatureQueryParams, limit=limit, offset=offset, expression=expression
+            )
             params: dict[str, Any] = {
                 "layer_id": layer_id,
                 "limit": validated.limit,

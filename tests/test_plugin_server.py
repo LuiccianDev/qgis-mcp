@@ -158,6 +158,20 @@ def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, 
             },
             {
                 "type": "execute_processing",
+                "params": {"algorithm": "r:custom_script", "parameters": {}},
+            },
+            {
+                "type": "execute_processing",
+                "params": {
+                    "algorithm": "native:savefeatures",
+                    "parameters": {
+                        "INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson",
+                        "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg",
+                    },
+                },
+            },
+            {
+                "type": "execute_processing",
                 "params": {"algorithm": "native:buffer", "parameters": {"OUTPUT": "memory:"}},
             },
             {
@@ -168,6 +182,8 @@ def test_batch_blocks_high_risk_processing_and_models_but_allows_benign(server, 
     )
 
     assert [r["status"] for r in results] == [
+        "error",
+        "error",
         "error",
         "error",
         "error",
@@ -283,6 +299,48 @@ def test_circular_reference_returns_internal_error(server, peer):
     assert reply["status"] == "error" and reply["internal"] is True
     assert "serializable" in reply["message"]
     assert ours in server.clients
+
+
+def test_send_response_emits_compact_json(server, peer):
+    (ours,) = server.clients
+
+    server._send_response(ours, {"status": "success", "result": {"a": 1, "b": [2, 3]}})
+    (length,) = HEADER_STRUCT.unpack(peer.recv(4))
+    raw_finite = peer.recv(length)
+    assert raw_finite == b'{"status":"success","result":{"a":1,"b":[2,3]}}'
+
+    server._send_response(ours, {"status": "success", "result": {"x": float("nan"), "y": 1}})
+    (length,) = HEADER_STRUCT.unpack(peer.recv(4))
+    raw_fallback = peer.recv(length)
+    assert raw_fallback == b'{"status":"success","result":{"x":null,"y":1}}'
+
+
+def test_json_safe_reuses_clean_subtrees_copy_on_write(server_module):
+    import math
+
+    clean_dict = {"a": 1, "b": [2, 3.5]}
+    clean_list = [{"id": 1}, {"id": 2}]
+    clean_tuple = (1, 2.5)
+    dirty_branch = {"ok": clean_dict, "bad": float("nan")}
+    root = {
+        "clean_dict": clean_dict,
+        "clean_list": clean_list,
+        "clean_tuple": clean_tuple,
+        "dirty": dirty_branch,
+    }
+
+    sanitized = server_module._json_safe(root)
+
+    assert sanitized is not root
+    assert sanitized["clean_dict"] is clean_dict
+    assert sanitized["clean_list"] is clean_list
+    assert sanitized["clean_tuple"] is clean_tuple
+    assert sanitized["dirty"] is not dirty_branch
+    assert sanitized["dirty"]["ok"] is clean_dict
+    assert sanitized["dirty"]["bad"] is None
+    assert math.isnan(dirty_branch["bad"]), "original input must not be mutated"
+    assert server_module._json_safe(clean_dict) is clean_dict
+    assert server_module._json_safe(clean_list) is clean_list
 
 
 def test_misspelled_parameter_is_rejected_not_silently_ignored(server):
@@ -1289,6 +1347,14 @@ def test_diagnose_excludes_trailing_backslash_and_cmd_metacharacter_fixes(
         "qgis/plugins/my_plugin/pwd",
         "qgis/plugins/my_plugin/passwd",
         "qgis/plugins/my_plugin/credential",
+        "qgis/connections-wms/corp/http-header/authorization",
+        "qgis/connections-xyz/tiles/http-header/cookie",
+        "qgis/connections-wfs/corp/http-header/proxy-authorization",
+        "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+        "qgis/connections-wms/corp/http-header/x-custom-auth",
+        "qgis/connections-wms/corp/http-headers/x-custom-header",
+        "qgis/connections-wms/corp/HTTP-Header/Authorization",
+        r"qgis\connections-wms\corp\HTTP-Header\X-Custom-Auth",
         "",
         "   ",
         "///",
@@ -1344,6 +1410,7 @@ def test_sensitive_or_invalid_setting_keys_are_blocked_without_touching_qgs_sett
         "qgis/sketching/sketching_enabled",
         "locale/userLocale",
         "layout/author_name",
+        "qgis/connections-wms/corp/referer",
     ],
 )
 def test_benign_setting_keys_work_in_get_set_and_batch(server, monkeypatch, benign_key):
@@ -1383,6 +1450,17 @@ def test_benign_setting_keys_work_in_get_set_and_batch(server, monkeypatch, beni
     assert batch_resp["status"] == "success"
     assert batch_resp["result"][0]["status"] == "success"
     assert batch_resp["result"][0]["result"]["value"] == "false"
+
+
+def test_setting_key_blocklists_match_between_server_and_plugin():
+    """MCP server validation and QGIS plugin handler share identical setting blocklists."""
+    import qgis_listener.handlers.system as sys_mod
+
+    import qgis_mcp.validation as val_mod
+
+    assert sys_mod._SENSITIVE_SETTING_SUBSTRINGS == val_mod._SENSITIVE_SETTING_SUBSTRINGS
+    assert sys_mod._SENSITIVE_SETTING_SEGMENTS == val_mod._SENSITIVE_SETTING_SEGMENTS
+    assert sys_mod._CONNECTION_CREDENTIAL_SEGMENTS == val_mod._CONNECTION_CREDENTIAL_SEGMENTS
 
 
 def test_read_frames_accepts_exact_max_message_size_and_rejects_one_byte_over(
@@ -1951,3 +2029,88 @@ def test_get_message_log_allows_none_level(server):
     resp = server._dispatch({"type": "get_message_log", "params": {"level": None}})
     assert resp["status"] == "success"
     assert resp["result"]["count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("cmd_type", "path", "provider"),
+    [
+        ("add_raster_layer", "/vsis3?bucket=marker-bucket&key=probe.tif", "gdal"),
+        ("add_raster_layer", "/vsigs?bucket=marker&key=a.tif", "gdal"),
+        ("add_raster_layer", "/vsizip//vsis3?bucket=marker&key=a.zip/dem.tif", "gdal"),
+        ("add_raster_layer", "/vsicurl_streaming?url=https://example.invalid/a.tif", "gdal"),
+        ("add_raster_layer", "%2Fvsis3%3Fbucket=marker-bucket&key=probe.tif", "gdal"),
+        ("add_raster_layer", "&#47;vsis3&#63;bucket=marker&amp;key=a.tif", "gdal"),
+        ("add_vector_layer", "file://marker.invalid/share/probe.csv", "delimitedtext"),
+        ("add_vector_layer", "FILE://marker.invalid/share/probe.csv", "delimitedtext"),
+        ("add_vector_layer", "file:////marker.invalid/share/probe.csv", "delimitedtext"),
+        ("add_vector_layer", "file:%2F%2Fmarker.invalid/share/probe.csv", "delimitedtext"),
+        ("add_vector_layer", r"file:\\marker.invalid\share\probe.csv", "delimitedtext"),
+        ("add_vector_layer", r"\/marker.invalid\share\probe.gpkg", "ogr"),
+        ("add_vector_layer", r"/\marker.invalid/share/probe.gpkg", "ogr"),
+        ("add_vector_layer", "%5C%2Fmarker.invalid%5Cshare%5Cprobe.gpkg", "ogr"),
+        ("add_vector_layer", "postgresql:host=marker.invalid dbname=probe", "ogr"),
+        ("add_raster_layer", "wmts:url=https://example.invalid/wmts", "gdal"),
+        ("add_vector_layer", "odbc:DSN=marker", "ogr"),
+        ("add_vector_layer", "ogcapi:https://example.invalid/ogc", "ogr"),
+        ("add_raster_layer", "xyz:https://example.invalid/{z}/{x}/{y}.png", "gdal"),
+        ("add_vector_layer", "mongodb:mongodb://marker.invalid/db", "ogr"),
+        ("add_vector_layer", "mongodbv3:mongodb://marker.invalid/db", "ogr"),
+        ("add_raster_layer", "dods:https://example.invalid/dods", "gdal"),
+        ("add_vector_layer", "postgresql%3Ahost=marker.invalid dbname=probe", "ogr"),
+    ],
+)
+def test_execute_command_rejects_remote_vsi_uri_unc_and_driver_bypasses(
+    server, plugin_handlers, monkeypatch, cmd_type, path, provider
+):
+    from unittest.mock import MagicMock
+
+    vector_ctor = MagicMock()
+    raster_ctor = MagicMock()
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", vector_ctor)
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
+
+    resp = server.execute_command(
+        {"type": cmd_type, "params": {"path": path, "provider": provider}}
+    )
+    assert resp["status"] == "error", f"Bypassed: {path}"
+    vector_ctor.assert_not_called()
+    raster_ctor.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("cmd_type", "path", "provider"),
+    [
+        ("add_vector_layer", r"C:\data\roads.gpkg", "ogr"),
+        ("add_vector_layer", "C:/data/roads.gpkg", "ogr"),
+        ("add_vector_layer", "/tmp/roads.gpkg", "ogr"),
+        ("add_vector_layer", "file:///tmp/roads.csv", "delimitedtext"),
+        ("add_vector_layer", "file://localhost/tmp/roads.csv", "delimitedtext"),
+        ("add_vector_layer", "file://LOCALHOST/tmp/roads.csv", "delimitedtext"),
+        ("add_vector_layer", "Point?crs=epsg:4326", "memory"),
+        ("add_vector_layer", "GPKG:/path/to/file.gpkg:layer_name", "ogr"),
+        ("add_raster_layer", 'NETCDF:"/path/file.nc":band', "gdal"),
+    ],
+)
+def test_execute_command_accepts_valid_local_layer_sources(
+    server, plugin_handlers, monkeypatch, cmd_type, path, provider
+):
+    from unittest.mock import MagicMock
+
+    layer = MagicMock()
+    layer.isValid.return_value = True
+    layer.id.return_value = "L1"
+    layer.name.return_value = "data"
+    layer.featureCount.return_value = 1
+    layer.width.return_value = 10
+    layer.height.return_value = 10
+    layer.crs.return_value.authid.return_value = "EPSG:4326"
+    layer.crs.return_value.isValid.return_value = True
+    layer.isSpatial.return_value = True
+
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", MagicMock(return_value=layer))
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", MagicMock(return_value=layer))
+
+    resp = server.execute_command(
+        {"type": cmd_type, "params": {"path": path, "provider": provider}}
+    )
+    assert resp["status"] == "success", f"Rejected valid path: {path} -> {resp}"

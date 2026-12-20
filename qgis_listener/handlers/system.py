@@ -56,6 +56,8 @@ _SENSITIVE_SETTING_SUBSTRINGS = (
     "private_key",
     "privatekey",
     "private-key",
+    "authorization",
+    "cookie",
 )
 
 _SENSITIVE_SETTING_SEGMENTS = frozenset(
@@ -72,6 +74,8 @@ _CONNECTION_CREDENTIAL_SEGMENTS = frozenset(
         "user",
         "password",
         "authcfg",
+        "http-header",
+        "http-headers",
     }
 )
 
@@ -310,7 +314,7 @@ class SystemHandlers:
         self._message_log.append(
             {
                 "tag": tag,
-                "message": message,
+                "message": self._redact_uri(message),
                 "level": self._LEVEL_MAP.get(int(level), str(level)),
                 "timestamp": datetime.now(tz=UTC).isoformat(),
             }
@@ -334,7 +338,7 @@ class SystemHandlers:
         if tag:
             entries = [e for e in entries if e["tag"] == tag]
         total = len(entries)
-        entries = entries[:limit]
+        entries = [{**e, "message": self._redact_uri(e.get("message"))} for e in entries[:limit]]
         return {
             "messages": entries,
             "count": len(entries),

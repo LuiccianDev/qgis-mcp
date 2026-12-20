@@ -4,6 +4,7 @@ import contextlib
 import math
 import os
 import re
+import stat
 import time
 from typing import ClassVar
 
@@ -53,17 +54,24 @@ from ..credentials import acquire_credential_lease
 from ..errors import CommandError
 from ..handlers.base import ResponsiveFeedback, _ResponsiveMixin
 from ..limits import (
+    DEFAULT_ALGORITHM_LIMIT,
+    MAX_ALGORITHM_LIMIT,
+    MAX_ALGORITHM_OFFSET,
+    MAX_ERROR_LENGTH,
     MAX_POINTS_BATCH,
+    MAX_TRACKED_ERRORS,
+    MIN_ALGORITHM_LIMIT,
     _coerce_int,
+    validate_int_range,
     validate_list_length,
     validate_raster_pixels,
 )
 from ..registry import command
-from ..wire import is_high_risk_algorithm
+from ..wire import find_unsafe_processing_parameter, is_high_risk_algorithm
 
 # Reported errors reach the caller, so keep only the informative head of them.
-_MAX_TRACKED_ERRORS = 10
-_MAX_ERROR_LENGTH = 500
+_MAX_TRACKED_ERRORS = MAX_TRACKED_ERRORS
+_MAX_ERROR_LENGTH = MAX_ERROR_LENGTH
 
 
 class _CollectingFeedback(QgsProcessingFeedback):
@@ -160,6 +168,42 @@ class ProcessingHandlers:
         "mssql:",
     )
 
+    @classmethod
+    def _validate_processing_parameters(cls, parameters):
+        """Reject remote VSI, UNC, remote URI, inline XML, and authcfg= values in *parameters*."""
+        if parameters is None:
+            return
+        reason = find_unsafe_processing_parameter(parameters)
+        if reason is None:
+            return
+        allowed_ids = frozenset()
+        with contextlib.suppress(Exception):
+            loaded_layers = QgsProject.instance().mapLayers()
+            if isinstance(loaded_layers, dict):
+                allowed_ids = frozenset(loaded_layers.keys())
+        if allowed_ids:
+            reason = find_unsafe_processing_parameter(parameters, allowed_values=allowed_ids)
+        if reason is not None:
+            raise CommandError(f"Unsafe processing parameter value rejected: {reason}")
+
+    @classmethod
+    def _is_safe_local_output_path(cls, path):
+        """Return True only when *path* is a safe regular local filesystem path (not UNC/URI/symlink)."""
+        if (
+            not isinstance(path, str)
+            or not path.strip()
+            or any(c in path for c in ("\r", "\n", "\x00"))
+        ):
+            return False
+        if "://" in path or path.startswith(cls._NON_FILE_OUTPUTS):
+            return False
+        if find_unsafe_processing_parameter(path) is not None:
+            return False
+        if os.path.islink(path):
+            return False
+        real = os.path.realpath(path)
+        return find_unsafe_processing_parameter(real) is None
+
     def _run_alg_with_warnings(self, algorithm, parameters):
         """_run_alg, plus the non-fatal errors it reported as response keys (#52)."""
         feedback = _ResponsiveFeedback(self._PROCESSING_TIMEOUT)
@@ -184,6 +228,7 @@ class ProcessingHandlers:
         """
         import processing
 
+        self._validate_processing_parameters(parameters)
         if feedback is None:
             feedback = _ResponsiveFeedback(self._PROCESSING_TIMEOUT)
         declared = dict(parameters)
@@ -275,7 +320,7 @@ class ProcessingHandlers:
             if not isinstance(value, str) or not value:
                 continue
             path = value.split("|", 1)[0]
-            if "://" in path or path.startswith(self._NON_FILE_OUTPUTS):
+            if not self._is_safe_local_output_path(path):
                 continue
             parent = os.path.dirname(path)
             # A parent that does not exist means this is not a plain filesystem
@@ -305,25 +350,37 @@ class ProcessingHandlers:
         """
         state = {}
         for path in self._output_paths(algorithm, parameters):
-            if os.path.isfile(path):
-                st = original = os.stat(path)
-                with contextlib.suppress(OSError):
-                    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns - 10_000_000_000))
-                    st = os.stat(path)
-                state[path] = ((st.st_mtime_ns, st.st_size), original)
+            if not self._is_safe_local_output_path(path):
+                continue
+            try:
+                st = original = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            with contextlib.suppress(OSError):
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns - 10_000_000_000))
+                st = os.lstat(path)
+            state[path] = ((st.st_mtime_ns, st.st_size), original)
         return state
 
-    @staticmethod
-    def _unchanged_outputs(before):
+    @classmethod
+    def _unchanged_outputs(cls, before):
         """Files from *before* that the run did not touch, their mtime restored."""
         unchanged = []
         for path, (stamp, original) in before.items():
-            if os.path.isfile(path):
-                st = os.stat(path)
-                if (st.st_mtime_ns, st.st_size) == stamp:
-                    unchanged.append(path)
-                    with contextlib.suppress(OSError):
-                        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+            if not cls._is_safe_local_output_path(path):
+                continue
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if (st.st_mtime_ns, st.st_size) == stamp:
+                unchanged.append(path)
+                with contextlib.suppress(OSError):
+                    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
         return unchanged
 
     @command
@@ -386,6 +443,8 @@ class ProcessingHandlers:
             QgsProcessingParameterVectorDestination,
             QgsProcessingParameterRasterDestination,
         )
+        if not isinstance(parameters, dict):
+            raise CommandError(f"parameters must be a dict, got {type(parameters).__name__}")
         run_parameters = dict(parameters)
         for param in alg.destinationParameterDefinitions():
             value = run_parameters.get(param.name())
@@ -417,6 +476,9 @@ class ProcessingHandlers:
         this socket keeps answering while it does. Outputs are verified, and
         loaded if asked, on the main thread when it finishes (_finish_job).
         """
+        self._require_str(algorithm, "algorithm")
+        self._require_dict(parameters, "parameters")
+        self._validate_processing_parameters(parameters)
         from processing.tools import dataobjects
         from qgis.core import QgsProcessingAlgRunnerTask
 
@@ -606,32 +668,79 @@ class ProcessingHandlers:
         return self._job_summary(job)
 
     @command
-    def list_processing_algorithms(self, search=None, provider=None, **kwargs):
+    def list_processing_algorithms(
+        self, search=None, provider=None, limit=DEFAULT_ALGORITHM_LIMIT, offset=0, **kwargs
+    ):
         if search is not None:
             self._require_str(search, "search")
         if provider is not None:
             self._require_str(provider, "provider")
+        limit = validate_int_range(limit, "limit", MIN_ALGORITHM_LIMIT, MAX_ALGORITHM_LIMIT)
+        offset = validate_int_range(offset, "offset", 0, MAX_ALGORITHM_OFFSET)
         search_lower = search.lower() if search else None
         registry = QgsApplication.processingRegistry()
-        algorithms = []
 
-        for alg in registry.algorithms():
-            if provider and alg.provider().id() != provider:
-                continue
-            if search_lower:
-                in_id = search_lower in alg.id().lower()
-                in_name = search_lower in alg.displayName().lower()
-                if not in_id and not in_name:
-                    continue
-            algorithms.append(
-                {
-                    "id": alg.id(),
-                    "name": alg.displayName(),
-                    "provider": alg.provider().id(),
+        if provider:
+            prov = registry.providerById(provider)
+            if prov is None:
+                return {
+                    "algorithms": [],
+                    "count": 0,
+                    "total_count": 0,
+                    "offset": offset,
+                    "limit": limit,
                 }
-            )
+            source_algs = prov.algorithms()
+        else:
+            source_algs = registry.algorithms()
 
-        return {"algorithms": algorithms, "count": len(algorithms)}
+        deadline = self._make_deadline("list_processing_algorithms")
+        algorithms = []
+        page_end = offset + limit
+
+        if search_lower:
+            total_count = 0
+            for alg in source_algs:
+                deadline.check()
+                alg_id = alg.id()
+                alg_name = None
+                if search_lower not in alg_id.lower():
+                    alg_name = alg.displayName()
+                    if search_lower not in alg_name.lower():
+                        continue
+                if offset <= total_count < page_end:
+                    if alg_name is None:
+                        alg_name = alg.displayName()
+                    provider_id = provider if provider else alg.provider().id()
+                    algorithms.append(
+                        {
+                            "id": alg_id,
+                            "name": alg_name,
+                            "provider": provider_id,
+                        }
+                    )
+                total_count += 1
+        else:
+            all_algs = list(source_algs)
+            total_count = len(all_algs)
+            for alg in all_algs[offset:page_end]:
+                deadline.check()
+                provider_id = provider if provider else alg.provider().id()
+                algorithms.append(
+                    {
+                        "id": alg.id(),
+                        "name": alg.displayName(),
+                        "provider": provider_id,
+                    }
+                )
+
+        return {
+            "algorithms": algorithms,
+            "count": len(algorithms),
+            "total_count": total_count,
+            "offset": offset,
+            "limit": limit,
+        }
 
     @command
     def get_algorithm_help(self, algorithm_id, **kwargs):
@@ -862,7 +971,12 @@ class ProcessingHandlers:
 
     def _make_input_definition(self, spec):
         """Build a QgsProcessingParameterDefinition from a JSON spec dict."""
-        raw_type = (spec.get("type") or "string").lower()
+        spec_type = spec.get("type")
+        if spec_type is None:
+            raw_type = "string"
+        else:
+            self._require_str(spec_type, "input 'type'")
+            raw_type = (spec_type or "string").lower()
         type_name = self._INPUT_ALIASES.get(raw_type, raw_type)
         name = spec["name"]
         description = spec.get("description", name)
@@ -1211,25 +1325,63 @@ class ProcessingHandlers:
         }
 
     @command
-    def list_processing_models(self, **kwargs):
+    def list_processing_models(self, limit=DEFAULT_ALGORITHM_LIMIT, offset=0, **kwargs):
         """List registered Processing models (provider 'model')."""
+        limit = validate_int_range(limit, "limit", MIN_ALGORITHM_LIMIT, MAX_ALGORITHM_LIMIT)
+        offset = validate_int_range(offset, "offset", 0, MAX_ALGORITHM_OFFSET)
         registry = QgsApplication.processingRegistry()
+        prov = registry.providerById("model")
+        if prov is None:
+            return {
+                "models": [],
+                "count": 0,
+                "total_count": 0,
+                "offset": offset,
+                "limit": limit,
+            }
+        all_models = list(prov.algorithms())
+        total_count = len(all_models)
+        deadline = self._make_deadline("list_processing_models")
         models = []
-        for alg in registry.algorithms():
-            if alg.provider().id() == "model":
-                models.append({"id": alg.id(), "name": alg.displayName(), "group": alg.group()})
-        return {"models": models, "count": len(models)}
+        for alg in all_models[offset : offset + limit]:
+            deadline.check()
+            models.append({"id": alg.id(), "name": alg.displayName(), "group": alg.group()})
+        return {
+            "models": models,
+            "count": len(models),
+            "total_count": total_count,
+            "offset": offset,
+            "limit": limit,
+        }
+
+    def _validate_local_model_path(self, path):
+        """Validate *path* syntax and verify it resolves to a regular local .model3 file."""
+        stripped = self._validate_local_file_path(path, label="Model path", check_vsi=True)
+        canonical = os.path.realpath(stripped)
+        if not canonical.lower().endswith(".model3"):
+            raise CommandError("Model path must resolve to a local .model3 file")
+        if not os.path.isfile(canonical):
+            raise CommandError(f"Model file not found or not a regular file: {path}")
+        return canonical
 
     @command
     def run_model(self, model, parameters=None, ellipsoid=None, **kwargs):
         """Run a Processing model by registered id or by .model3 file path."""
         from qgis.core import QgsProcessingDestinationParameter
 
+        if not isinstance(model, str) or not model.strip():
+            raise CommandError("Model identifier or path must be a non-empty string")
+        if self._CONTROL_CHAR_RE.search(model):
+            raise CommandError("Model identifier or path must not contain control characters")
+        if parameters is not None:
+            self._require_dict(parameters, "parameters")
+
         parameters = dict(parameters or {})
         registry = QgsApplication.processingRegistry()
-        if isinstance(model, str) and model.lower().endswith(".model3"):
+        if model.strip().lower().endswith(".model3"):
+            canonical_path = self._validate_local_model_path(model)
             alg = QgsProcessingModelAlgorithm()
-            if not alg.fromFile(model):
+            if not alg.fromFile(canonical_path):
                 raise CommandError(f"Failed to load model file: {model}")
             alg.initAlgorithm()
             target = alg
@@ -1299,6 +1451,8 @@ class ProcessingHandlers:
             raise CommandError(
                 f"parameters_list must be a list, got {type(parameters_list).__name__}"
             )
+        for params in parameters_list:
+            self._validate_processing_parameters(params)
         budget = self._parse_timeout(timeout, self._PROCESSING_TIMEOUT)
         if ellipsoid is not None:
             # Once, up front: a bad ellipsoid is not a per-run failure.
@@ -1397,6 +1551,7 @@ class ProcessingHandlers:
         self, expression, output_path, reference_layer=None, timeout=None, **kwargs
     ):
         """Band math via QgsRasterCalculator. Reference loaded rasters as 'name@band'."""
+        self._validate_local_output_path(output_path, "Raster calculator output_path")
         budget = self._parse_timeout(timeout, self._PROCESSING_TIMEOUT)
         from qgis.analysis import QgsRasterCalculator
 
@@ -1454,6 +1609,8 @@ class ProcessingHandlers:
         stats: list of int codes (0=count,1=sum,2=mean,3=median,4=stdev,5=min,
         6=max,7=range,8=minority,9=majority,10=variety,11=variance).
         """
+        if output_path is not None:
+            self._validate_local_output_path(output_path, "Zonal statistics output_path")
         poly = self._get_vector_layer(polygon_layer)
         rast = self._get_raster_layer(raster_layer)
         params = {
@@ -1578,6 +1735,8 @@ class ProcessingHandlers:
         4=overlaps,5=within,6=crosses). method: 0=one-to-many, 1=first match,
         2=largest overlap.
         """
+        if output_path is not None:
+            self._validate_local_output_path(output_path, "Spatial join output_path")
         method = self._parse_int(method, "method")
         target = self._get_vector_layer(target_layer)
         join = self._get_vector_layer(join_layer)

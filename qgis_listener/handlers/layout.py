@@ -16,13 +16,14 @@ from qgis.core import (
 )
 from qgis.PyQt.QtGui import QColor
 
-from ..compat import LAYOUT_SUCCESS, RENDER_UNIT_POINTS
+from ..compat import LAYOUT_SUCCESS, LAYOUT_UNIT_MM, RENDER_UNIT_POINTS
 from ..errors import CommandError
 from ..handlers.base import ResponsiveFeedback
 from ..limits import (
     MAX_ATLAS_PAGES,
     MAX_FONT_SIZE,
     MAX_LAYOUT_COORD,
+    MAX_LAYOUT_EXPORT_PIXELS,
     MAX_LAYOUT_SIZE,
     MAX_LAYOUT_TABLE_ROWS,
     MIN_LAYOUT_COORD,
@@ -31,6 +32,7 @@ from ..limits import (
     validate_dpi,
     validate_finite_float,
     validate_int_range,
+    validate_layout_export_pixels,
 )
 from ..registry import command
 
@@ -64,12 +66,72 @@ class LayoutHandlers:
         ),
     )
 
+    @staticmethod
+    def _page_size_mm(page, converter):
+        """Return ``(width_mm, height_mm)`` for *page*, or ``None`` if unavailable."""
+        size = page.pageSize()
+        if size is None:
+            return None
+        if converter is not None and LAYOUT_UNIT_MM is not None:
+            converted = converter.convert(size, LAYOUT_UNIT_MM)
+            cw, ch = converted.width(), converted.height()
+            if (
+                isinstance(cw, (int, float))
+                and not isinstance(cw, bool)
+                and isinstance(ch, (int, float))
+                and not isinstance(ch, bool)
+            ):
+                return cw, ch
+        w, h = size.width(), size.height()
+        if (
+            isinstance(w, (int, float))
+            and not isinstance(w, bool)
+            and isinstance(h, (int, float))
+            and not isinstance(h, bool)
+        ):
+            return w, h
+        return None
+
+    @classmethod
+    def _check_layout_raster_bounds(cls, layout, dpi):
+        """Reject raster layout exports whose output pixel count exceeds the cap."""
+        pages = layout.pageCollection()
+        page_count = pages.pageCount() if pages is not None else 0
+        if isinstance(page_count, bool) or not isinstance(page_count, int) or page_count <= 0:
+            return
+        converter = None
+        render_ctx = getattr(layout, "renderContext", None)
+        if callable(render_ctx):
+            rc = render_ctx()
+            mc = getattr(rc, "measurementConverter", None)
+            if callable(mc):
+                converter = mc()
+        total_pixels = 0
+        for idx in range(page_count):
+            page = pages.page(idx)
+            if page is None:
+                continue
+            dims = cls._page_size_mm(page, converter)
+            if dims is None:
+                continue
+            px_w, px_h = validate_layout_export_pixels(dims[0], dims[1], dpi)
+            total_pixels += px_w * px_h
+        if total_pixels > MAX_LAYOUT_EXPORT_PIXELS:
+            raise CommandError(
+                f"Layout export total pixel count ({total_pixels:,} pixels across "
+                f"{page_count} pages) exceeds maximum allowed ({MAX_LAYOUT_EXPORT_PIXELS:,} "
+                "pixels). Lower 'dpi' or reduce page size."
+            )
+
     @command
     def export_layout(self, layout_name, path, format="pdf", dpi=300, **kwargs):
         dpi = validate_dpi(dpi)
         self._require_str(format, "format")
+        self._validate_local_file_path(path, label="Export path")
         settings_name, method = self._pick(self._LAYOUT_EXPORTS, format.lower(), "format")
         layout = self._get_layout(layout_name)
+        if method == "exportToImage":
+            self._check_layout_raster_bounds(layout, dpi)
         exporter = QgsLayoutExporter(layout)
         settings = getattr(QgsLayoutExporter, settings_name)()
         settings.dpi = dpi
@@ -154,9 +216,7 @@ class LayoutHandlers:
         map_item.attemptMove(QgsLayoutPoint(x, y))
         map_item.attemptResize(QgsLayoutSize(width, height))
         target_extent = (
-            QgsRectangle(xmin, ymin, xmax, ymax)
-            if extent is not None
-            else self.iface.mapCanvas().extent()
+            QgsRectangle(xmin, ymin, xmax, ymax) if extent is not None else self._canvas().extent()
         )
         map_item.zoomToExtent(target_extent)
         if scale is not None:
@@ -290,7 +350,14 @@ class LayoutHandlers:
     ):
         """Add a legend to a print layout, linked to a map item."""
         x, y, width, height = self._parse_layout_geometry(x, y, width, height)
-        layers = [self._layer(lid) for lid in layer_ids] if layer_ids is not None else None
+        if layer_ids is not None:
+            if not isinstance(layer_ids, list):
+                raise CommandError(
+                    f"layer_ids must be a list of layer IDs, got {type(layer_ids).__name__}"
+                )
+            layers = [self._layer(lid) for lid in layer_ids]
+        else:
+            layers = None
         layout = self._get_layout(layout_name)
         legend = QgsLayoutItemLegend(layout)
         legend.setTitle(title)
@@ -430,6 +497,7 @@ class LayoutHandlers:
     @command
     def export_atlas(self, layout_name, output_path, format="pdf", dpi=300, timeout=None, **kwargs):
         """Export an atlas: single multi-page PDF, or one image file per feature."""
+        self._validate_local_output_path(output_path, label="Atlas output_path")
         dpi = validate_dpi(dpi)
         self._require_str(format, "format")
         fmt = format.lower()
@@ -452,7 +520,12 @@ class LayoutHandlers:
             result, error = QgsLayoutExporter.exportToPdf(atlas, output_path, settings, feedback)
         elif fmt in ("png", "jpg", "jpeg", "tif", "tiff"):
             self._check_safe_filename(layout_name, "Atlas layout_name")
-            os.makedirs(output_path, exist_ok=True)
+            try:
+                os.makedirs(output_path, exist_ok=True)
+            except OSError as exc:
+                raise CommandError(
+                    f"Failed to create atlas output directory {output_path}: {exc}"
+                ) from exc
             settings = QgsLayoutExporter.ImageExportSettings()
             settings.dpi = dpi
             base = os.path.join(output_path, layout_name)
