@@ -136,6 +136,15 @@ You can also view or apply these configurations inside QGIS from `Plugins` › `
 | `QGIS_MCP_LOG_FILE` | `~/.local/share/qgis-mcp/server.log` | Log file path (empty to disable) |
 | `QGIS_MCP_LOG_LEVEL` | `INFO` | File log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `QGIS_MCP_TOOL_MODE` | `granular` | `granular` (128 tools) or `compound` (27 grouped tools) |
+| `QGIS_MCP_AUTO_CONFIRM` | on | Skip server-side elicitation by default; set to `0`/`false`/`no`/`off` to elicit |
+| `QGIS_MCP_ALLOW_LOCAL_URLS` | off | Allow `add_web_layer` and `create_postgresql_connection` to target loopback or RFC 1918 private hosts |
+
+### Runtime behavior notes for agents
+
+- **`qgis://layers` resource:** Queries `get_layers` with `include_counts=False` (skipping `featureCount()` calls) so routine inspection stays fast on slow or remote layers; falls back cleanly on older plugins.
+- **`layer_id` completions:** Cached per event loop with singleflight coalescing (`10s` TTL, including empty projects), `2s` fail-fast timeout, cached `ids_only` capability detection, and `5s` negative error backoff when QGIS is unreachable or busy.
+- **Processing pagination:** `list_processing_algorithms` and `list_processing_models` default to `limit=50` (max `500`) and return `total_count`, `offset`, and `limit` using direct `providerById()` lookups.
+- **Architecture and security references:** See [`docs/architecture.md`](architecture.md) and [`docs/security.md`](security.md).
 
 ---
 
