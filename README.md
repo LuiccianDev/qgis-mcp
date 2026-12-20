@@ -356,7 +356,7 @@ Groups: `system`, `project`, `layer`, `features`, `selection`, `style`, `canvas`
 | `QGIS_MCP_LOG_LEVEL` | `INFO` | File log level |
 | `QGIS_MCP_TOOL_MODE` | `granular` | `granular` (128 tools) or `compound` (27 grouped) |
 | `QGIS_MCP_AUTO_CONFIRM` | on | Confirmation elicitation on destructive tools (`execute_code`, `remove_layer`, `delete_features`, ...) is skipped by default. Set to `0`/`false`/`no`/`off` to elicit anyway. |
-| `QGIS_MCP_ALLOW_LOCAL_URLS` | off | Set to `1`/`true`/`yes`/`on` to allow `add_web_layer` to target loopback or RFC 1918 private hosts (e.g. local GeoServer/tile server). Link-local metadata and reserved IP ranges stay blocked. |
+| `QGIS_MCP_ALLOW_LOCAL_URLS` | off | Set to `1`/`true`/`yes`/`on` to allow `add_web_layer` and `create_postgresql_connection` to target loopback or RFC 1918 private hosts (e.g. local GeoServer/PostGIS). Link-local metadata (`169.254.0.0/16`, `fe80::/10`), multicast, reserved (non-loopback), and unspecified addresses stay blocked. |
 
 ### Token and authentication
 
@@ -369,7 +369,7 @@ The recommended way to turn authentication on is inside the plugin: open **Setup
 | Windows | `%APPDATA%\qgis-mcp\token` |
 | Linux / macOS | `$XDG_CONFIG_HOME/qgis-mcp/token` (default `~/.config/qgis-mcp/token`) |
 
-- **Generate new token** rotates it. Both halves read the file on every command, so the new value takes effect on the next one and clients need no reconfiguration.
+- **Generate new token** rotates it. Both halves cache the token file by stat signature (`mtime_ns`, `size`, `inode`) and invalidate immediately on rotation or revocation, so the new value takes effect on the next command without restarting either process or reconfiguring clients.
 - **Revoke** deletes the file and disables authentication again. The UI asks before either action.
 - A client configured with the old token stops working after a rotation; copy the new value into the client's `env` block only if you set `QGIS_MCP_TOKEN` there.
 
@@ -413,6 +413,22 @@ Set a window's port in the dropdown next to the Luiccian QGIS Listener toolbar b
 - Each instance has its own pooled connection and its own lock, so two QGIS windows can be driven concurrently.
 - **Not supported with `QGIS_MCP_TOOL_MODE=compound`.** Compound tools carry no `instance` argument, so configuring more than one instance in compound mode refuses to start.
 - `QGIS_MCP_TOKEN` is shared across instances: the same secret must be set in every QGIS.
+
+---
+
+## Architecture and Security
+
+Luiccian QGIS MCP separates the standalone MCP server (`src/qgis_mcp/`, `Apache-2.0`) from the QGIS listener plugin (`qgis_listener/`, `GPL-2.0-or-later`) across a length-prefixed TCP socket with independent defense-in-depth checks on both sides:
+
+- **Zero-copy framing and transport:** Chunked `OutboundBuffer` (`memoryview` queue), compact JSON responses, copy-on-write sanitization, zero-copy client reads, scatter-gather `sendmsg` on POSIX (with `sendall` fallback on Windows), and stat-cached token reads.
+- **Responsiveness and resource bounds:** `CooperativeDeadline` and `ResponsiveFeedback` (50 ms Qt event pumping), configurable `timeout` budgets on heavy database/layout/3D commands, chunked checkpoints with feature caps, streaming filtered vector exports, `MAX_LAYOUT_EXPORT_PIXELS` bounds, and paginated Processing listings (`limit=50`, max `500`, `total_count`).
+- **Defense in depth:** Constant-time token auth (`MAX_AUTH_FAILURES = 5`), SSRF host validation for WMS/WFS and PostgreSQL (`QGIS_MCP_ALLOW_LOCAL_URLS`), unified local path validation (blocking UNC, `/vsi*`, `authcfg=`, inline XML, and remote URIs), AST denylist for unsafe expression functions, safe-provider allowlist (`native:`, `qgis:`, `3d:`), URI/message-log redaction, and shared `BATCH_BLOCKED_COMMANDS`.
+
+For full diagrams and technical reference, see:
+
+- [Architecture](https://github.com/LuiccianDev/qgis-mcp/blob/master/docs/architecture.md) — process boundaries, wire protocol, concurrency, caching, and resource caps
+- [Security Model](https://github.com/LuiccianDev/qgis-mcp/blob/master/docs/security.md) — trust boundaries, SSRF/path/AST/Processing controls, and redaction
+- [Agent Integration](https://github.com/LuiccianDev/qgis-mcp/blob/master/docs/agent-integration.md) — MCP client setup, compound mode, resources, completions, and workflow examples
 
 ---
 
