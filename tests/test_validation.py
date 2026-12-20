@@ -9,6 +9,8 @@ from pydantic import ValidationError
 
 from qgis_mcp.helpers import ToolError
 from qgis_mcp.validation import (
+    COMMAND_PARAM_MODELS,
+    AlgorithmPaginationParams,
     BatchCommandItem,
     CanvasScaleParams,
     CoordinateBbox,
@@ -397,6 +399,21 @@ class TestExtendedValidationModels:
         with pytest.raises(ValidationError):
             LayerPaginationParams(offset=-1)
 
+    def test_algorithm_pagination_params(self):
+        defaults = AlgorithmPaginationParams()
+        assert defaults.limit == 50
+        assert defaults.offset == 0
+        assert COMMAND_PARAM_MODELS["list_processing_algorithms"] is AlgorithmPaginationParams
+        assert COMMAND_PARAM_MODELS["list_processing_models"] is AlgorithmPaginationParams
+        with pytest.raises(ValidationError):
+            AlgorithmPaginationParams(limit=0)
+        with pytest.raises(ValidationError):
+            AlgorithmPaginationParams(limit=501)
+        with pytest.raises(ValidationError):
+            AlgorithmPaginationParams(offset=-1)
+        with pytest.raises(ValidationError):
+            AlgorithmPaginationParams(offset=100_001)
+
     def test_layer_style_params(self):
         params = LayerStyleParams(opacity=0.5, classes=7, color="#ff0000", size=4.5)
         assert params.opacity == 0.5
@@ -511,6 +528,7 @@ class TestSettingKeyParams:
             "locale/userLocale",
             "layout/author_name",
             "qgis/digitizing/default_snap_mode",
+            "qgis/connections-wms/corp/referer",
         ],
     )
     def test_benign_keys_accepted(self, key):
@@ -526,6 +544,14 @@ class TestSettingKeyParams:
             r"PostgreSQL\connections\demo\password",
             "qgis/connections-wms/demo/password",
             "qgis/connections-wms/demo/username",
+            "qgis/connections-wms/corp/http-header/authorization",
+            "qgis/connections-xyz/tiles/http-header/cookie",
+            "qgis/connections-wfs/corp/http-header/proxy-authorization",
+            "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+            "qgis/connections-wms/corp/http-header/x-custom-auth",
+            "qgis/connections-wms/corp/http-headers/x-custom-header",
+            "qgis/connections-wms/corp/HTTP-Header/Authorization",
+            r"qgis\connections-wms\corp\HTTP-Header\X-Custom-Auth",
             "proxy/proxyPassword",
             "/proxy/proxyPassword",
             "proxy/proxyUser",
@@ -553,11 +579,19 @@ class TestSettingKeyParams:
             validate_params(SettingKeyParams, key=key)
 
     def test_batch_command_item_rejects_sensitive_setting_key(self):
-        with pytest.raises(ValidationError):
-            BatchCommandItem(
-                type="get_setting",
-                params={"key": "proxy/proxyPassword"},
-            )
+        for key in (
+            "proxy/proxyPassword",
+            "qgis/connections-wms/corp/http-header/authorization",
+            "qgis/connections-xyz/tiles/http-header/cookie",
+            "qgis/connections-wfs/corp/http-header/proxy-authorization",
+            "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+            "qgis/connections-wms/corp/http-header/x-custom-auth",
+        ):
+            with pytest.raises(ValidationError):
+                BatchCommandItem(
+                    type="get_setting",
+                    params={"key": key},
+                )
         ok = BatchCommandItem(
             type="get_setting",
             params={"key": "qgis/sketching/sketching_enabled"},
@@ -792,6 +826,26 @@ class TestValidateBatchCommands:
         batch = [{"type": "set_canvas_scale", "params": params}]
         assert validate_batch_commands(batch) == batch
 
+    def test_rejects_create_postgresql_connection_in_batch(self):
+        from qgis_mcp.validation import validate_batch_commands
+
+        with pytest.raises(ToolError, match="create_postgresql_connection"):
+            validate_batch_commands(
+                [
+                    {
+                        "type": "create_postgresql_connection",
+                        "params": {
+                            "name": "probe_loopback",
+                            "connection_mode": "endpoint_using_auth_manager",
+                            "host": "127.0.0.1",
+                            "port": 5432,
+                            "database": "probe_db",
+                            "auth_config_id": "test_cfg",
+                        },
+                    }
+                ]
+            )
+
 
 class TestLocalLayerPathValidation:
     """Tests for local layer path validation in AddVectorLayerParams, AddRasterLayerParams, and batch."""
@@ -802,9 +856,16 @@ class TestLocalLayerPathValidation:
             "/tmp/roads.gpkg",
             "/data/roads.gpkg|layername=streets",
             r"C:\data\roads.gpkg",
+            "C:/data/roads.gpkg",
             "/data/mosaic.vrt",
+            "file:///tmp/roads.csv",
             "file:///tmp/points.csv?delimiter=,&xField=x&yField=y",
+            "file://localhost/tmp/roads.csv",
+            "file://LOCALHOST/tmp/roads.csv",
+            "Point?crs=epsg:4326",
             "Point?crs=epsg:4326&field=id:integer",
+            "GPKG:/path/to/file.gpkg:layer_name",
+            'NETCDF:"/path/file.nc":band',
         ],
     )
     def test_valid_local_paths_accepted(self, good_path):
@@ -835,6 +896,30 @@ class TestLocalLayerPathValidation:
             r"\\192.0.2.1\share\probe.gpkg",
             "//192.0.2.1/share/probe.gpkg",
             "&#47;&#47;192.0.2.1/share/probe.gpkg",
+            r"\/marker.invalid\share\probe.gpkg",
+            r"/\marker.invalid/share/probe.gpkg",
+            "%5C%2Fmarker.invalid%5Cshare%5Cprobe.gpkg",
+            "/vsis3?bucket=marker-bucket&key=probe.tif",
+            "/vsigs?bucket=marker&key=a.tif",
+            "/vsizip//vsis3?bucket=marker&key=a.zip/layer.shp",
+            "/vsicurl_streaming?url=https://example.invalid/a.tif",
+            "%2Fvsis3%3Fbucket=marker-bucket&key=probe.tif",
+            "&#47;vsis3&#63;bucket=marker&amp;key=a.tif",
+            "file://marker.invalid/share/probe.csv",
+            "FILE://marker.invalid/share/probe.csv",
+            "file:////marker.invalid/share/probe.csv",
+            "file:%2F%2Fmarker.invalid/share/probe.csv",
+            r"file:\\marker.invalid\share\probe.csv",
+            "https://example.invalid/roads.geojson",
+            "postgresql:host=marker.invalid dbname=probe",
+            "wmts:url=https://example.invalid/wmts",
+            "odbc:DSN=marker",
+            "ogcapi:https://example.invalid/ogc",
+            "xyz:https://example.invalid/{z}/{x}/{y}.png",
+            "mongodb:mongodb://marker.invalid/db",
+            "mongodbv3:mongodb://marker.invalid/db",
+            "dods:https://example.invalid/dods",
+            "postgresql%3Ahost=marker.invalid dbname=probe",
         ],
     )
     def test_inline_xml_unc_and_invalid_paths_rejected(self, bad_path):
@@ -869,3 +954,78 @@ class TestLocalLayerPathValidation:
                 type="add_vector_layer",
                 params={"path": None},
             )
+
+
+class TestExpressionSafetyValidation:
+    """Tests for lightweight Pydantic expression function denylist."""
+
+    @pytest.mark.parametrize(
+        "blocked_expr",
+        [
+            "env('QGIS_MCP_TEST_MARKER')",
+            "ENV('QGIS_MCP_TEST_MARKER')",
+            "env ('QGIS_MCP_TEST_MARKER')",
+            "eval(\"env('QGIS_MCP_TEST_MARKER')\")",
+            "eval_template(\"[% env('QGIS_MCP_TEST_MARKER') %]\")",
+            "file_exists('/etc/passwd')",
+            "file_size('/etc/passwd')",
+            "is_file('/etc/passwd')",
+            "is_directory('/etc')",
+            "file_is_readable('/etc/passwd')",
+            "file_is_writable('/tmp')",
+            "concat('x', env('VAR'))",
+            "CASE WHEN pop > 0 THEN env('VAR') ELSE 'ok' END",
+        ],
+    )
+    def test_blocked_expressions_rejected_across_models_and_batch(self, blocked_expr):
+        from qgis_mcp.validation import (
+            COMMAND_PARAM_MODELS,
+            EvaluateExpressionParams,
+            validate_batch_commands,
+        )
+
+        assert COMMAND_PARAM_MODELS["evaluate_expression"] is EvaluateExpressionParams
+
+        with pytest.raises(ValidationError, match="not allowed"):
+            EvaluateExpressionParams(expression=blocked_expr)
+        with pytest.raises(ValidationError, match="not allowed"):
+            FieldCalculatorParams(layer_id="L1", expression=blocked_expr)
+        with pytest.raises(ValidationError, match="not allowed"):
+            FeatureQueryParams(expression=blocked_expr)
+        with pytest.raises(ToolError, match="evaluate_expression"):
+            validate_batch_commands(
+                [{"type": "evaluate_expression", "params": {"expression": blocked_expr}}]
+            )
+        with pytest.raises(ToolError, match="get_layer_features"):
+            validate_batch_commands(
+                [
+                    {
+                        "type": "get_layer_features",
+                        "params": {"layer_id": "L1", "expression": blocked_expr},
+                    }
+                ]
+            )
+
+    @pytest.mark.parametrize(
+        "safe_expr",
+        [
+            "1 + 41",
+            "$area",
+            "now()",
+            "aggregate('cities', 'sum', 'population')",
+            'length("name")',
+            "file_name('/tmp/data.gpkg')",
+            "file_base_name('/tmp/data.gpkg')",
+            "file_suffix('/tmp/data.gpkg')",
+            "file_path('/tmp/data.gpkg')",
+            "\"note\" = 'call env(1)'",
+        ],
+    )
+    def test_benign_expressions_allowed(self, safe_expr):
+        from qgis_mcp.validation import EvaluateExpressionParams, validate_batch_commands
+
+        assert EvaluateExpressionParams(expression=safe_expr).expression == safe_expr
+        assert FieldCalculatorParams(layer_id="L1", expression=safe_expr).expression == safe_expr
+        assert FeatureQueryParams(expression=safe_expr).expression == safe_expr
+        batch = [{"type": "evaluate_expression", "params": {"expression": safe_expr}}]
+        assert validate_batch_commands(batch) == batch

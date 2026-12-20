@@ -242,7 +242,7 @@ def test_cancelled_run_that_raises_reports_the_timeout(processing, plugin_handle
         server._run_alg("native:buffer", {"INPUT": "c"})
 
 
-def test_export_vector_merges_filter_and_save_warnings(plugin_handlers, monkeypatch):
+def test_export_vector_filtered_writes_directly_and_forwards_warnings(plugin_handlers, monkeypatch):
     layers_mod = plugin_handlers.layers
     base_mod = plugin_handlers.base
 
@@ -256,17 +256,30 @@ def test_export_vector_merges_filter_and_save_warnings(plugin_handlers, monkeypa
     server = Server()
     monkeypatch.setattr(server, "_check_filter_expression", lambda *_a: None)
 
-    calls = iter(
-        [
-            ({"OUTPUT": "mem"}, {"warnings": ["filter warn"], "warning_count": 1}),
-            ({}, {"warnings": ["save warn"], "warning_count": 2}),
-        ]
-    )
-    monkeypatch.setattr(server, "_run_alg_with_warnings", lambda *_a, **_kw: next(calls))
+    recorded = []
 
-    result = server._export_vector_layer(object(), "/tmp/out.gpkg", None, "id > 0")
-    assert result["warnings"] == ["filter warn", "save warn"]
-    assert result["warning_count"] == 3
+    def fake_run(algorithm, parameters):
+        recorded.append((algorithm, parameters))
+        return (
+            {"OUTPUT": parameters["OUTPUT"]},
+            {"warnings": ["filter warn"], "warning_count": 2},
+        )
+
+    monkeypatch.setattr(server, "_run_alg_with_warnings", fake_run)
+
+    layer_obj = object()
+    result = server._export_vector_layer(layer_obj, "/tmp/out.gpkg", None, "id > 0")
+    assert len(recorded) == 1
+    alg, params = recorded[0]
+    assert alg == "native:extractbyexpression"
+    assert params == {"INPUT": layer_obj, "EXPRESSION": "id > 0", "OUTPUT": "/tmp/out.gpkg"}
+    assert params["OUTPUT"] != "memory:"
+    assert result == {
+        "ok": True,
+        "output": "/tmp/out.gpkg",
+        "warnings": ["filter warn"],
+        "warning_count": 2,
+    }
 
 
 # --- raster_calculator -------------------------------------------------------
@@ -783,7 +796,7 @@ def test_create_processing_model_rejects_resolved_high_risk_step(
 
 
 def test_run_model_rejects_model3_file_embedding_high_risk_child_algorithm(
-    processing, plugin_handlers, monkeypatch
+    processing, plugin_handlers, monkeypatch, tmp_path
 ):
     """A .model3 file hiding native:filedownloader or nested SQL must not reach processing.run."""
     server, calls = processing
@@ -816,13 +829,16 @@ def test_run_model_rejects_model3_file_embedding_high_risk_child_algorithm(
         def parameterDefinitions(self):
             return []
 
+    evil_file = tmp_path / "evil.model3"
+    evil_file.write_text("<model/>", encoding="utf-8")
+
     evil_model = _FakeModel({"step1": _FakeChild("native:filedownloader")})
     monkeypatch.setattr(
         plugin_handlers.processing, "QgsProcessingModelAlgorithm", lambda: evil_model
     )
 
     with pytest.raises(CommandError, match="native:filedownloader"):
-        server.run_model("/tmp/evil.model3", {})
+        server.run_model(str(evil_file), {})
     assert calls["runner"] is None
 
     # Nested model hiding native:postgisexecutesql must also be caught
@@ -839,6 +855,130 @@ def test_run_model_rejects_model3_file_embedding_high_risk_child_algorithm(
     ):
         server.run_model("model:outer", {})
     assert calls["runner"] is None
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "   ",
+        r"\\127.0.0.1\share\canary.model3",
+        "//127.0.0.1/share/canary.model3",
+        r"\/127.0.0.1/share/canary.model3",
+        r"/\127.0.0.1/share/canary.model3",
+        r"\\?\UNC\127.0.0.1\share\canary.model3",
+        "%5c%5c127.0.0.1%5cshare%5ccanary.model3",
+        "%255c%255c127.0.0.1%255cshare%255ccanary.model3",
+        "&#47;&#47;127.0.0.1/share/canary.model3",
+        "http://127.0.0.1:1/canary.model3",
+        "https://127.0.0.1/canary.model3",
+        "smb://127.0.0.1/share/canary.model3",
+        "file:///tmp/canary.model3",
+        "http%3A%2F%2F127.0.0.1%2Fcanary.model3",
+        "/vsicurl/http://127.0.0.1/canary.model3",
+        "/vsis3/bucket/canary.model3",
+        "%2Fvsicurl%2Fhttp://127.0.0.1/canary.model3",
+        "/tmp/bad\r.model3",
+        "/tmp/bad\n.model3",
+        "/tmp/bad\x00.model3",
+        "/tmp/bad%00.model3",
+    ],
+)
+def test_run_model_rejects_disallowed_model3_paths_before_from_file(
+    processing, plugin_handlers, monkeypatch, bad_path
+):
+    """UNC, remote URI, /vsi*, control-char, and empty .model3 inputs must never reach fromFile."""
+    server, calls = processing
+    CommandError = plugin_handlers.processing.CommandError
+    events = []
+
+    class _SpyModel:
+        def fromFile(self, path):
+            events.append(("fromFile", path))
+            return True
+
+        def initAlgorithm(self):
+            events.append(("initAlgorithm", None))
+
+    monkeypatch.setattr(plugin_handlers.processing, "QgsProcessingModelAlgorithm", _SpyModel)
+
+    with pytest.raises(CommandError):
+        server.run_model(bad_path, {})
+    assert not any(ev == "fromFile" for ev, _ in events)
+    assert calls["runner"] is None
+
+
+def test_run_model_rejects_nonexistent_directory_and_non_model3_symlink(
+    processing, plugin_handlers, monkeypatch, tmp_path
+):
+    """Nonexistent files, directories, and symlinks to non-.model3 files must fail before fromFile."""
+    server, calls = processing
+    CommandError = plugin_handlers.processing.CommandError
+    events = []
+
+    class _SpyModel:
+        def fromFile(self, path):
+            events.append(("fromFile", path))
+            return True
+
+        def initAlgorithm(self):
+            events.append(("initAlgorithm", None))
+
+    monkeypatch.setattr(plugin_handlers.processing, "QgsProcessingModelAlgorithm", _SpyModel)
+
+    missing = tmp_path / "missing.model3"
+    dir_model = tmp_path / "dir.model3"
+    dir_model.mkdir()
+    txt_target = tmp_path / "not_a_model.txt"
+    txt_target.write_text("hello", encoding="utf-8")
+    bad_symlink = tmp_path / "link.model3"
+    try:
+        bad_symlink.symlink_to(txt_target)
+        candidates = [str(missing), str(dir_model), str(bad_symlink)]
+    except OSError:
+        candidates = [str(missing), str(dir_model)]
+
+    for path in candidates:
+        events.clear()
+        with pytest.raises(CommandError):
+            server.run_model(path, {})
+        assert not any(ev == "fromFile" for ev, _ in events)
+        assert calls["runner"] is None
+
+
+def test_run_model_accepts_valid_local_model3_and_windows_drive_syntax(
+    processing, plugin_handlers, monkeypatch, tmp_path
+):
+    """Valid local .model3 files pass canonical paths to fromFile, and Windows drive syntax is allowed."""
+    server, calls = processing
+    model_file = tmp_path / "flow.model3"
+    model_file.write_text("<model/>", encoding="utf-8")
+    loaded_paths = []
+
+    class _ValidModel:
+        def fromFile(self, path):
+            loaded_paths.append(path)
+            return True
+
+        def initAlgorithm(self):
+            pass
+
+        def childAlgorithms(self):
+            return {}
+
+        def parameterDefinitions(self):
+            return []
+
+    monkeypatch.setattr(plugin_handlers.processing, "QgsProcessingModelAlgorithm", _ValidModel)
+
+    res = server.run_model(str(model_file), {"OUTPUT": "TEMPORARY_OUTPUT"})
+    assert res["model"] == str(model_file)
+    assert loaded_paths == [os.path.realpath(str(model_file))]
+    assert calls["runner"] is not None
+
+    # Single-letter Windows drive prefixes must not be misclassified as URI schemes.
+    win_path = r"C:\Users\alice\models\flow.model3"
+    assert server._validate_local_file_path(win_path, label="Model path") == win_path
 
 
 @pytest.mark.parametrize("bad_method", ["bad", None, True, False, 1.5, [1], {"m": 1}])
@@ -900,4 +1040,108 @@ def test_list_processing_algorithms_allows_none_search(processing, plugin_handle
     registry = plugin_handlers.processing.QgsApplication.processingRegistry.return_value
     with patch.object(registry, "algorithms", return_value=[]):
         res = server.list_processing_algorithms(search=None)
-    assert res == {"algorithms": [], "count": 0}
+    assert res == {
+        "algorithms": [],
+        "count": 0,
+        "total_count": 0,
+        "offset": 0,
+        "limit": 50,
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_params",
+    [
+        {"INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "lyr", "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg"},
+        {"INPUT": "//127.0.0.1/share/canary.gpkg", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "http://127.0.0.1:9/canary.geojson", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "pg:host=127.0.0.1 dbname=gis", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "dbname=gis authcfg=secret1", "OUTPUT": "TEMPORARY_OUTPUT"},
+        {"INPUT": "<VRTDataset rasterXSize='1' rasterYSize='1'></VRTDataset>"},
+        {"LAYERS": ["lyr1", {"path": "%2Fvsicurl%2Fhttp%3A%2F%2F127.0.0.1%2Fa.geojson"}]},
+        {"INPUT": "&#47;vsicurl&#47;https&#58;//example.invalid/a.tif"},
+    ],
+)
+def test_processing_endpoints_reject_unsafe_parameters_before_utime_or_run(
+    processing, plugin_handlers, monkeypatch, bad_params
+):
+    """execute_processing, start_processing_job, and execute_processing_batch reject unsafe params."""
+    server, calls = processing
+    CommandError = plugin_handlers.processing.CommandError
+
+    before_calls = []
+    monkeypatch.setattr(
+        server,
+        "_output_files_before",
+        lambda alg, params: (before_calls.append((alg, params)), {})[1],
+    )
+
+    with pytest.raises(CommandError, match="Unsafe processing parameter"):
+        server.execute_processing("native:savefeatures", bad_params)
+    with pytest.raises(CommandError, match="Unsafe processing parameter"):
+        server.start_processing_job("native:savefeatures", bad_params)
+    with pytest.raises(CommandError, match="Unsafe processing parameter"):
+        server.execute_processing_batch("native:savefeatures", [bad_params])
+
+    assert calls["runner"] is None
+    assert before_calls == []
+
+
+def test_output_files_before_skips_unc_remote_and_symlinks(
+    processing, plugin_handlers, monkeypatch, tmp_path
+):
+    """_output_paths and _output_files_before never stat/utime UNC, remote URIs, or symlinks."""
+    server, _ = processing
+    real_file = tmp_path / "real.gpkg"
+    real_file.write_bytes(b"original")
+    orig_mtime = os.lstat(real_file).st_mtime_ns
+
+    link_file = tmp_path / "link.gpkg"
+    try:
+        link_file.symlink_to(real_file)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating symlinks requires elevated privilege on Windows")
+        raise
+
+    assert not server._is_safe_local_output_path("\\\\127.0.0.1\\share\\canary.gpkg")
+    assert not server._is_safe_local_output_path("//127.0.0.1/share/canary.gpkg")
+    assert not server._is_safe_local_output_path("/vsicurl/http://127.0.0.1/a.gpkg")
+    assert not server._is_safe_local_output_path("http://127.0.0.1/a.gpkg")
+    assert not server._is_safe_local_output_path(str(link_file))
+    assert server._is_safe_local_output_path(str(real_file))
+
+    monkeypatch.setattr(
+        server,
+        "_output_paths",
+        lambda alg, params: [
+            "\\\\127.0.0.1\\share\\canary.gpkg",
+            "/vsicurl/http://127.0.0.1/a.gpkg",
+            str(link_file),
+        ],
+    )
+    utime_calls = []
+    monkeypatch.setattr(os, "utime", lambda *a, **k: utime_calls.append(a))
+
+    state = server._output_files_before("native:buffer", {"OUTPUT": str(link_file)})
+
+    assert state == {}
+    assert utime_calls == []
+    assert os.lstat(real_file).st_mtime_ns == orig_mtime
+
+
+def test_processing_allows_loaded_layer_ids_and_safe_local_outputs(
+    processing, plugin_handlers, tmp_path
+):
+    """Loaded layer IDs, TEMPORARY_OUTPUT, memory:, and plain local paths remain allowed."""
+    server, calls = processing
+    out_path = str(tmp_path / "buf.gpkg")
+    project = plugin_handlers.processing.QgsProject.instance.return_value
+    with patch.object(project, "mapLayers", return_value={"roads_123": _Layer("roads")}):
+        res = server.execute_processing(
+            "native:buffer",
+            {"INPUT": "roads_123", "DISTANCE": 10, "OUTPUT": out_path},
+        )
+    assert calls["runner"] == "run"
+    assert res["result"]["OUTPUT"] == out_path

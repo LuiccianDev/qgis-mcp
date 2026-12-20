@@ -22,6 +22,7 @@ import contextlib
 import os
 import secrets
 import tempfile
+import threading
 from pathlib import Path
 
 # The environment variable both halves read. Same name as upstream: a rename
@@ -36,9 +37,30 @@ TOKEN_FILENAME = "token"  # noqa: S105 - filename, not a credential
 
 _MIN_TOKEN_BYTES = 32
 
+_CACHE_LOCK = threading.Lock()
+# Maps resolved path -> ((st_mtime_ns, st_size, st_ino), token_or_none, error_or_none)
+_file_cache = {}
+
 
 class TokenFileError(RuntimeError):
     """The shared token file exists but cannot be decoded as valid UTF-8."""
+
+
+def _stat_signature(st):
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _clear_cache(path=None):
+    with _CACHE_LOCK:
+        if path is None:
+            _file_cache.clear()
+        else:
+            _file_cache.pop(path, None)
+
+
+def _set_cache(path, sig, token, error=None):
+    with _CACHE_LOCK:
+        _file_cache[path] = (sig, token, error)
 
 
 def _config_root():
@@ -51,17 +73,17 @@ def _config_root():
     if os.name == "nt":
         appdata = os.environ.get("APPDATA")
         if appdata:
-            return Path(appdata)
-        return Path.home() / "AppData" / "Roaming"
+            return appdata
+        return os.path.join(os.fspath(Path.home()), "AppData", "Roaming")
     xdg = os.environ.get("XDG_CONFIG_HOME")
     if xdg:
-        return Path(xdg)
-    return Path.home() / ".config"
+        return xdg
+    return os.path.join(os.fspath(Path.home()), ".config")
 
 
 def token_path():
     """Where the token file lives, whether or not it exists."""
-    return str(_config_root() / APP_DIR_NAME / TOKEN_FILENAME)
+    return os.path.join(os.fspath(_config_root()), APP_DIR_NAME, TOKEN_FILENAME)
 
 
 def _env_token():
@@ -75,18 +97,38 @@ def _file_token():
         # Path.home() cannot resolve the home directory (a stripped
         # environment); treat it like a missing file rather than raising, since
         # this runs on the path of every command.
+        _clear_cache()
         return ""
     try:
+        sig = _stat_signature(os.stat(path))
+    except OSError:
+        _clear_cache(path)
+        return ""
+    with _CACHE_LOCK:
+        cached = _file_cache.get(path)
+    if cached is not None and cached[0] == sig:
+        _, cached_token, cached_error = cached
+        if cached_error is not None:
+            raise TokenFileError(cached_error)
+        return cached_token
+    try:
         with open(path, encoding="utf-8") as handle:
-            return handle.read().strip()
+            with contextlib.suppress(AttributeError, OSError, ValueError):
+                sig = _stat_signature(os.fstat(handle.fileno()))
+            token = handle.read().strip()
     except UnicodeDecodeError as exc:
-        raise TokenFileError(
+        message = (
             f"Token file '{path}' is not valid UTF-8. "
             "Regenerate or revoke it in the QGIS MCP Configurator, "
             "or delete the file and restart."
-        ) from exc
+        )
+        _set_cache(path, sig, None, error=message)
+        raise TokenFileError(message) from exc
     except OSError:
+        _clear_cache(path)
         return ""
+    _set_cache(path, sig, token)
+    return token
 
 
 def read_token():
@@ -138,17 +180,31 @@ def write_token(token):
             with contextlib.suppress(OSError):
                 os.remove(tmp_name)
         raise
+    try:
+        sig = _stat_signature(os.stat(path))
+    except OSError:
+        _clear_cache(path)
+    else:
+        _set_cache(path, sig, token.strip())
     return path
 
 
 def revoke_token():
     """Delete the token file. True when there was one, False when there was not."""
     try:
-        os.remove(token_path())
+        path = token_path()
+    except RuntimeError:
+        _clear_cache()
+        return False
+    try:
+        os.remove(path)
     except FileNotFoundError:
+        _clear_cache(path)
         return False
     except OSError:
+        _clear_cache(path)
         return False
+    _clear_cache(path)
     return True
 
 

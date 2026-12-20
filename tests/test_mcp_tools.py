@@ -629,8 +629,8 @@ async def test_get_3d_screenshot_camera_params(mock_connection):
     # camera overrides are forwarded only when provided
     mock_connection.send_command.assert_called_once_with(
         "get_3d_screenshot",
-        {"view_index": 1, "dpi": 120, "pitch": 45, "distance": 2000, "heading": 30},
-        timeout=30,
+        {"view_index": 1, "dpi": 120, "pitch": 45.0, "distance": 2000.0, "heading": 30.0},
+        timeout=60,
     )
 
 
@@ -896,11 +896,41 @@ async def test_run_model_defaults_empty_parameters(mock_connection):
 
 @pytest.mark.asyncio
 async def test_list_processing_models(mock_connection):
-    mock_connection.returns({"models": [{"id": "model:a"}], "count": 1})
+    mock_connection.returns(
+        {"models": [{"id": "model:a"}], "count": 1, "total_count": 1, "offset": 0, "limit": 50}
+    )
 
     result = await srv.list_processing_models(make_ctx())
     assert result["count"] == 1
-    mock_connection.send_command.assert_called_once_with("list_processing_models", None, timeout=30)
+    mock_connection.send_command.assert_called_once_with(
+        "list_processing_models", {"limit": 50, "offset": 0}, timeout=30
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_processing_algorithms_forwards_pagination(mock_connection):
+    mock_connection.returns(
+        {"algorithms": [], "count": 0, "total_count": 0, "offset": 10, "limit": 25}
+    )
+
+    await srv.list_processing_algorithms(
+        make_ctx(), search="buffer", provider="native", limit=25, offset=10
+    )
+    mock_connection.send_command.assert_called_once_with(
+        "list_processing_algorithms",
+        {"limit": 25, "offset": 10, "search": "buffer", "provider": "native"},
+        timeout=30,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs", [{"limit": 0}, {"limit": 501}, {"offset": -1}])
+async def test_list_processing_tools_reject_invalid_pagination(mock_connection, kwargs):
+    with pytest.raises(ToolError):
+        await srv.list_processing_algorithms(make_ctx(), **kwargs)
+    with pytest.raises(ToolError):
+        await srv.list_processing_models(make_ctx(), **kwargs)
+    mock_connection.send_command.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1407,6 +1437,46 @@ async def test_create_postgresql_connection_uses_auth_config_and_long_timeout(mo
 
 
 @pytest.mark.asyncio
+async def test_create_postgresql_connection_requires_confirmation_and_has_destructive_hint(
+    mock_connection,
+):
+    tools = {t.name: t for t in await srv.mcp.list_tools()}
+    assert destructive_hint(tools["create_postgresql_connection"]) is True
+
+    # Declining elicitation must cancel before sending to QGIS and show target details.
+    ctx = make_ctx(elicitation="decline")
+    out = await srv.create_postgresql_connection(
+        ctx,
+        name="probe_direct",
+        connection_mode="endpoint_using_auth_manager",
+        host="127.0.0.1",
+        port=5432,
+        database="probe_db",
+        auth_config_id="test_cfg",
+    )
+    assert out == {"ok": False, "message": "Cancelled by user"}
+    ctx.elicit.assert_awaited_once()
+    prompt = ctx.elicit.call_args.kwargs.get("message") or ctx.elicit.call_args.args[0]
+    assert "probe_direct" in prompt
+    assert "127.0.0.1:5432" in prompt
+    mock_connection.send_command.assert_not_called()
+
+    # Service mode must also confirm and show the service name.
+    svc_ctx = make_ctx(elicitation="decline")
+    svc_out = await srv.create_postgresql_connection(
+        svc_ctx,
+        name="prod",
+        connection_mode="service_only",
+        service="prod_gis",
+    )
+    assert svc_out == {"ok": False, "message": "Cancelled by user"}
+    svc_prompt = svc_ctx.elicit.call_args.kwargs.get("message") or svc_ctx.elicit.call_args.args[0]
+    assert "prod" in svc_prompt
+    assert "prod_gis" in svc_prompt
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_import_layer_to_connection_confirms_only_on_overwrite(mock_connection):
     mock_connection.returns({"ok": True})
     # No overwrite: nothing is destroyed, so no prompt is raised.
@@ -1427,6 +1497,7 @@ def test_confirmation_gated_commands_blocked_in_batch():
     """Batch must not be a way to skip elicitation or destructiveHint on destructive commands."""
     assert {
         "rollback_edits",
+        "create_postgresql_connection",
         "execute_connection_sql",
         "import_layer_to_connection",
         "add_layer_from_connection",
@@ -1771,6 +1842,12 @@ async def test_pydantic_tool_validation_raises_tool_error(mock_connection):
         "auth/masterpassword",
         "proxy/proxyUser",
         "qgis/connections-wms/demo/username",
+        "qgis/connections-wms/corp/http-header/authorization",
+        "qgis/connections-xyz/tiles/http-header/cookie",
+        "qgis/connections-wfs/corp/http-header/proxy-authorization",
+        "connections/ows/items/wms/connections/items/corp/http-header/authorization",
+        "qgis/connections-wms/corp/http-header/x-custom-auth",
+        "qgis/connections-wms/corp/HTTP-Header/Authorization",
     ],
 )
 async def test_settings_tools_reject_sensitive_keys_before_socket(mock_connection, blocked_key):
@@ -1788,14 +1865,20 @@ async def test_settings_tools_reject_sensitive_keys_before_socket(mock_connectio
 
 
 @pytest.mark.asyncio
-async def test_settings_tools_allow_benign_keys(mock_connection):
-    mock_connection.returns(
-        {"key": "qgis/sketching/sketching_enabled", "value": "true", "exists": True}
-    )
-    res = await srv.get_setting(make_ctx(), key="qgis/sketching/sketching_enabled")
+@pytest.mark.parametrize(
+    "benign_key",
+    [
+        "qgis/sketching/sketching_enabled",
+        "layout/author_name",
+        "qgis/connections-wms/corp/referer",
+    ],
+)
+async def test_settings_tools_allow_benign_keys(mock_connection, benign_key):
+    mock_connection.returns({"key": benign_key, "value": "true", "exists": True})
+    res = await srv.get_setting(make_ctx(), key=benign_key)
     assert res["value"] == "true"
     mock_connection.send_command.assert_called_once_with(
-        "get_setting", {"key": "qgis/sketching/sketching_enabled"}, timeout=30
+        "get_setting", {"key": benign_key}, timeout=30
     )
 
 
@@ -1838,6 +1921,17 @@ async def test_processing_tools_have_destructive_hint_annotations():
         ("sagang:rastercalculator", {}),
         ("otb:BandMath", {}),
         ("pdal:info", {}),
+        ("r:custom_script", {}),
+        ("wbt:Buffer", {}),
+        (
+            "native:savefeatures",
+            {
+                "INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson",
+                "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg",
+            },
+        ),
+        ("native:buffer", {"INPUT": "pg:host=127.0.0.1 dbname=gis authcfg=abc"}),
+        ("native:buffer", {"INPUT": "<VRTDataset></VRTDataset>"}),
     ],
 )
 async def test_high_risk_execute_processing_requires_confirmation_and_cancels_on_decline(
@@ -1971,6 +2065,38 @@ async def test_benign_processing_algorithms_skip_confirmation_and_run_in_batch(m
             "type": "execute_processing",
             "params": {"algorithm": "pdal:info", "parameters": {}},
         },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "r:custom_script", "parameters": {}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {"algorithm": "wbt:Buffer", "parameters": {}},
+        },
+        {
+            "type": "execute_processing",
+            "params": {
+                "algorithm": "native:savefeatures",
+                "parameters": {
+                    "INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson",
+                    "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg",
+                },
+            },
+        },
+        {
+            "type": "start_processing_job",
+            "params": {
+                "algorithm": "native:buffer",
+                "parameters": {"INPUT": "http://127.0.0.1:9/a.geojson"},
+            },
+        },
+        {
+            "type": "execute_processing_batch",
+            "params": {
+                "algorithm": "native:buffer",
+                "parameters_list": [{"INPUT": "pg:dbname=gis authcfg=secret"}],
+            },
+        },
         {"type": "run_model", "params": {"model": "model:flow"}},
         {"type": "create_processing_model", "params": {"name": "m", "steps": []}},
     ],
@@ -2015,5 +2141,27 @@ async def test_batch_commands_enforces_limit_type_safety_and_param_models(mock_c
     ):
         with pytest.raises(ToolError):
             await srv.batch_commands(make_ctx(), [bad])
+
+    mock_connection.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_expression_tools_fail_fast_on_blocked_functions(mock_connection):
+    ctx = make_ctx()
+    expr = "env('QGIS_MCP_TEST_MARKER')"
+
+    with pytest.raises(ToolError, match="not allowed"):
+        await srv.evaluate_expression(ctx, expression=expr)
+
+    with pytest.raises(ToolError, match="not allowed"):
+        await srv.get_layer_features(ctx, layer_id="L1", expression=expr)
+
+    with pytest.raises(ToolError, match="not allowed"):
+        await srv.field_calculator(ctx, layer_id="L1", field_name="x", expression=expr)
+
+    with pytest.raises(ToolError, match="evaluate_expression"):
+        await srv.batch_commands(
+            ctx, [{"type": "evaluate_expression", "params": {"expression": expr}}]
+        )
 
     mock_connection.send_command.assert_not_called()

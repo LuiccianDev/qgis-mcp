@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from conftest import COMPOUND_TOOL_COUNT, make_ctx
-from mcp_compat import connect, schema
+from mcp_compat import connect, is_error, schema
 from qgis_mcp.compound_tools import FastMCP, register_compound_tools
 from qgis_mcp.server import ToolError
 
@@ -136,6 +136,20 @@ async def test_compound_field_and_analysis_dispatch():
         cmd, params = send.call_args[0][:2]
         assert cmd == "run_model"
         assert params == {"model": "model:x", "parameters": {}}
+
+        send.reset_mock()
+        for bad_model in (
+            r"\\127.0.0.1\share\canary.model3",
+            "//127.0.0.1/share/canary.model3",
+            "http://127.0.0.1:1/canary.model3",
+            "%5c%5c127.0.0.1%5cshare%5ccanary.model3",
+            "/tmp/bad\n.model3",
+        ):
+            res = await client.call_tool(
+                "processing", {"action": "run_model", "params": {"model": bad_model}}
+            )
+            assert is_error(res) is True
+        send.assert_not_called()
 
 
 def test_compound_mode_refuses_multiple_instances():
@@ -740,3 +754,32 @@ async def test_compound_raster_exact_stats_forwarding():
     )
     assert send.call_args[0][0] == "set_raster_style"
     assert send.call_args[0][1]["exact_stats"] is True
+
+
+@pytest.mark.asyncio
+async def test_compound_connection_create_requires_confirmation():
+    """Compound connection:create must invoke _confirm_destructive with target details."""
+    send = AsyncMock(return_value={"ok": True})
+    confirm = AsyncMock(return_value=False)
+    mcp = FastMCP("compound-conn-create-test")
+    register_compound_tools(mcp, _send=send, _confirm_destructive=confirm)
+
+    conn_fn = mcp._tool_manager.get_tool("connection").fn
+    result = await conn_fn(
+        ctx=make_ctx(),
+        action="create",
+        params={
+            "name": "probe_conn",
+            "connection_mode": "endpoint_using_auth_manager",
+            "host": "127.0.0.1",
+            "port": 5432,
+            "database": "gis",
+            "auth_config_id": "cfg1",
+        },
+    )
+    assert result == {"ok": False, "message": "Cancelled by user"}
+    confirm.assert_awaited_once()
+    prompt = confirm.call_args.args[1]
+    assert "probe_conn" in prompt
+    assert "127.0.0.1:5432" in prompt
+    send.assert_not_called()

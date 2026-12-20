@@ -35,6 +35,7 @@ from qgis.core import (
     QgsRectangle,
     QgsSingleBandGrayRenderer,
     QgsUnitTypes,
+    QgsVectorFileWriter,
     QgsVectorLayerExporter,
     QgsVectorSimplifyMethod,
     QgsWkbTypes,
@@ -177,6 +178,13 @@ RENDER_UNIT_POINTS = _enum(
     (Qgis, "RenderUnit.Points"),
     (QgsUnitTypes, "RenderUnit.RenderPoints"),
     (QgsUnitTypes, "RenderPoints"),
+)
+
+# ── Layout units ─────────────────────────────────────────────────────
+LAYOUT_UNIT_MM = _enum(
+    (Qgis, "LayoutUnit.Millimeters"),
+    (QgsUnitTypes, "LayoutUnit.LayoutMillimeters"),
+    (QgsUnitTypes, "LayoutMillimeters"),
 )
 
 # ── Vector simplification hints ─────────────────────────────────────
@@ -325,6 +333,12 @@ REQ_EXACT_INTERSECT = _enum(
 EXPORT_SUCCESS = _enum(
     (Qgis, "VectorExportResult.Success"),
     (QgsVectorLayerExporter, "NoError"),
+)
+
+# ── Vector file writer error ─────────────────────────────────────────
+WRITER_NO_ERROR = _enum(
+    (QgsVectorFileWriter, "WriterError.NoError"),
+    (QgsVectorFileWriter, "NoError"),
 )
 
 # ── Feature request flags ────────────────────────────────────────────

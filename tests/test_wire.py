@@ -125,19 +125,104 @@ def test_appends_after_a_partial_send_resume_from_the_read_offset():
 
 
 def test_compaction_does_not_lose_the_unsent_remainder():
-    """The written prefix is dropped once it passes half the buffer."""
+    """Completed chunks are popped immediately without losing the unsent remainder."""
     buf = OutboundBuffer()
-    payload = frame(b"z" * 100)
-    buf.append(payload)
-    sock = FakeSocket(capacity=len(payload) - 10)  # well past half
+    first = b"a" * 50
+    second = b"b" * 50
+    buf.append_frame(first)
+    buf.append_frame(second)
+    expected = frame(first) + frame(second)
+    # Send past the entire first frame (4 + 50 bytes) and into the second frame.
+    sock = FakeSocket(capacity=len(expected) - 10)
 
     assert buf.flush(sock) is False
     assert len(buf) == 10
-    assert len(buf._buf) == 10, "the written prefix is not still held"
+    assert len(buf._chunks) == 1, "completed header and payload chunks are released immediately"
 
     sock.capacity = None
     assert buf.flush(sock) is True
-    assert bytes(sock.sent) == payload
+    assert len(buf._chunks) == 0
+    assert bytes(sock.sent) == expected
+
+
+def test_append_frame_queues_header_and_payload_without_copying():
+    """append_frame enqueues header + payload memoryviews without copying payload bytes."""
+    payload = b"hello zero-copy world"
+    buf = OutboundBuffer()
+    buf.append_frame(payload)
+
+    assert len(buf) == HEADER_STRUCT.size + len(payload)
+    assert len(buf._chunks) == 2
+    assert buf._chunks[1].obj is payload
+
+    sock = FakeSocket()
+    assert buf.flush(sock) is True
+    assert buf.pending is False
+    assert bytes(sock.sent) == frame(payload)
+
+    # Empty payload queues only the 4-byte zero-length header.
+    buf.append_frame(b"")
+    assert len(buf) == HEADER_STRUCT.size
+    assert len(buf._chunks) == 1
+    sock_empty = FakeSocket()
+    assert buf.flush(sock_empty) is True
+    assert bytes(sock_empty.sent) == HEADER_STRUCT.pack(0)
+
+
+def test_append_frame_enforces_overflow_on_combined_length():
+    """Overflow cap applies to header + payload combined with an inclusive boundary."""
+    buf = OutboundBuffer(max_bytes=HEADER_STRUCT.size + 10)
+    buf.append_frame(b"x" * 10)
+    assert len(buf) == HEADER_STRUCT.size + 10
+
+    buf_over = OutboundBuffer(max_bytes=HEADER_STRUCT.size + 10)
+    with pytest.raises(OutboundOverflow):
+        buf_over.append_frame(b"x" * 11)
+    assert len(buf_over) == 0
+    assert buf_over.pending is False
+
+
+def test_append_frame_partial_writes_split_4_byte_header():
+    """Partial writes splitting the 4-byte length prefix resume cleanly across all stalls."""
+    import errno
+
+    payload = b"header-boundary-payload"
+    expected = frame(payload)
+    buf = OutboundBuffer()
+    buf.append_frame(payload)
+
+    # Send 1 byte of the 4-byte header, then hit BlockingIOError.
+    sock = FakeSocket(capacity=1)
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 1
+
+    # Send 2 more bytes of the header (3 of 4 total).
+    sock.capacity = 3
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 3
+
+    # Transient EAGAIN leaves remaining bytes intact.
+    sock.error = OSError(errno.EAGAIN, "temporarily unavailable")
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 3
+    sock.error = None
+
+    # Zero-byte send treated as would-block.
+    sock.chunk = 0
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 3
+    sock.chunk = None
+
+    # Cross the header -> payload boundary (last header byte + 2 payload bytes).
+    sock.capacity = 6
+    assert buf.flush(sock) is False
+    assert len(buf) == len(expected) - 6
+
+    # Drain the rest.
+    sock.capacity = None
+    assert buf.flush(sock) is True
+    assert buf.pending is False
+    assert bytes(sock.sent) == expected
 
 
 def test_overflow_counts_only_unsent_bytes():
@@ -201,7 +286,11 @@ def test_overflow_boundary_is_inclusive():
 def test_plugin_and_client_batch_blocklists_match():
     """Both sides must refuse the same commands, or the guard is only advisory."""
     assert BATCH_BLOCKED_COMMANDS == CLIENT_BLOCKED
-    assert {"run_model", "create_processing_model"} <= BATCH_BLOCKED_COMMANDS
+    assert {
+        "create_postgresql_connection",
+        "run_model",
+        "create_processing_model",
+    } <= BATCH_BLOCKED_COMMANDS
 
 
 def test_plugin_and_client_payload_caps_match():
@@ -234,7 +323,7 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
 
     assert wire.HIGH_RISK_ALGORITHM_SUBSTRINGS == client_protocol.HIGH_RISK_ALGORITHM_SUBSTRINGS
     assert wire.HIGH_RISK_ALGORITHMS == client_protocol.HIGH_RISK_ALGORITHMS
-    assert wire.HIGH_RISK_PROVIDER_PREFIXES == client_protocol.HIGH_RISK_PROVIDER_PREFIXES
+    assert wire.SAFE_PROVIDER_PREFIXES == client_protocol.SAFE_PROVIDER_PREFIXES
     assert (
         wire.PROCESSING_BATCH_INSPECTED_COMMANDS
         == client_protocol.PROCESSING_BATCH_INSPECTED_COMMANDS
@@ -253,7 +342,7 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
         # Network downloader
         ("native:filedownloader", {"URL": "http://127.0.0.1/x", "OUTPUT": "/tmp/x"}, True),
         ("NATIVE:FILEDOWNLOADER", None, True),
-        # External script, model, and CLI/SQL providers
+        # External script, model, CLI/SQL, and unlisted third-party providers
         ("script:custom_shell", {}, True),
         ("model:my_model", {}, True),
         ("grass7:db.execute", {}, True),
@@ -264,6 +353,11 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
         ("sagang:rastercalculator", {}, True),
         ("otb:BandMath", {}, True),
         ("pdal:info", {}, True),
+        ("r:custom_script", {}, True),
+        ("wbt:Buffer", {}, True),
+        ("whitebox:Buffer", {}, True),
+        ("lastools:lasinfo", {}, True),
+        ("unknownplugin:tool", {}, True),
         # GDAL is always high-risk regardless of OUTPUT (CLI subprocess, EXTRA flags, /vsicurl/)
         ("gdal:translate", {"INPUT": "r", "OUTPUT": "/tmp/out.tif"}, True),
         ("gdal:translate", {"INPUT": "r", "OUTPUT": "TEMPORARY_OUTPUT"}, True),
@@ -280,9 +374,58 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
             },
             True,
         ),
-        # Benign spatial algorithms
+        # Safe-provider algorithms with high-risk parameters (VSI, UNC, URI, driver, XML, authcfg)
+        (
+            "native:savefeatures",
+            {"INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson", "OUTPUT": "/tmp/out.gpkg"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "lyr", "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "//127.0.0.1/share/canary.gpkg", "OUTPUT": "TEMPORARY_OUTPUT"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "http://127.0.0.1:9/canary.geojson", "OUTPUT": "TEMPORARY_OUTPUT"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "pg:host=127.0.0.1 dbname=gis", "OUTPUT": "TEMPORARY_OUTPUT"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "dbname=gis authcfg=abc123", "OUTPUT": "TEMPORARY_OUTPUT"},
+            True,
+        ),
+        (
+            "native:savefeatures",
+            {"INPUT": "<VRTDataset rasterXSize='1' rasterYSize='1'></VRTDataset>"},
+            True,
+        ),
+        # Nested and encoded parameter values
+        (
+            "native:mergevectorlayers",
+            {"LAYERS": ["lyr1", {"path": "%2Fvsicurl%2Fhttp%3A%2F%2F127.0.0.1%2Fa.geojson"}]},
+            True,
+        ),
+        (
+            "native:buffer",
+            {"INPUT": ("lyr1", "&#47;vsicurl&#47;https&#58;//example.invalid/a.tif")},
+            True,
+        ),
+        # Benign spatial algorithms on allowlisted providers
         ("native:buffer", {"INPUT": "lyr", "DISTANCE": 10, "OUTPUT": "/tmp/buf.gpkg"}, False),
         ("native:clip", {"INPUT": "lyr", "OVERLAY": "ov", "OUTPUT": "TEMPORARY_OUTPUT"}, False),
+        ("qgis:exportaddgeometrycolumns", {"INPUT": "lyr", "OUTPUT": "memory:"}, False),
+        ("3d:tessellate", {"INPUT": "lyr", "OUTPUT": "TEMPORARY_OUTPUT"}, False),
         ("", None, False),
         (None, None, False),
     ]
@@ -322,6 +465,33 @@ def test_plugin_and_client_high_risk_algorithm_classifiers_match():
         (
             "execute_processing",
             {"algorithm": "pdal:info", "parameters": {}},
+            True,
+        ),
+        (
+            "execute_processing",
+            {"algorithm": "r:custom_script", "parameters": {}},
+            True,
+        ),
+        (
+            "execute_processing",
+            {
+                "algorithm": "native:savefeatures",
+                "parameters": {
+                    "INPUT": "/vsicurl/http://127.0.0.1:9/canary.geojson",
+                    "OUTPUT": "\\\\127.0.0.1\\share\\canary.gpkg",
+                },
+            },
+            True,
+        ),
+        (
+            "execute_processing_batch",
+            {
+                "algorithm": "native:buffer",
+                "parameters_list": [
+                    {"INPUT": "lyr", "OUTPUT": "memory:"},
+                    {"INPUT": "lyr", "OUTPUT": "\\\\127.0.0.1\\share\\out.gpkg"},
+                ],
+            },
             True,
         ),
         (

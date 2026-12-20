@@ -1021,14 +1021,92 @@ def test_add_web_layer_blocks_internal_metadata_and_credential_urls(
         ("wms", "layers=foo&url=http://169.254.169.254/latest/meta-data/marker"),
         ("wms", "layers=foo&url='http://127.0.0.1:8080/geoserver/wms'"),
         ("wfs", "typename='ns:layer' url='http://[::ffff:169.254.169.254]/wfs'"),
+        ("wms", "%75rl=http://127.0.0.1:9/marker"),
+        ("wms", "url=https://93.184.216.34/wms&%75rl=http://127.0.0.1:9/marker"),
+        ("wms", "url=https://93.184.216.34/wms&%2575rl=http://127.0.0.1:9/marker"),
+        ("wms", "url=https://93.184.216.34/wms&url%3Dhttp://127.0.0.1:9/marker"),
+        ("wms", "url=https://93.184.216.34/wms&url%253Dhttp://127.0.0.1:9/marker"),
+        ("wms", "%74ype=xyz&url=https://93.184.216.34/tiles"),
+        ("wms", "type=%78yz&url=https://93.184.216.34/tiles"),
+        ("wms", "type%3Dxyz&url=https://93.184.216.34/tiles"),
+        ("wms", "%2574ype=xyz&url=https://93.184.216.34/tiles"),
+        (
+            "wms",
+            "url=https://93.184.216.34/wms&%75rl=http://169.254.169.254/latest/meta-data/",
+        ),
+        (
+            "wms",
+            "url=https://93.184.216.34/wms&%75rl=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+        ),
+        (
+            "wms",
+            "layers=foo&url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+        ),
+        ("wfs", "typename='ns:layer' %75rl='http://127.0.0.1:9/wfs'"),
+        ("wfs", "url='https://93.184.216.34/wfs' %2575rl='http://169.254.169.254/wfs'"),
+        ("wfs", "typename='ns:layer' url%3D'http://169.254.169.254/wfs'"),
     ],
 )
 def test_add_web_layer_blocks_embedded_internal_url_params(
     server, plugin_handlers, monkeypatch, service, bad_uri
 ):
     monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    raster_ctor = MagicMock()
+    vector_ctor = MagicMock()
+    monkeypatch.setattr(plugin_handlers.layers, "QgsRasterLayer", raster_ctor)
+    monkeypatch.setattr(plugin_handlers.layers, "QgsVectorLayer", vector_ctor)
+    _, provider, default_name, prefix = server._WEB_SERVICES[service]
+    ctor = raster_ctor if service == "wms" else vector_ctor
+    monkeypatch.setitem(server._WEB_SERVICES, service, (ctor, provider, default_name, prefix))
+
     with pytest.raises(plugin_handlers.layers.CommandError):
         server.add_web_layer(url=bad_uri, service=service)
+
+    raster_ctor.assert_not_called()
+    vector_ctor.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("service", "valid_uri"),
+    [
+        (
+            "wms",
+            "layers=roads&format=image/png&url=https://93.184.216.34/wms?version=1.3.0%26service=WMS%3Fextra=1",
+        ),
+        (
+            "wfs",
+            "typename='ns:roads' url='https://93.184.216.34/wfs?service=WFS'",
+        ),
+    ],
+)
+def test_add_web_layer_allows_valid_encoded_query_params_and_quoted_wfs_urls(
+    server, plugin_handlers, monkeypatch, service, valid_uri
+):
+    monkeypatch.delenv("QGIS_MCP_ALLOW_LOCAL_URLS", raising=False)
+    fake_layer = MagicMock()
+    fake_layer.isValid.return_value = True
+    fake_layer.id.return_value = f"{service}_1"
+    fake_layer.name.return_value = "Public Layer"
+    fake_layer.type.return_value = (
+        plugin_handlers.layers.LAYER_RASTER
+        if service == "wms"
+        else plugin_handlers.layers.LAYER_VECTOR
+    )
+    fake_layer.crs.return_value.authid.return_value = "EPSG:4326"
+    _, provider, default_name, prefix = server._WEB_SERVICES[service]
+    monkeypatch.setitem(
+        server._WEB_SERVICES,
+        service,
+        (lambda *a, **kw: fake_layer, provider, default_name, prefix),
+    )
+    monkeypatch.setattr(
+        plugin_handlers.layers,
+        "QgsProject",
+        MagicMock(**{"instance.return_value": MagicMock()}),
+    )
+
+    result = server.add_web_layer(url=valid_uri, service=service)
+    assert result["id"] == f"{service}_1"
 
 
 @pytest.mark.parametrize(
@@ -1343,3 +1421,131 @@ def test_add_layout_picture_allows_local_and_windows_paths(server, monkeypatch, 
 
     assert result == {"ok": True, "uuid": "pic-uuid-1"}
     pic.setPicturePath.assert_called_once_with(local_path)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        r"\\marker.invalid\share\file",
+        "//marker.invalid/share/file",
+        r"\\?\UNC\marker.invalid\share\file",
+        r"\/marker.invalid\share\file",
+        r"/\marker.invalid\share\file",
+        r"  \\marker.invalid\share\file",
+        "http://marker.invalid/file",
+        "https://marker.invalid/file",
+        "file:///etc/passwd",
+        "",
+        "   ",
+        "/tmp/bad\x00.qml",
+        "/tmp/bad\n.qml",
+        123,
+    ],
+)
+def test_style_and_export_handlers_reject_unc_and_remote_paths_directly_and_in_batch(
+    server, plugin_handlers, monkeypatch, bad_path
+):
+    sink_hits = []
+    real_open = open
+
+    def spy_open(file, *args, **kwargs):
+        sink_hits.append(("open", file))
+        return real_open(file, *args, **kwargs)
+
+    layer = MagicMock()
+    layer.type.return_value = plugin_handlers.base.LAYER_VECTOR
+    layer.loadNamedStyle.side_effect = lambda p: sink_hits.append(("loadNamedStyle", p))
+    layer.saveNamedStyle.side_effect = lambda p: sink_hits.append(("saveNamedStyle", p))
+    monkeypatch.setattr(server, "_layer", lambda _lid: layer)
+
+    layout = MagicMock()
+    atlas = MagicMock()
+    atlas.enabled.return_value = True
+    atlas.count.return_value = 1
+    layout.atlas.return_value = atlas
+    monkeypatch.setattr(server, "_get_layout", lambda _name: layout)
+
+    exporter_cls = MagicMock(
+        side_effect=lambda *a, **kw: sink_hits.append(("QgsLayoutExporter", a))
+    )
+    exporter_cls.exportToPdf = MagicMock(
+        side_effect=lambda *a, **kw: sink_hits.append(("exportToPdf", a))
+    )
+    exporter_cls.exportToImage = MagicMock(
+        side_effect=lambda *a, **kw: sink_hits.append(("exportToImage", a))
+    )
+    monkeypatch.setattr(plugin_handlers.layout, "QgsLayoutExporter", exporter_cls)
+    monkeypatch.setattr(
+        plugin_handlers.layout.os,
+        "makedirs",
+        lambda *a, **kw: sink_hits.append(("makedirs", a)),
+    )
+    monkeypatch.setattr(
+        server,
+        "_run_alg_with_warnings",
+        lambda *a, **kw: sink_hits.append(("run_alg_with_warnings", a)),
+    )
+    monkeypatch.setattr(
+        server,
+        "_run_alg",
+        lambda *a, **kw: sink_hits.append(("run_alg", a)),
+    )
+    monkeypatch.setattr("builtins.open", spy_open)
+
+    cases = [
+        ("apply_style_qml", {"layer_id": "layer_1", "path": bad_path}),
+        ("save_style_qml", {"layer_id": "layer_1", "path": bad_path}),
+        ("export_layout", {"layout_name": "Layout1", "path": bad_path, "format": "pdf"}),
+        ("export_atlas", {"layout_name": "Layout1", "output_path": bad_path, "format": "pdf"}),
+        ("export_layer", {"layer_id": "layer_1", "output_path": bad_path}),
+    ]
+
+    for cmd_type, params in cases:
+        resp = server._dispatch({"type": cmd_type, "params": params})
+        assert resp["status"] == "error", f"{cmd_type} accepted {bad_path!r}"
+
+    batch_resp = server._dispatch(
+        {
+            "type": "batch",
+            "params": {"commands": [{"type": t, "params": p} for t, p in cases]},
+        }
+    )
+    assert batch_resp["status"] == "success"
+    results = batch_resp["result"]
+    assert len(results) == len(cases)
+    assert all(r["status"] == "error" for r in results)
+    assert sink_hits == []
+
+
+@pytest.mark.parametrize(
+    "local_path",
+    [
+        "/tmp/out.pdf",
+        "relative/style.qml",
+        r"C:\Users\alice\style.qml",
+        "D:/maps/out.pdf",
+    ],
+)
+def test_style_and_layout_handlers_allow_local_and_windows_drive_paths(
+    server, plugin_handlers, monkeypatch, local_path
+):
+    layer = MagicMock()
+    layer.saveNamedStyle.return_value = ("", True)
+    monkeypatch.setattr(server, "_layer", lambda _lid: layer)
+
+    save_res = server.save_style_qml("layer_1", local_path)
+    assert save_res == {"ok": True, "path": local_path}
+    layer.saveNamedStyle.assert_called_once_with(local_path)
+
+    layout = MagicMock()
+    monkeypatch.setattr(server, "_get_layout", lambda _name: layout)
+    exporter = MagicMock()
+    exporter.exportToPdf.return_value = plugin_handlers.layout.LAYOUT_SUCCESS
+    exporter_cls = MagicMock(return_value=exporter)
+    exporter_cls.PdfExportSettings = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(plugin_handlers.layout, "QgsLayoutExporter", exporter_cls)
+
+    export_res = server.export_layout("Layout1", local_path, format="pdf")
+    assert export_res == {"ok": True, "path": local_path}
+    exporter.exportToPdf.assert_called_once()
+    assert exporter.exportToPdf.call_args[0][0] == local_path

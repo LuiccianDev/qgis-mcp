@@ -16,7 +16,6 @@ from qgis.core import (
     QgsExpression,
     QgsExpressionContext,
     QgsExpressionContextUtils,
-    QgsExpressionNodeFunction,
     QgsFeature,
     QgsFeatureRequest,
     QgsGeometry,
@@ -60,58 +59,8 @@ from ..limits import (
 )
 from ..registry import command
 
-# Child accessors of each QgsExpressionNode kind; PyQGIS has no findNodes().
-_SINGLE_CHILDREN = (
-    "opLeft",
-    "opRight",
-    "operand",
-    "node",
-    "lowerBound",
-    "higherBound",
-    "container",
-    "index",
-    "elseExp",
-)
-
-
-def _function_calls(node):
-    """Every function node in the expression tree under *node*."""
-    if isinstance(node, QgsExpressionNodeFunction):
-        yield node
-    kids = [getattr(node, name)() for name in _SINGLE_CHILDREN if hasattr(node, name)]
-    for name in ("args", "list"):
-        node_list = getattr(node, name)() if hasattr(node, name) else None
-        if node_list is not None:
-            kids.extend(node_list.list())
-    for when_then in node.conditions() if hasattr(node, "conditions") else ():
-        kids.extend((when_then.whenExp(), when_then.thenExp()))
-    for kid in kids:
-        if kid is not None:
-            yield from _function_calls(kid)
-
-
-def _measures_geometry(expression):
-    """Whether *expression* calls area(), perimeter() or length() on a geometry.
-
-    length() is also the string length: length("name") counts characters, so
-    it only counts when its argument involves a geometry.
-    """
-    # The expression owns its node tree: keep it alive for the walk, or the
-    # nodes are freed under it (a native crash on QGIS 4).
-    parsed = QgsExpression(expression)
-    root = parsed.rootNode()
-    if root is None:
-        return False
-    functions = QgsExpression.Functions()
-    for call in _function_calls(root):
-        name = functions[call.fnIndex()].name()
-        if name in ("area", "perimeter"):
-            return True
-        if name == "length":
-            args = call.args().list() if call.args() is not None else []
-            if args and args[0].needsGeometry():
-                return True
-    return False
+# Optional module-level hook for unit tests overriding geometry-measurement checks.
+_measures_geometry = None
 
 
 _FIELD_TYPE_MAP = {name: name for name in FIELD_TYPE_NAMES}
@@ -166,32 +115,35 @@ class FeatureHandlers:
             expr = self._check_filter_expression(layer, expression)
             needs_geometry = bool(expr.needsGeometry())
             request.setFilterExpression(expression)
+            if limit == 0:
+                request.setNoAttributes()
             # featureCount() is the whole layer. Report what the expression
             # selects too, since that is what limit and offset page through.
-            counter = QgsFeatureRequest().setFilterExpression(expression)
-            counter.setNoAttributes()
-            if not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
-                counter.setFlags(FEATURE_REQ_NO_GEOMETRY)
             matched = 0
-            for _ in layer.getFeatures(counter):
-                deadline.check()
-                matched += 1
+        else:
+            request.setLimit(offset + limit)
 
-        if not include_geometry and not needs_geometry and FEATURE_REQ_NO_GEOMETRY is not None:
+        if (
+            (not include_geometry or limit == 0)
+            and not needs_geometry
+            and FEATURE_REQ_NO_GEOMETRY is not None
+        ):
             request.setFlags(FEATURE_REQ_NO_GEOMETRY)
-        request.setLimit(offset + limit)
 
         # Decimals for point WKT: 3 is a millimetre in metres but ~55 m in
         # degrees, so geographic coordinates keep 7 (~1 cm).
         precision = 7 if layer.crs().isGeographic() else 3
         features = []
-        skipped = 0
-        for feature in layer.getFeatures(request):
+        page_end = offset + limit
+        for idx, feature in enumerate(layer.getFeatures(request)):
             deadline.check()
-            if skipped < offset:
-                skipped += 1
+            if expression:
+                matched += 1
+                if not (offset <= idx < page_end):
+                    continue
+            elif idx < offset:
                 continue
-            if len(features) >= limit:
+            elif idx >= page_end:
                 break
 
             # Phase 1C: Flatten to {"_fid": id, ...attrs} instead of nested "attributes"
@@ -330,24 +282,31 @@ class FeatureHandlers:
             if src != layer.crs():
                 to_layer = QgsCoordinateTransform(src, layer.crs(), QgsProject.instance())
         deadline = self._make_deadline("add_features")
+        fields = layer.fields()
+        field_indices = {}
+        layer_geom_type = layer.geometryType()
+        layer_wkb_type = layer.wkbType()
         warnings = []
         qgs_features = []
         for i, feat_data in enumerate(features):
             deadline.check()
             self._check_item_keys(feat_data, ("attributes", "geometry_wkt"), label=f"Feature {i}")
-            f = QgsFeature(layer.fields())
+            f = QgsFeature(fields)
             attrs = self._attributes_dict(feat_data, f"Feature {i}")
             for field_name, value in attrs.items():
-                idx = layer.fields().indexOf(field_name)
-                if idx < 0:
-                    names = [fld.name() for fld in layer.fields()]
-                    raise CommandError(
-                        f"Feature {i}: no field '{field_name}' in layer (fields: {names})"
-                    )
+                idx = self._resolve_field_index(fields, field_indices, field_name, f"Feature {i}")
                 f.setAttribute(idx, value)
             wkt = feat_data.get("geometry_wkt")
             if wkt is not None:
-                geom, geom_warnings = self._parse_feature_geometry(i, wkt, layer, crs, to_layer)
+                geom, geom_warnings = self._parse_feature_geometry(
+                    i,
+                    wkt,
+                    layer,
+                    crs,
+                    to_layer,
+                    layer_geom_type=layer_geom_type,
+                    layer_wkb_type=layer_wkb_type,
+                )
                 if geom is not None:
                     warnings.extend(geom_warnings)
                     f.setGeometry(geom)
@@ -372,7 +331,9 @@ class FeatureHandlers:
         return response
 
     @classmethod
-    def _parse_feature_geometry(cls, i, wkt, layer, crs, to_layer):
+    def _parse_feature_geometry(
+        cls, i, wkt, layer, crs, to_layer, layer_geom_type=None, layer_wkb_type=None
+    ):
         """Parse, validate, and optionally transform *wkt* for feature *i*."""
         if not isinstance(wkt, str):
             raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
@@ -381,7 +342,13 @@ class FeatureHandlers:
         geom = QgsGeometry.fromWkt(wkt)
         if geom.isNull():
             raise CommandError(f"Feature {i}: invalid geometry_wkt: {wkt!r}")
-        geom_warnings = cls._geometry_warnings(i, geom, layer)
+        geom_warnings = cls._geometry_warnings(
+            i,
+            geom,
+            layer,
+            layer_geom_type=layer_geom_type,
+            layer_wkb_type=layer_wkb_type,
+        )
         if to_layer is not None:
             try:
                 geom.transform(to_layer)
@@ -403,17 +370,19 @@ class FeatureHandlers:
         return attrs
 
     @staticmethod
-    def _geometry_warnings(i, geom, layer):
+    def _geometry_warnings(i, geom, layer, layer_geom_type=None, layer_wkb_type=None):
         """Refuse a geometry type the layer cannot hold; list what else is off.
 
         The WKT used to be stored as given: a bowtie polygon (whose area is then
         0) or 2D coordinates on a Z layer went in without a word.
         """
+        if layer_geom_type is None:
+            layer_geom_type = layer.geometryType()
         # A generic GEOMETRY column (or GeometryCollection layer) holds any type.
-        if layer.geometryType() not in (GEOM_UNKNOWN, geom.type()):
+        if layer_geom_type not in (GEOM_UNKNOWN, geom.type()):
             raise CommandError(
                 f"Feature {i}: {QgsWkbTypes.geometryDisplayString(geom.type())} geometry "
-                f"on a {QgsWkbTypes.geometryDisplayString(layer.geometryType())} layer"
+                f"on a {QgsWkbTypes.geometryDisplayString(layer_geom_type)} layer"
             )
         warnings = []
         if not geom.isGeosValid():
@@ -421,7 +390,9 @@ class FeatureHandlers:
                 f"Feature {i}: invalid geometry (e.g. self-intersecting); areas and "
                 "overlays computed on it are unreliable"
             )
-        if QgsWkbTypes.hasZ(layer.wkbType()) and not QgsWkbTypes.hasZ(geom.wkbType()):
+        if layer_wkb_type is None:
+            layer_wkb_type = layer.wkbType()
+        if QgsWkbTypes.hasZ(layer_wkb_type) and not QgsWkbTypes.hasZ(geom.wkbType()):
             warnings.append(f"Feature {i}: 2D geometry on a layer with Z; Z is not set")
         return warnings
 
@@ -787,8 +758,30 @@ class FeatureHandlers:
         )
         return {"ok": True, "old_name": old_name, "new_name": new_name}
 
-    @staticmethod
-    def _measurement_metadata(layer, expression):
+    def _measures_geometry(self, expression):
+        """Whether *expression* calls area(), perimeter() or length() on a geometry.
+
+        length() is also the string length: length("name") counts characters, so
+        it only counts when its argument involves a geometry.
+        """
+        # The expression owns its node tree: keep it alive for the walk, or the
+        # nodes are freed under it (a native crash on QGIS 4).
+        parsed = QgsExpression(expression)
+        root = parsed.rootNode()
+        if root is None:
+            return False
+        functions = QgsExpression.Functions()
+        for call in self._function_calls(root):
+            name = functions[call.fnIndex()].name()
+            if name in ("area", "perimeter"):
+                return True
+            if name == "length":
+                args = call.args().list() if call.args() is not None else []
+                if args and args[0].needsGeometry():
+                    return True
+        return False
+
+    def _measurement_metadata(self, layer, expression):
         """Describe units/ellipsoid for geometry measurement expressions."""
         measurement = {}
         if re.search(r"\$(area|length|perimeter)\b", expression):
@@ -800,7 +793,12 @@ class FeatureHandlers:
                 area_units=QgsUnitTypes.encodeUnit(project.areaUnits()),
                 distance_units=QgsUnitTypes.encodeUnit(project.distanceUnits()),
             )
-        if _measures_geometry(expression):
+        measures = (
+            _measures_geometry(expression)
+            if _measures_geometry is not None
+            else self._measures_geometry(expression)
+        )
+        if measures:
             # The function forms are planimetric in the geometry's CRS (the
             # layer's for $geometry): square degrees on a geographic layer.
             measurement["planimetric_units"] = QgsUnitTypes.encodeUnit(layer.crs().mapUnits())
@@ -971,6 +969,9 @@ class FeatureHandlers:
             request = QgsFeatureRequest().setFilterExpression(
                 f"{QgsExpression.quotedColumnRef(field)} IS NULL"
             )
+            request.setNoAttributes()
+            if FEATURE_REQ_NO_GEOMETRY is not None:
+                request.setFlags(FEATURE_REQ_NO_GEOMETRY)
             request.setLimit(1)
             has_null = any(True for _ in layer.getFeatures(request))
         return {
@@ -991,6 +992,8 @@ class FeatureHandlers:
         }
         if expr.hasParserError():
             result["error"] = expr.parserErrorString()
+        else:
+            self._check_safe_expression(expr)
 
         if layer_id:
             # Skipping an unknown layer dropped the column check and said valid.
@@ -1009,6 +1012,9 @@ class FeatureHandlers:
         """Evaluate a standalone QGIS expression to a scalar value."""
         self._require_str(expression, "expression")
         exp = QgsExpression(expression)
+        if exp.hasParserError():
+            raise CommandError(f"Parser error: {exp.parserErrorString()}")
+        self._check_safe_expression(exp)
         context = QgsExpressionContext()
         context.appendScope(QgsExpressionContextUtils.globalScope())
         context.appendScope(QgsExpressionContextUtils.projectScope(QgsProject.instance()))
@@ -1094,10 +1100,14 @@ class FeatureHandlers:
                 "feature_count": vlayer.featureCount(),
             }
         fields = [f.name() for f in vlayer.fields()]
+        request = QgsFeatureRequest()
+        request.setLimit(limit + 1)
+        if FEATURE_REQ_NO_GEOMETRY is not None:
+            request.setFlags(FEATURE_REQ_NO_GEOMETRY)
         deadline = self._make_deadline("execute_sql", timeout=LONG_LOOP_TIMEOUT)
         rows = []
         truncated = False
-        for feat in vlayer.getFeatures():
+        for feat in vlayer.getFeatures(request):
             deadline.check()
             if len(rows) >= limit:
                 truncated = True

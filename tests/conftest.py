@@ -162,6 +162,10 @@ class FakeQgsCsException(Exception):
     """Real Exception subclass so ``except QgsCsException`` works under mocked qgis.core."""
 
 
+class FakeQgsExpressionNodeFunction(FakeQObject):
+    """Real class so ``isinstance(node, QgsExpressionNodeFunction)`` works under mocked qgis.core."""
+
+
 @pytest.fixture(scope="session")
 def plugin_handlers():
     """The plugin's handler package imported against a stubbed qgis (no QGIS needed)."""
@@ -172,6 +176,8 @@ def plugin_handlers():
     sys.modules["qgis.core"].QgsCsException = FakeQgsCsException
     sys.modules["qgis.core"].QgsExpression.return_value.hasParserError.return_value = False
     sys.modules["qgis.core"].QgsExpression.return_value.hasEvalError.return_value = False
+    sys.modules["qgis.core"].QgsExpression.return_value.rootNode.return_value = FakeQObject()
+    sys.modules["qgis.core"].QgsExpressionNodeFunction = FakeQgsExpressionNodeFunction
     sys.modules["qgis.core"].QgsFeedback = FakeQObject
     sys.modules["qgis.core"].QgsProcessingFeedback = FakeQObject
     sys.modules["qgis.core"].QgsProviderConnectionException = FakeProviderConnectionException

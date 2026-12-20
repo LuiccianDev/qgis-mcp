@@ -41,7 +41,7 @@ from mcp.types import (
 )
 from pydantic import BaseModel, Field
 
-from qgis_mcp.client import QgisMCPClient
+from qgis_mcp.client import _TOKEN_UNSET, QgisMCPClient
 from qgis_mcp.helpers import (
     BATCH_BLOCKED_COMMANDS,
     DEFAULT_HOST,
@@ -544,18 +544,19 @@ def _http_unauth_allowed() -> bool:
     )
 
 
-def _ensure_http_transport_safe() -> None:
+def _ensure_http_transport_safe() -> Any:
     if os.environ.get("QGIS_MCP_TRANSPORT", "stdio").strip() != "streamable-http":
-        return
+        return _TOKEN_UNSET
     try:
-        has_token = bool(get_auth_token())
+        token = get_auth_token()
     except TokenFileError as exc:
         raise ToolError(str(exc)) from exc
-    if has_token and not _http_unauth_allowed():
+    if token and not _http_unauth_allowed():
         raise ToolError(
             "Refusing to proxy streamable-http command while a shared QGIS_MCP_TOKEN / token "
             "file is active without QGIS_MCP_ALLOW_UNAUTHENTICATED_HTTP=1."
         )
+    return token
 
 
 def _send_sync(
@@ -582,7 +583,7 @@ def _send_sync(
 
     ``retries`` overrides that schedule. Pass 1 for calls that must stay quick.
     """
-    _ensure_http_transport_safe()
+    auth_token = _ensure_http_transport_safe()
     name = resolve_instance(instance)
     last_exc: Exception | None = None
     max_retries, delays = _retry_schedule(retries)
@@ -591,7 +592,13 @@ def _send_sync(
         for attempt in range(max_retries):
             try:
                 qgis = get_qgis_connection(name)
-                result = qgis.send_command(command_type, params, timeout=timeout)
+                if auth_token is _TOKEN_UNSET:
+                    result = qgis.send_command(command_type, params, timeout=timeout)
+                else:
+                    attempt_token = auth_token if attempt == 0 else _ensure_http_transport_safe()
+                    result = qgis.send_command(
+                        command_type, params, timeout=timeout, auth_token=attempt_token
+                    )
                 _first_connected.add(name)
                 break
             except ProtocolError as exc:
@@ -1183,46 +1190,113 @@ _strip_instance_param()
 # MCP COMPLETIONS
 # ===========================================================================
 
-_completion_cache: list[str] = []
+_completion_cache: list[str] | None = None
 _completion_cache_at: float = 0.0
+_completion_error_until: float | None = None
+_completion_supports_ids_only: bool = True
 _COMPLETION_TTL: float = 10.0  # seconds - avoids hitting QGIS on every keystroke
+_COMPLETION_TIMEOUT: int = 2  # seconds - fail fast so autocomplete never stalls
+_COMPLETION_ERROR_TTL: float = 5.0  # seconds - negative cache while QGIS is unreachable/busy
+_completion_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_completion_lock() -> asyncio.Lock:
+    """Return the per-event-loop asyncio.Lock guarding completion cache refreshes."""
+    loop = asyncio.get_running_loop()
+    lock = _completion_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _completion_locks[loop] = lock
+    return lock
+
+
+def _reset_completion_cache() -> None:
+    """Reset completion cache state, capability flag, and error backoff."""
+    global _completion_cache, _completion_cache_at, _completion_error_until
+    global _completion_supports_ids_only
+    _completion_cache = None
+    _completion_cache_at = 0.0
+    _completion_error_until = None
+    _completion_supports_ids_only = True
+    _completion_locks.clear()
+
+
+async def _fetch_completion_layer_ids() -> list[str]:
+    """Fetch layer IDs from QGIS with fail-fast limits and cached ids_only fallback."""
+    global _completion_supports_ids_only
+
+    if _completion_supports_ids_only:
+        try:
+            result = await _send(
+                "get_layers",
+                {"limit": 200, "offset": 0, "ids_only": True},
+                timeout=_COMPLETION_TIMEOUT,
+                retries=1,
+            )
+        except ToolError as exc:
+            if "ids_only" not in str(exc):
+                raise
+            _completion_supports_ids_only = False
+            result = await _send(
+                "get_layers",
+                {"limit": 200, "offset": 0},
+                timeout=_COMPLETION_TIMEOUT,
+                retries=1,
+            )
+    else:
+        result = await _send(
+            "get_layers",
+            {"limit": 200, "offset": 0},
+            timeout=_COMPLETION_TIMEOUT,
+            retries=1,
+        )
+    layers = result.get("layers", [])
+    return [
+        layer["id"]
+        for layer in layers
+        if isinstance(layer, dict) and isinstance(layer.get("id"), str)
+    ]
 
 
 @mcp.completion()
 async def handle_completion(ref, argument: CompletionArgument, context=None):
     """Auto-complete layer_id arguments with available layer IDs.
 
-    Uses a TTL cache to avoid querying QGIS on every keystroke.
+    Uses a TTL cache with per-loop singleflight locking, fail-fast RPC limits,
+    cached ids_only capability detection, and short error backoff to avoid
+    hitting QGIS on every keystroke or stalling when QGIS is offline.
     """
-    global _completion_cache, _completion_cache_at
+    global _completion_cache, _completion_cache_at, _completion_error_until
 
-    if argument.name == "layer_id":
-        try:
-            now = time.monotonic()
-            if now - _completion_cache_at >= _COMPLETION_TTL or not _completion_cache:
-                try:
-                    result = await _send(
-                        "get_layers", {"limit": 200, "offset": 0, "ids_only": True}
-                    )
-                except ToolError as exc:
-                    if "ids_only" not in str(exc):
-                        raise
-                    result = await _send("get_layers", {"limit": 200, "offset": 0})
-                layers = result.get("layers", [])
-                _completion_cache = [
-                    layer["id"]
-                    for layer in layers
-                    if isinstance(layer, dict) and isinstance(layer.get("id"), str)
-                ]
-                _completion_cache_at = now
-            ids = _completion_cache
-            if argument.value:
-                prefix = argument.value.lower()
-                ids = [lid for lid in ids if prefix in lid.lower()]
-            return Completion(values=ids[:50])
-        except Exception:
+    if argument.name != "layer_id":
+        return None
+
+    try:
+        now = time.monotonic()
+        if _completion_error_until is not None and now < _completion_error_until:
             return None
-    return None
+        if _completion_cache is None or now - _completion_cache_at >= _COMPLETION_TTL:
+            async with _get_completion_lock():
+                now = time.monotonic()
+                if _completion_error_until is not None and now < _completion_error_until:
+                    return None
+                if _completion_cache is None or now - _completion_cache_at >= _COMPLETION_TTL:
+                    try:
+                        _completion_cache = await _fetch_completion_layer_ids()
+                        _completion_cache_at = time.monotonic()
+                        _completion_error_until = None
+                    except Exception:
+                        _completion_error_until = time.monotonic() + _COMPLETION_ERROR_TTL
+                        return None
+        ids = _completion_cache
+        if argument.value:
+            prefix = argument.value.lower()
+            ids = [lid for lid in ids if prefix in lid.lower()]
+        return Completion(values=ids[:50])
+    except Exception:
+        return None
 
 
 # ===========================================================================
@@ -1260,7 +1334,13 @@ async def project_info_resource() -> str:
     description="All layers with IDs, names, types, visibility" + _IMPLICIT,
 )
 async def layers_resource() -> str:
-    return json.dumps(await _send("get_layers"))
+    try:
+        result = await _send("get_layers", {"include_counts": False})
+    except ToolError as exc:
+        if "include_counts" not in str(exc):
+            raise
+        result = await _send("get_layers")
+    return json.dumps(result)
 
 
 @mcp.resource(
