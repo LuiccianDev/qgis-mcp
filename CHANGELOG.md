@@ -7,9 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned
-- Expand live integration tests coverage
-- Consider publishing to QGIS Plugin Repository
+### Added
+- Pagination (`limit` default 50, max 500, `offset`, `total_count`) and direct `registry.providerById()` lookup in `list_processing_algorithms` and `list_processing_models` across plugin handlers, Pydantic validation (`AlgorithmPaginationParams`), and granular/compound MCP tools.
+- Optional `timeout` budgets (powered by `ResponsiveFeedback` with 50 ms Qt event pumping) on `import_layer_to_connection`, `execute_connection_sql`, `export_layout`, and `get_3d_screenshot`; upgraded `export_layout` and `get_3d_screenshot` default socket timeout to `TIMEOUT_LONG` (60 s).
+- `MAX_LAYOUT_EXPORT_PIXELS` (100,000,000 px) and `validate_layout_export_pixels()` guarding raster `export_layout` and 3D layout exports before invoking `QgsLayoutExporter`.
+- Plugin-side resource caps and cooperative deadlines on `create_checkpoint`/`restore_checkpoint` (chunked memory-layer snapshots with `MAX_CHECKPOINT_MEMORY_FEATURES`, `MAX_CHECKPOINT_TOTAL_FEATURES`, and oldest-checkpoint eviction) and `list_connection_tables` (`limit`, `MAX_CONNECTION_TABLES`, `total_count`, `truncated`).
+- Singleflight per-event-loop cache with cached `ids_only` capability flag and short error backoff for `layer_id` completions in `src/qgis_mcp/server.py`.
+
+### Performance
+- Replaced `OutboundBuffer`'s single `bytearray` with a zero-copy `collections.deque[memoryview]` chunk queue (`append_frame`), switched plugin JSON responses to compact `(",", ":")` separators, and made `_json_safe` copy-on-write.
+- Switched `QgisMCPClient._recv_exact` to zero-copy `bytearray` reads without 64 KiB chunk caps, added scatter-gather `sendmsg` writes on POSIX (falling back to `sendall` on Windows), and stopped resetting `settimeout(None)` after every RPC.
+- Cached token-file reads by `(st_mtime_ns, st_size, st_ino)` in both `token_store.py` modules (with immediate invalidation on `write_token`/`revoke_token`) and deduplicated `streamable-http` token checks per attempt.
+- Skipped `featureCount()` calls in the `qgis://layers` resource (with legacy-plugin fallback) and added `CooperativeDeadline` graceful `counts_truncated` degradation in `get_layers`.
+- Suppressed geometry/attribute loading and pushed `setLimit` in `get_unique_values` (`NULL` probe) and `execute_sql` (`as_layer=False`).
+- Merged filtered count and page fetch into a single `layer.getFeatures()` scan in `get_layer_features`.
+- Streamed filtered vector exports directly to disk without intermediate `"memory:"` materialization (adding `WRITER_NO_ERROR` in `compat.py` and sharing `MAX_TRACKED_ERRORS`/`MAX_ERROR_LENGTH` via `limits.py`).
+- Hoisted `layer.fields()`, geometry metadata, and field-index caching out of the feature loop in `add_features`.
+
+### Security
+- Broadened `HandlerBase._redact_uri` for prefixed secret keys, percent-encoded `%3d` separators, and sensitive HTTP headers (`cookie`, `set-cookie`, `x-api-key`, `proxy-authorization`, etc.), and applied redaction in `SystemHandlers._capture_message` and `get_message_log`.
+- Decoded and validated all raw and percent/HTML-encoded `type=xyz` and `url=` parameters in WMS/WFS `add_web_layer` requests.
+- Blocked `authorization`, `cookie`, `http-header`, and `http-headers` setting keys in both server and plugin `get_setting`/`set_setting` filters.
+- Hardened local layer source validators against query-string/chained `/vsi*` paths, remote `file://` authorities, mixed-slash UNC paths, and additional remote GDAL/OGR driver prefixes.
+- Unified local filesystem path validation in `HandlerBase._validate_local_file_path`/`_validate_local_output_path` and `src/qgis_mcp/validation.py` across style, layout, atlas, `export_layer`, `load_project`, `create_new_project`, `save_project`, `run_model` (`.model3`), `render_map_base64`, `raster_calculator`, `zonal_statistics`, and `spatial_join`.
+- Added SSRF host validation (`HandlerBase._validate_host`), `destructiveHint=True` confirmation, and `BATCH_BLOCKED_COMMANDS` entry for `create_postgresql_connection`; added `destructiveHint=True` confirmation and `BATCH_BLOCKED_COMMANDS` entries for `save_project` and `export_layer`.
+- Replaced `HIGH_RISK_PROVIDER_PREFIXES` with the `SAFE_PROVIDER_PREFIXES` allowlist (`native:`, `qgis:`, `3d:`), added recursive Processing parameter inspection, and guarded `_output_paths`/`_output_files_before`/`_unchanged_outputs` against symlinks and remote/UNC paths.
+- Blocked 9 unsafe built-in QGIS expression functions (`env`, `eval`, `eval_template`, `file_exists`, `file_size`, `is_file`, `is_directory`, `file_is_readable`, `file_is_writable`) via a shared plugin-side AST validator (`HandlerBase._check_safe_expression`) and fail-fast Pydantic checks.
+
+### Fixed
+- Validated remaining handler input paths across `processing`, `connections`, `session`, `layout`, `project`, and `layers`, wrapped filesystem `OSError` failures in `CommandError`, and resolved `self._canvas()` before mutating state.
 
 ## [0.2.0] - 2026-12-17
 
