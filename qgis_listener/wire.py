@@ -11,6 +11,7 @@ import errno
 import html
 import re
 import struct
+from collections import deque
 from urllib.parse import unquote
 
 HEADER_STRUCT = struct.Struct(">I")  # 4-byte big-endian uint32 length prefix
@@ -301,30 +302,43 @@ class OutboundBuffer:
     """
 
     def __init__(self, max_bytes: int = MAX_OUTBOUND_BYTES + HEADER_STRUCT.size) -> None:
-        self._buf = bytearray()
-        # How much of _buf has already been written. Dropping the written
-        # prefix after every partial send would copy the whole remainder each
-        # time, which is quadratic on exactly the payloads that need several
-        # sends (multi-MB renders through a small kernel buffer).
-        self._start = 0
+        self._chunks: deque[memoryview] = deque()
+        self._queued = 0
         self._max_bytes = max_bytes
 
     def __len__(self) -> int:
-        return len(self._buf) - self._start
+        return self._queued
 
     @property
     def pending(self) -> bool:
         """True when bytes are still waiting to be written."""
-        return len(self._buf) > self._start
+        return self._queued > 0
 
     def append(self, data: bytes) -> None:
-        """Queue *data*, raising :class:`OutboundOverflow` past the cap."""
-        if len(self) + len(data) > self._max_bytes:
+        """Queue *data* without copying, raising :class:`OutboundOverflow` past the cap."""
+        size = len(data)
+        if self._queued + size > self._max_bytes:
             raise OutboundOverflow(
                 f"outbound backlog would exceed {self._max_bytes} bytes "
-                f"({len(self)} queued, {len(data)} more) - client is not reading"
+                f"({self._queued} queued, {size} more) - client is not reading"
             )
-        self._buf.extend(data)
+        if size:
+            self._chunks.append(memoryview(data))
+            self._queued += size
+
+    def append_frame(self, payload: bytes) -> None:
+        """Queue a 4-byte length header and *payload* without copying *payload*."""
+        payload_len = len(payload)
+        total = HEADER_STRUCT.size + payload_len
+        if self._queued + total > self._max_bytes:
+            raise OutboundOverflow(
+                f"outbound backlog would exceed {self._max_bytes} bytes "
+                f"({self._queued} queued, {total} more) - client is not reading"
+            )
+        self._chunks.append(memoryview(HEADER_STRUCT.pack(payload_len)))
+        if payload_len:
+            self._chunks.append(memoryview(payload))
+        self._queued += total
 
     def flush(self, sock) -> bool:
         """Write as much as the socket accepts. True when fully drained.
@@ -332,10 +346,10 @@ class OutboundBuffer:
         Partial writes and would-block conditions leave the remainder queued
         for the next call. Real socket errors propagate.
         """
-        while self._start < len(self._buf):
-            start = self._start
+        while self._chunks:
+            chunk = self._chunks[0]
             try:
-                sent = sock.send(memoryview(self._buf)[start:])
+                sent = sock.send(chunk)
             except BlockingIOError:
                 sent = 0
             except OSError as exc:
@@ -343,15 +357,11 @@ class OutboundBuffer:
                     raise
                 sent = 0
             if sent <= 0:
-                # No progress is possible right now (would-block, or a
-                # non-blocking send returning 0): stop rather than spin.
-                # Reclaim the written prefix once it is half the buffer, so a
-                # peer that reads slowly does not hold the sent bytes as well.
-                if self._start > len(self._buf) // 2:
-                    del self._buf[: self._start]
-                    self._start = 0
                 return False
-            self._start += sent
-        del self._buf[:]  # fully drained
-        self._start = 0
+            if sent >= len(chunk):
+                self._queued -= len(chunk)
+                self._chunks.popleft()
+            else:
+                self._queued -= sent
+                self._chunks[0] = chunk[sent:]
         return True
